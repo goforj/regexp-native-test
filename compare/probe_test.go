@@ -23,6 +23,8 @@ func BenchmarkLiteralProbe(b *testing.B) {
 		{"dense", "abc", strings.Repeat("abd", 4096)},
 		{"denseLate", "abc", strings.Repeat("abd", 4096) + "abc"},
 		{"delayedDense", "abc", strings.Repeat("z", 32) + strings.Repeat("abd", 4096)},
+		{"offsetDense", "abc", strings.Repeat("z", 100) + strings.Repeat("abd", 4096) + "abc"},
+		{"denseAfterSparse", "abc", "abd" + strings.Repeat("z", 32) + strings.Repeat("abd", 4096)},
 		{"overlap", "aaa", strings.Repeat("aab", 4096)},
 		{"periodic", "abc", strings.Repeat("axy12345", 4096)},
 		{"sparse", "abc", strings.Repeat("field,", 4096)},

@@ -1,13 +1,23 @@
 --- a/src/regexp/literal.go
 +++ b/src/regexp/literal.go
+@@ -15,8 +15,8 @@
+ 	pos := 0
+ 	if len(lit) >= 2 && len(lit) <= 64 && len(s) >= 128 {
+ 		end := len(s) - len(lit) + 1
++		var delta int
+ 		for range 2 {
+-			var delta int
+ 			switch v := any(s).(type) {
+ 			case string:
+ 				delta = strings.IndexByte(v[pos:end], lit[0])
 @@ -32,7 +32,9 @@
  			}
  			pos++
  		}
 -		if pos <= 128 {
-+		// When both probes fail in the first 16 bytes, Index can
-+		// switch to its architecture-specific dense search quickly.
-+		if pos > 16 && pos <= 128 {
++		// Closely spaced false starts favor Index's dense search.
++		// Measure the gap independently of any leading non-matches.
++		if delta >= 8 && pos <= 128 {
  			pos += pairStart(s[pos:], lit)
  		}
  	}
@@ -21,7 +31,7 @@
 +// TestLiteralProbeDensity exercises both sides of the dense-search cutoff
 +// with a match immediately after the second false start and at the end.
 +func TestLiteralProbeDensity(t *testing.T) {
-+	for _, gap := range []int{0, 1, 12, 13, 14, 15, 16, 125, 126, 127} {
++	for _, gap := range []int{0, 1, 4, 5, 6, 7, 8, 121, 122, 123, 124, 125} {
 +		prefix := "abd" + strings.Repeat("z", gap) + "abd"
 +		for _, tail := range []string{"abc" + strings.Repeat("abd", 64), strings.Repeat("abd", 64) + "abc", strings.Repeat("abd", 64)} {
 +			s := prefix + tail
