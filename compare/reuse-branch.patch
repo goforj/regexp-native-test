@@ -1,0 +1,230 @@
+diff --git a/src/regexp/density_test.go b/src/regexp/density_test.go
+--- a/src/regexp/density_test.go
++++ b/src/regexp/density_test.go
+@@ -6,6 +6,7 @@
+ 
+ import (
+ 	"reflect"
++	"slices"
+ 	"strings"
+ 	"testing"
+ )
+@@ -15,8 +16,8 @@
+ func TestFactoredPrefix(t *testing.T) {
+ 	for _, expr := range []string{`cat|cow`, `c(?:ow|at)`, `Sherlock|Street`, `a(?:bd|cc)`, `x(?:β.|a+z)`, `c(?:a.*z|ow)`} {
+ 		re := MustCompile(expr)
+-		p, ok := re.plan.(*prefixProbe)
+-		if !ok || len(p.literal) != 1 {
++		_, ok := re.plan.(prefixBranch)
++		if !ok || len(re.prefix) != 1 || re.prefixEnd == 0 {
+ 			t.Fatalf("missing probe for %s", expr)
+ 		}
+ 		ref := *re
+@@ -37,3 +38,34 @@
+ 		}
+ 	}
+ }
++
++// TestPrefixBranch checks repetition, equal exits, captures, and the last
++// possible start. The general engine provides the offsets in both modes.
++func TestPrefixBranch(t *testing.T) {
++	for _, expr := range []string{`a+b+`, `a+?b+`, `a+ab`, `a+?ab`, `a(?:b(.*)|c(.)?)`, `(a)(?:β|bc)`, `x(?:βa|γb)`, `x(?:a.*z|b)`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(prefixBranch); !ok {
++			t.Fatalf("no branch for %s", expr)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, s := range []string{"", "a", "ax", "aaaaab", "aca", "xβaxγb", "abcaβ", "\xffx\xcexa\x80xb", strings.Repeat("a", 256) + "b", "xa" + strings.Repeat("!", 256) + "xb"} {
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
++					t.Fatalf("%s on %.16q, want %v", expr, s, want)
++				}
++				if re.MatchReader(strings.NewReader(s)) != (len(want) != 0) {
++					t.Fatalf("reader mismatch for %s on %.16q", expr, s)
++				}
++			}
++		}
++	}
++	re := MustCompile(`x(?:a.*z|b)`)
++	s := "xxa" + strings.Repeat("!", 256) + "xb"
++	pos, _, done := searchBranch(re, s, 0)
++	if done || pos != 1 || !slices.Equal(re.FindStringIndex(s), []int{len(s) - 2, len(s)}) {
++		t.Fatalf("failed restart at %d, done=%t", pos, done)
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -673,6 +673,21 @@
+ 	if r == nil && ncap <= 2 && (re.plan != nil || re.prefixComplete) {
+ 		var start, end int
+ 		switch p := re.plan.(type) {
++		case prefixBranch:
++			if re.longest {
++				goto General
++			}
++
++			var done bool
++			if b != nil {
++				start, end, done = searchBranch(re, b, pos)
++			} else {
++				start, end, done = searchBranch(re, s, pos)
++			}
++			if !done {
++				pos = start
++				goto General
++			}
+ 		case *prefixProbe:
+ 			if re.longest {
+ 				goto General
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -5,8 +5,10 @@
+ package regexp
+ 
+ import (
++	"bytes"
+ 	"regexp/syntax"
+ 	"slices"
++	"strings"
+ 	"unicode/utf8"
+ )
+ 
+@@ -20,9 +22,13 @@
+ 	extend  bool
+ }
+ 
++// prefixBranch uses the prefix and continuation already stored on Regexp.
++// A one-pass program owns those fields exclusively and never uses this plan.
++type prefixBranch struct{}
++
+ // compileProbe accepts only exact ASCII bytes. Each occurrence starts
+ // on a rune boundary even when the surrounding input is malformed.
+-func compileProbe(re *Regexp) *prefixProbe {
++func compileProbe(re *Regexp) any {
+ 	if re.prefixComplete || re.cond&syntax.EmptyBeginText != 0 {
+ 		return nil
+ 	}
+@@ -51,10 +57,12 @@
+ 		// the prefix. Only try a single byte when each arm starts
+ 		// with another exact rune. Exclude empty arms.
+ 		branch := &re.prog.Inst[pc]
+-		if n == 0 || len(re.prefix) != 1 || branch.Op != syntax.InstAlt ||
++		if n == 0 || len(re.prefix) != 1 || re.cond != 0 || branch.Op != syntax.InstAlt ||
+ 			re.prog.Inst[branch.Out].Op != syntax.InstRune1 || re.prog.Inst[branch.Arg].Op != syntax.InstRune1 {
+ 			return nil
+ 		}
++		re.prefixEnd = pc
++		return prefixBranch{}
+ 	}
+ 	p := &prefixProbe{pc: pc}
+ 	if len(re.prefix) >= n {
+@@ -125,6 +133,53 @@
+ 		return (&inputBytes{v}).context(pos)
+ 	}
+ 	panic("unreachable")
++}
++
++// searchBranch skips an impossible pair of initial bytes before paying for
++// the verifier stack. Only disjoint ASCII choices can select an arm directly.
++func searchBranch[S string | []byte](re *Regexp, s S, pos int) (int, int, bool) {
++	code := re.prog.Inst
++	branch := &code[re.prefixEnd]
++	left, right := &code[branch.Out], &code[branch.Arg]
++	a, b := left.Rune[0], right.Rune[0]
++	credit := 128
++	for pos < len(s)-1 {
++		var delta int
++		switch v := any(s).(type) {
++		case string:
++			delta = strings.IndexByte(v[pos:], re.prefix[0])
++		case []byte:
++			delta = bytes.IndexByte(v[pos:], re.prefix[0])
++		}
++		if delta < 0 || pos+delta == len(s)-1 {
++			break
++		}
++		pos += delta
++		pc, at := re.prefixEnd, pos+1
++		// Keep the original branch for non-ASCII input and for arms
++		// that can both match, including a loop with an equal exit.
++		if c := rune(s[at]); c < utf8.RuneSelf && a != b {
++			switch c {
++			case a:
++				pc = left.Out
++			case b:
++				pc = right.Out
++			default:
++				pos++
++				continue
++			}
++			at++
++		}
++		credit = min(128, credit+min(delta, 128))
++		if end := probeEnd(re.prog, s, pc, at, &credit); end >= 0 {
++			return pos, end, true
++		}
++		if credit == 0 {
++			return pos, 0, false
++		}
++		pos++
++	}
++	return -1, 0, true
+ }
+ 
+ // searchProbe tries overlapping occurrences in order. Every failed attempt
+diff --git a/src/regexp/probe_test.go b/src/regexp/probe_test.go
+--- a/src/regexp/probe_test.go
++++ b/src/regexp/probe_test.go
+@@ -44,7 +44,7 @@
+ func TestPrefixProbeBounds(t *testing.T) {
+ 	for _, expr := range []string{`ab[0-9b]+X`, `ab[0-9b]{200}X`, `ab(?:[0-9]?)*X`} {
+ 		re := MustCompile(expr)
+-		p := compileProbe(re)
++		p, _ := compileProbe(re).(*prefixProbe)
+ 		if p == nil {
+ 			t.Fatal(expr)
+ 		}
+@@ -67,7 +67,7 @@
+ // TestPrefixProbeOverlap ensures a failed prefix does not hide its own suffix.
+ func TestPrefixProbeOverlap(t *testing.T) {
+ 	re := MustCompile(`aa[bc]`)
+-	p := compileProbe(re)
++	p, _ := compileProbe(re).(*prefixProbe)
+ 	if p == nil {
+ 		t.Fatal("missing prefix")
+ 	}
+@@ -94,7 +94,7 @@
+ 		`ab[0-9]+(?:90)?`, `ab[0-9]+Σ`, `ab[\x00-\x1f]+x`, `ab[0-9]([0-9]+)?`,
+ 	} {
+ 		re := MustCompile(expr)
+-		p := compileProbe(re)
++		p, _ := compileProbe(re).(*prefixProbe)
+ 		if p == nil || p.count == 0 {
+ 			t.Fatalf("missing class in %q", expr)
+ 		}
+@@ -120,7 +120,7 @@
+ 		}
+ 	}
+ 	for _, expr := range []string{`ab[ab]+`, `ab[^b]+`, `ab[αβ]+`, `ab(?i:k)`, `ab[0-9]?`} {
+-		if p := compileProbe(MustCompile(expr)); p == nil || p.count != 0 {
++		if p, _ := compileProbe(MustCompile(expr)).(*prefixProbe); p == nil || p.count != 0 {
+ 			t.Fatal(expr)
+ 		}
+ 	}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -86,7 +86,7 @@
+ 	prefix         string         // required prefix in unanchored matches
+ 	prefixBytes    []byte         // prefix, as a []byte
+ 	prefixRune     rune           // first rune in prefix
+-	prefixEnd      uint32         // pc for last rune in prefix
++	prefixEnd      uint32         // pc to resume after prefix
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match

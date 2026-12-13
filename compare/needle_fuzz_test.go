@@ -6,22 +6,29 @@ import (
 	"testing"
 )
 
-// FuzzLiteralDensity targets both short probes and bounded block transitions.
-func FuzzLiteralDensity(f *testing.F) {
-	for _, lit := range []string{"a", "abc", "aaab", "aba", "x\xff", "界語", strings.Repeat("x", 33)} {
-		f.Add(lit, "abd", uint8(0))
-		f.Add(lit, "abc", uint8(63))
+// FuzzBranchLoop exercises coincident and distinct exits of a repetition
+// before checking both byte offsets and submatches against the NFA.
+func FuzzBranchLoop(f *testing.F) {
+	for _, seed := range []string{"", "aab", "ab", "xabβ", "\xffa", "aaaab", strings.Repeat("a", 260)} {
+		for i := byte(0); i < 8; i++ {
+			f.Add(i, seed)
+		}
 	}
-	f.Fuzz(func(t *testing.T, lit, text string, gap uint8) {
-		if len(text) > 256 || len(lit) > 128 {
+	f.Fuzz(func(t *testing.T, n byte, text string) {
+		if len(text) > 512 {
 			t.Skip()
 		}
-		s := strings.Repeat(text+strings.Repeat("!", int(gap)), 17)
-		for _, input := range []string{s, s + lit} {
-			want := strings.Index(input, lit)
-			if indexLiteral(input, lit) != want || indexLiteral([]byte(input), lit) != want {
-				t.Fatalf("%q gap=%d unit=%q, want %d", lit, gap, text, want)
-			}
+		tests := [...]string{"a+b+", "a+ab", "a+?b+", "a+?ab", "a(?:bc|β)", "x(?:βa|γb)", "(a)(?:β|bc)", "a(?:b(.*?)z|c)"}
+		re := MustCompile(tests[int(n)%len(tests)])
+		if _, ok := re.plan.(prefixBranch); !ok {
+			t.Fatalf("missing branch for %s", re)
+		}
+		ref := *re
+		ref.plan, ref.maxBitStateLen = nil, 0
+		s := "axβ" + text + "aβabcaabxγb"
+		want := ref.FindAllStringIndex(s, -1)
+		if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
+			t.Fatalf("%s on %q, want %v", re, s, want)
 		}
 	})
 }
@@ -45,7 +52,7 @@ func FuzzFactoredPrefix(f *testing.F) {
 		if err != nil {
 			t.Skip()
 		}
-		if p, ok := re.plan.(*prefixProbe); !ok || len(p.literal) != 1 {
+		if _, ok := re.plan.(prefixBranch); !ok {
 			t.Skip()
 		}
 		ref := *re

@@ -40,6 +40,16 @@ add('prefix-early','cat|cow','cat'+'d'*65536)
 add('prefix-dense','cat|cow','catcow'*2048)
 add('prefix-fallback','c(?:a.*z|ow)','ca'+'!'*8192+'cow')
 add('prefix-late','cat|cow','d'*65536+'cow')
+add('prefix-common','cat|cow','can circle ice cow. '*5000)
+add('prefix-mixed','x(?:βa|γb)','xa-xβb-xγγ-xβa-xγb '*2048)
+add('prefix-capture','(a)(?:β|bc)','acbd-aa-abc-aβ '*4096)
+add('prefix-missing','cat|cow','cannot call case code. '*4096)
+add('loop-dense','a+b+','acddeeabbax'*4096)
+add('loop-equal','a+ab','aaaaac-aab '*2048)
+add('loop-equal-lazy','a+?ab','aaaaac-aab '*2048)
+add('loop-late','a+b+','a'*65536+'b')
+add('loop-miss','a+b+','a'*65536)
+add('loop-alternate','a(?:b.*?z|c)','ab'+'!'*50000+'ac')
 names=['stock','single','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:

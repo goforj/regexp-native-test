@@ -1,7 +1,7 @@
-name: Test sparse literals and factored prefixes on native Linux runners
+name: Test allocation-free branch plans on native Linux runners
 on:
   push:
-    branches: [validate-literal-density]
+    branches: [validate-prefix-branch]
 permissions:
   contents: read
 jobs:

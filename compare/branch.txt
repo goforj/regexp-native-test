@@ -1,0 +1,14 @@
+a+b+
+a+?b+
+a+ab
+a+?ab
+a(?:bc|β)
+x(?:βa|γb)
+(a)(?:β|bc)
+a(?:b(.*?)z|c)
+x(?:a.*z|b)
+a(?:ba|ca)*
+x(?:abcd|bcd)
+(foo|far)
+cat|crow
+S(?:herlock|treet)
