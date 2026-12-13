@@ -34,18 +34,18 @@ bootstrap() {
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
     if test "$SUITE" = distribution; then
-        git -C "$work/stock" apply --whitespace=error "$in/integrated.patch"
+        git -C "$work/stock" apply --whitespace=error "$in/candidate.patch"
         (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi
     (cd "$work/stock/src" && ./make.bash)
     cp -a "$work/stock" "$work/trial"
     export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
-    git -C "$TRIAL" apply --check "$in/search.patch"
-    git -C "$TRIAL" apply "$in/search.patch"
+    git -C "$TRIAL" apply --check "$in/integrated.patch"
+    git -C "$TRIAL" apply "$in/integrated.patch"
     git -C "$TRIAL" diff --check
     cp -a "$work/stock" "$work/probe"
-    git -C "$work/probe" apply --whitespace=error "$in/integrated.patch"
+    git -C "$work/probe" apply --whitespace=error "$in/candidate.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
@@ -58,7 +58,7 @@ cd "$in"
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
-    "$GOROOT/bin/go" test -count=1 -run '^Test(BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
@@ -78,7 +78,7 @@ for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "sto
         "$work/$side.literal" -test.bench=. -test.benchtime=80ms -test.benchmem >>"$out/$side.literal"
     done
 done
-for suite in corpus rsc extra leipzig followup; do
+for suite in corpus rsc extra leipzig followup source edges; do
     mkdir "$out/$suite"
     python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
 done

@@ -1,7 +1,7 @@
-name: Verify combined search improvements against stock and Rust
+name: Check regexp iteration and search improvements
 on:
   push:
-    branches: [validate-integrated]
+    branches: [validate-iteration]
 permissions:
   contents: read
 jobs:
