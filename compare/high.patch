@@ -54,7 +54,7 @@ diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
  		z := archsimd.LoadUint8x32([]byte(s[i : i+32]))
 -		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8())
 +		// Mask after shifting to discard bits from adjacent bytes.
-+		upper := x.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(low)
++		upper := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
 +		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8()).And(hi.LookupModOrZeroGrouped(upper.BitsToInt8()))
  		second := b.LookupModOrZeroGrouped(y.And(low).BitsToInt8())
  		third := c.LookupModOrZeroGrouped(z.And(low).BitsToInt8())
@@ -73,7 +73,7 @@ diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
  		z := archsimd.LoadUint8x16(buf[:])
 -		first := a.LookupModOrZero(x.And(low).BitsToInt8())
 +		// Mask after shifting to discard bits from adjacent bytes.
-+		upper := x.AsUint16x8().ShiftAllRight(4).AsUint8x16().And(low)
++		upper := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
 +		first := a.LookupModOrZero(x.And(low).BitsToInt8()).And(hi.LookupModOrZero(upper.BitsToInt8()))
  		second := b.LookupModOrZero(y.And(low).BitsToInt8())
  		third := c.LookupModOrZero(z.And(low).BitsToInt8())
