@@ -1,0 +1,289 @@
+diff --git a/src/regexp/class_test.go b/src/regexp/class_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/class_test.go
+@@ -0,0 +1,128 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestInitialClass checks which programs guarantee a disjoint separator.
++func TestInitialClass(t *testing.T) {
++	for _, tt := range []struct {
++		expr string
++		sep  int
++	}{
++		{`[a-z]+@`, '@'}, {`(\w+?)(://)`, ':'}, {`[ab]+\x00`, 0},
++		{`(?:[a-z]+@)?`, -1}, {`a+@`, -1}, {`[a-z]+z`, -1},
++		{`[a-z]@?`, -1}, {`[a-z](xx|yy)`, -1}, {`[a-z]+(?i:x)`, -1},
++		{`[a-z]+界`, -1}, {`[a-z界]+@`, -1}, {`[a-z]+\b@`, -1},
++		{`[ab]+`, -1}, {`[a-z]+(@|:)`, -1}, {`([a-z])+@`, -1},
++		{strings.Repeat("(", 256) + "[ab]+" + strings.Repeat(")", 256) + "@", '@'},
++	} {
++		re := MustCompile(tt.expr)
++		class, sep := initialClass(re.prog)
++		if (class == nil) != (sep == nil) {
++			t.Fatalf("%q returned only one instruction", tt.expr)
++		}
++		if (sep != nil) != (tt.sep >= 0) || sep != nil && int(sep.Rune[0]) != tt.sep {
++			t.Errorf("%q got %v, want %d", tt.expr, sep, tt.sep)
++		}
++	}
++}
++
++// TestClassRun forces the NFA so short examples exercise captures on both sides of a run.
++func TestClassRun(t *testing.T) {
++	for _, tt := range []struct{ expr, text string }{
++		{`(([ab]+)(@))(x|xx)`, "@@!aab@xxab@x"},
++		{`([ab]+?)@(?:(x)\b|xx)`, "\xffab@!界aaa@xx"},
++		{`[0-9]+\x00(.*)$`, "!\x00\x00123\x00\xff"},
++		{`[a-z]+@\B`, "ab@!xyz@abc"},
++		{`(\w+)://([^ ]+)`, "東京https://a https://b"},
++		{`[ab]+@.*Z`, "aa@aaa@!"},
++		{`[ab]+@`, "abc@@@"},
++		{`[ab]+@(x|ab@x)`, "ab@ab@x"},
++		{`[ab]+@$`, "aa@abb@"},
++		{`[ab]+@\b`, "ab@!a@z"},
++		{`[ab]+@(x|xx)`, "ab@xxab@x"},
++		{`[ab]+@(.*)Z`, "a@a@Z"},
++		{`[ab]+@x`, "b@ab@x"},
++		{`(([ab]+)(@)a?)+b`, "!aba@ab@b"},
++		{`[ab]+@(?m:$|^)`, "aa@b@\nba@"},
++	} {
++		re := MustCompile(tt.expr)
++		if class, _ := initialClass(re.prog); class == nil {
++			t.Fatalf("missed %q", tt.expr)
++		}
++		// Compare against the bounded backtracker on these short inputs.
++		stock := *re
++		re.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest, stock.longest = longest, longest
++			if re.MatchString(tt.text) != stock.MatchString(tt.text) {
++				t.Errorf("MatchString mismatch for %q on %q", tt.expr, tt.text)
++			}
++			if got, want := re.FindAllStringIndex(tt.text, -1), stock.FindAllStringIndex(tt.text, -1); !reflect.DeepEqual(got, want) {
++				t.Errorf("%q on %q longest=%t got %v, want %v", tt.expr, tt.text, longest, got, want)
++			}
++			want := stock.FindAllStringSubmatchIndex(tt.text, -1)
++			if got := re.FindAllStringSubmatchIndex(tt.text, -1); !reflect.DeepEqual(got, want) {
++				t.Errorf("%q on %q longest=%t got %v, want %v", tt.expr, tt.text, longest, got, want)
++			}
++			if got := re.FindAllSubmatchIndex([]byte(tt.text), -1); !reflect.DeepEqual(got, want) {
++				t.Errorf("%q on bytes %q longest=%t got %v, want %v", tt.expr, tt.text, longest, got, want)
++			}
++		}
++	}
++}
++
++// TestClassOverlap keeps starts that precede the failure of an earlier
++// suffix, even when the queue empties partway through a class run.
++func TestClassOverlap(t *testing.T) {
++	for _, tt := range []struct {
++		text string
++		want []int
++	}{
++		{"m@abcd@ok", []int{2, 9, 2, 6, 6, 7, 7, 9}},
++		{"m@ab@ok", []int{2, 7, 2, 4, 4, 5, 5, 7}},
++		{"m@ab@ok!", []int{0, 8, 0, 1, 1, 2, 2, 8}},
++		{"m@a\xffb@ok", []int{4, 8, 4, 5, 5, 6, 6, 8}},
++		{"m@ab@@ok", nil},
++	} {
++		re := MustCompile(`([a-z]+)(@)(abC|ab@ok!|ok)`)
++		re.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			if got := re.FindStringSubmatchIndex(tt.text); !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("%q longest=%t got %v, want %v", tt.text, longest, got, tt.want)
++			}
++			if got := re.FindSubmatchIndex([]byte(tt.text)); !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("bytes %q longest=%t got %v, want %v", tt.text, longest, got, tt.want)
++			}
++		}
++	}
++}
++
++// BenchmarkClassRun exercises both selective and frequent separators in the NFA.
++func BenchmarkClassRun(b *testing.B) {
++	re := MustCompile(`[a-z]+@[a-z]+\.[a-z]+`)
++	for _, tt := range []struct{ name, block string }{
++		{"Sparse", strings.Repeat("word ", 256) + "user@example.org "},
++		{"Dense", "a@b@c@"},
++		{"NoSeparator", "word "},
++		{"NoClass", "@@ "},
++		{"Hits", "a@b.c "},
++	} {
++		b.Run(tt.name, func(b *testing.B) {
++			text := strings.Repeat(tt.block, (1<<20)/len(tt.block))
++			b.SetBytes(int64(len(text)))
++			for b.Loop() {
++				for range re.AllStringIndex(text) {
++				}
++			}
++		})
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -5,9 +5,12 @@
+ package regexp
+ 
+ import (
++	"bytes"
+ 	"io"
+ 	"regexp/syntax"
++	"strings"
+ 	"sync"
++	"unicode/utf8"
+ )
+ 
+ // A queue is a 'sparse array' holding pending threads of execution.
+@@ -181,6 +184,11 @@
+ 	for i := range m.matchcap {
+ 		m.matchcap[i] = -1
+ 	}
++	if m.re.prefix == "" && i.canCheckPrefix() {
++		if class, sep := initialClass(m.p); class != nil {
++			return m.matchClass(i, pos, class, sep)
++		}
++	}
+ 	runq, nextq := &m.q0, &m.q1
+ 	r, r1 := endOfText, endOfText
+ 	width, width1 := 0, 0
+@@ -240,6 +248,127 @@
+ 	}
+ 	m.clear(nextq)
+ 	return m.matched
++}
++
++// initialClass recognizes a leading ASCII class repeated one or more times
++// followed by a literal ASCII byte outside the class, as in [a-z]+@.
++// Captures do not affect which input positions can start a match.
++func initialClass(p *syntax.Prog) (*syntax.Inst, *syntax.Inst) {
++	pc := uint32(p.Start)
++	for p.Inst[pc].Op == syntax.InstCapture {
++		pc = p.Inst[pc].Out
++	}
++	c := &p.Inst[pc]
++	if c.Op != syntax.InstRune || len(c.Rune) < 2 || c.Rune[len(c.Rune)-1] >= utf8.RuneSelf {
++		return nil, nil
++	}
++	alt := &p.Inst[c.Out]
++	if alt.Op != syntax.InstAlt {
++		return nil, nil
++	}
++	var next uint32
++	switch pc {
++	case alt.Out:
++		next = alt.Arg
++	case alt.Arg:
++		next = alt.Out
++	default:
++		return nil, nil
++	}
++	for p.Inst[next].Op == syntax.InstCapture {
++		next = p.Inst[next].Out
++	}
++	sep := &p.Inst[next]
++	if sep.Op != syntax.InstRune1 || sep.Rune[0] >= utf8.RuneSelf || c.MatchRune(sep.Rune[0]) {
++		return nil, nil
++	}
++	return c, sep
++}
++
++// matchClass starts the suffix after each separator with a nonempty
++// class run to its left. Earlier matches keep their priority in the queue.
++// When no suffix is active, a byte search skips directly to the separator.
++func (m *machine) matchClass(i input, pos int, class, sep *syntax.Inst) bool {
++	runq, nextq := &m.q0, &m.q1
++	from := pos
++	delim := sep.Rune[0]
++	r, width := endOfText, 0
++	for {
++		if len(runq.dense) == 0 {
++			if m.matched {
++				break
++			}
++			n := -1
++			switch in := i.(type) {
++			case *inputString:
++				n = strings.IndexByte(in.str[pos:], byte(delim))
++			case *inputBytes:
++				n = bytes.IndexByte(in.str[pos:], byte(delim))
++			}
++			if n < 0 {
++				break
++			}
++			pos += n
++			r, width = delim, 1
++		}
++		next, size := i.step(pos + width)
++		flag := newLazyFlag(r, next)
++		if len(runq.dense) != 0 {
++			m.step(runq, nextq, pos, pos+width, r, &flag)
++			if width == 0 || m.matched && len(m.matchcap) == 0 {
++				m.clear(nextq)
++				break
++			}
++		}
++		if r == delim && !m.matched {
++			// Even if an earlier suffix just failed, the next run can
++			// have begun while it was active. Never cross the search
++			// offset or a previous separator, which is outside the class.
++			start := pos
++			for start > from {
++				c, _ := i.step(start - 1)
++				if !class.MatchRune(c) {
++					break
++				}
++				start--
++			}
++			if start < pos {
++				if len(m.matchcap) != 0 {
++					m.matchcap[0] = start
++					if len(m.matchcap) > 2 {
++						m.classCaptures(class, start, pos)
++					}
++				}
++				m.add(nextq, sep.Out, pos+1, m.matchcap, &flag, nil)
++			}
++			from = pos + 1
++		}
++		pos += width
++		r, width = next, size
++		runq, nextq = nextq, runq
++	}
++	return m.matched
++}
++
++// classCaptures records the two straight-line sequences of captures
++// recognized by initialClass. No capture is inside the class loop.
++func (m *machine) classCaptures(class *syntax.Inst, start, end int) {
++	inst := m.p.Inst
++	for pc := uint32(m.p.Start); inst[pc].Op == syntax.InstCapture; pc = inst[pc].Out {
++		if n := inst[pc].Arg; int(n) < len(m.matchcap) {
++			m.matchcap[n] = start
++		}
++	}
++	alt := &inst[class.Out]
++	pc := alt.Out
++	if &inst[pc] == class {
++		pc = alt.Arg
++	}
++	for ; inst[pc].Op == syntax.InstCapture; pc = inst[pc].Out {
++		if n := inst[pc].Arg; int(n) < len(m.matchcap) {
++			m.matchcap[n] = end
++		}
++	}
+ }
+ 
+ // clear frees all threads on the thread queue.

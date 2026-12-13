@@ -1,7 +1,7 @@
-name: Separator layout controls
+name: Compare queued regexp suffixes
 on:
   push:
-    branches: [separator-layouts]
+    branches: [validate-queue-separator]
 permissions:
   contents: read
 jobs:
@@ -34,13 +34,13 @@ jobs:
         with:
           go-version: '1.27.0'
           cache: false
-      - name: Compare identical layout seeds on pinned Go
+      - name: Check match offsets and measure against stock Go
         run: bash separator/check.sh
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: layouts-${{ matrix.os }}-${{ matrix.arch }}
+          name: queue-${{ matrix.os }}-${{ matrix.arch }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
