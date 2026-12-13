@@ -85,9 +85,9 @@ export GOMAXPROCS=1
 for i in {1..8}; do
     if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
     for side in $order; do
-        for suite in 0.std 0.scan outside end; do
-            echo "round $i" >>"$out/$side.$suite"
-            "$work/$side.$suite" -test.run='^$' -test.bench=. -test.benchtime=85ms -test.benchmem >>"$out/$side.$suite"
+        for suite in -0.std -0.scan .outside .end; do
+            echo "round $i" >>"$out/$side.full$suite"
+            "$work/$side$suite" -test.run='^$' -test.bench=. -test.benchtime=85ms -test.benchmem >>"$out/$side.full$suite"
         done
     done
     echo "completed comparison $i"
