@@ -1,0 +1,60 @@
+"""Compare frequent, absent, ambiguous and long suffixes with the same spans."""
+import sys,subprocess as sp,json,hashlib
+from pathlib import Path
+work,out=map(Path,sys.argv[1:3])
+cases=[
+    ('request-start',r'(?m)REQ-[0-9]+Z$', 'REQ-123Z\n'+'row 12345\n'*3276),
+    ('request-miss',r'(?m)REQ-[0-9]+Z$', 'row 12345\n'*3276),
+    ('request-dense',r'(?m)REQ-[0-9]+Z$', 'REQ-123Z\n'*512),
+    ('request-early',r'(?m)REQ-[0-9]+Z$', 'REQ-12X\n'*256+'REQ-1Z\n'),
+    ('query',r'id=[0-9]+', 'item?a=1&id=76354&section=test\n'*4096),
+    ('word',r'version [0-9]+\.[0-9]+', 'status ok version 11.12\n'*512),
+    ('optional',r'logs?(?:/[^/ ]+)?','log/a logs/b log '*512),
+    ('overlapping',r'aa[bc]', 'aaaab aac '*512),
+    ('control-literal','abc','abc '*512),
+    ('control-class','[a-z]+','abc def '*512),
+    ('control-anchored','^abc[0-9]+$', 'abc123'),
+    ('control-short','ab.+', 'abc'),
+    ('unicode',r'ab\p{Greek}+', '行 abαβγ 123 '*2048),
+    ('fold',r'ab(?i:k|s)', 'abK abſ abc '*512),
+    ('end-hit',r'status:[0-9]+Z$', 'pending '*8192+'status:123Z'),
+    ('end-miss',r'status:[0-9]+Z$', 'pending '*8192+'status:123X'),
+    ('single-long-run',r'ab[0-9]+X','ab'+'1'*8192+'X'),
+    ('long-suffix',r'ab[0-9]{200}X',('ab'+'1'*200+'X')*64),
+    ('nested',r'ab(?:[a-z]+)*X', 'ab'+'a'*2048),
+    ('lazy',r'ab.*?Q','abhelloQ right '*1024),
+    ('miss-1MiB',r'ab[A-Z]+Q','field=1 '*131072),
+    ('late-1MiB',r'ab[A-Z]+Q','field=1 '*131072+'abABCQ'),
+    ('dense-fail',r'aa[bc]', 'a'*65536),
+    ('ambiguous',r'ab(?:a|aa)*X','ab'+'a'*2048),
+    ('word-boundary',r'(?m)^func [a-z]+', 'func name() {\n}\n'*4096),
+]
+sides=['stock','single','trial','probe','rust']
+manifest=[]
+for i,(name,expr,text) in enumerate(cases):
+    blob=text.encode()
+    manifest.append([name,expr,len(blob),hashlib.sha256(blob).hexdigest()])
+    (work/f'pattern{i}').write_text(expr+'\n')
+    (work/f'input{i}').write_bytes(blob)
+(out/'cases.json').write_text(json.dumps(manifest,indent=2)+'\n')
+if len(sys.argv)>3:sys.exit(0)
+def run(i,engine,mode):
+    return sp.check_output([work/(engine+'.warm'),work/f'input{i}',work/f'pattern{i}',mode],timeout=90)
+with (out/'offsets.jsonl').open('w') as f, (out/'measure.jsonl').open('w') as m:
+    for i,(name,expr,text) in enumerate(cases):
+        ref=None
+        for side in sides:
+            raw=run(i,side,'verify')
+            if ref is None:ref=raw
+            assert ref==raw,(name,side,len(raw),len(ref))
+            spans=[list(map(int,line.split())) for line in raw.splitlines()]
+            count=len(spans)
+            width=sum(hi-lo for _,lo,hi in spans)
+            print(json.dumps([i,side,count,width,hashlib.sha256(raw).hexdigest()]),file=f,flush=True)
+        for j in range(5):
+            for k in [0,1,4,2,3]:
+                side=sides[(j+k)%5]
+                v=list(map(int,run(i,side,'time').split()))
+                assert v[:3]==[0,count,width] and v[3]>=100000000 and v[4]>0
+                print(json.dumps([i,j,side,v]),file=m,flush=True)
+        print('checked',name,flush=True)

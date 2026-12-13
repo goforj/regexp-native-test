@@ -1,0 +1,290 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -673,6 +673,21 @@
+ 	if r == nil && ncap <= 2 && (re.plan != nil || re.prefixComplete) {
+ 		var start, end int
+ 		switch p := re.plan.(type) {
++		case *prefixProbe:
++			if re.longest {
++				goto General
++			}
++
++			var done bool
++			if b != nil {
++				start, end, done = searchProbe(re, p, b, pos)
++			} else {
++				start, end, done = searchProbe(re, p, s, pos)
++			}
++			if !done {
++				pos = start
++				goto General
++			}
+ 		case finalRunes:
+ 			if ncap == 0 && pos == 0 {
+ 				if matchFinalRune(re.prog, b, s) {
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/probe.go
+@@ -0,0 +1,152 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// prefixProbe records where to resume after an exact literal. Assertions
++// before the literal are checked separately at each candidate position.
++type prefixProbe struct {
++	literal string
++	pc      uint32
++}
++
++// compileProbe accepts only exact ASCII bytes. Each occurrence starts
++// on a rune boundary even when the surrounding input is malformed.
++func compileProbe(re *Regexp) *prefixProbe {
++	if re.prefixComplete || re.cond&syntax.EmptyBeginText != 0 {
++		return nil
++	}
++	pc := uint32(re.prog.Start)
++	var prefix [16]byte
++	n := 0
++	for remaining := 64; n < len(prefix); remaining-- {
++		if remaining == 0 {
++			return nil
++		}
++		i := &re.prog.Inst[pc]
++		switch {
++		case i.Op == syntax.InstCapture || i.Op == syntax.InstNop:
++		case n == 0 && i.Op == syntax.InstEmptyWidth:
++		case i.Op == syntax.InstRune1 && i.Rune[0] < utf8.RuneSelf:
++			prefix[n] = byte(i.Rune[0])
++			n++
++		default:
++			goto Done
++		}
++		pc = i.Out
++	}
++Done:
++	if n < 2 {
++		return nil
++	}
++	if len(re.prefix) >= n {
++		return &prefixProbe{re.prefix[:n], pc}
++	}
++	return &prefixProbe{string(prefix[:n]), pc}
++}
++
++// probeContext keeps the byte before a candidate visible to assertions.
++func probeContext[S string | []byte](s S, pos int) lazyFlag {
++	switch v := any(s).(type) {
++	case string:
++		return (&inputString{v}).context(pos)
++	case []byte:
++		return (&inputBytes{v}).context(pos)
++	}
++	panic("unreachable")
++}
++
++// searchProbe tries overlapping occurrences in order. Every failed attempt
++// consumes credit, replenished only as the search moves forward. On exhaustion
++// the ordinary matcher can safely restart at the unverified candidate.
++func searchProbe[S string | []byte](re *Regexp, p *prefixProbe, s S, pos int) (int, int, bool) {
++	credit := 128
++	for pos <= len(s)-len(p.literal) {
++		delta := indexLiteral(s[pos:], p.literal)
++		if delta < 0 {
++			break
++		}
++		pos += delta
++		if re.cond == 0 || probeContext(s, pos).match(re.cond) {
++			credit = min(128, credit+min(delta, 128))
++			end := probeEnd(re.prog, s, p.pc, pos+len(p.literal), &credit)
++			if end >= 0 {
++				return pos, end, true
++			}
++			if credit == 0 {
++				return pos, 0, false
++			}
++		}
++		pos++
++	}
++	return -1, 0, true
++}
++
++// probeEnd checks the suffix in leftmost-first order without submatches.
++// The fixed stack and instruction limit bound both nested alternatives and
++// empty cycles. A partial search never rules out a candidate.
++func probeEnd[S string | []byte](prog *syntax.Prog, s S, pc uint32, pos int, credit *int) int {
++	type alternative struct {
++		pc  uint32
++		pos int
++	}
++	var stack [32]alternative
++	n := 0
++	for *credit > 0 {
++		*credit--
++		i := &prog.Inst[pc]
++		pc = i.Out
++		switch i.Op {
++		case syntax.InstMatch:
++			return pos
++		case syntax.InstCapture, syntax.InstNop:
++			continue
++		case syntax.InstAlt, syntax.InstAltMatch:
++			if n == len(stack) {
++				*credit = 0
++				return -1
++			}
++			stack[n] = alternative{i.Arg, pos}
++			n++
++			continue
++		case syntax.InstEmptyWidth:
++			if probeContext(s, pos).match(syntax.EmptyOp(i.Arg)) {
++				continue
++			}
++		case syntax.InstRune1, syntax.InstRune, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
++			if pos < len(s) {
++				r, width := rune(s[pos]), 1
++				if r >= utf8.RuneSelf {
++					switch v := any(s).(type) {
++					case string:
++						r, width = utf8.DecodeRuneInString(v[pos:])
++					case []byte:
++						r, width = utf8.DecodeRune(v[pos:])
++					}
++				}
++				if i.Op == syntax.InstRune1 && r == i.Rune[0] ||
++					i.Op == syntax.InstRune && i.MatchRune(r) ||
++					i.Op == syntax.InstRuneAny || i.Op == syntax.InstRuneAnyNotNL && r != '\n' {
++					pos += width
++					continue
++				}
++			}
++		case syntax.InstFail:
++		default:
++			*credit = 0
++			return -1
++		}
++		if n == 0 {
++			return -1
++		}
++		n--
++		pc, pos = stack[n].pc, stack[n].pos
++	}
++	return -1
++}
+diff --git a/src/regexp/probe_test.go b/src/regexp/probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/probe_test.go
+@@ -0,0 +1,85 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestPrefixProbe compares both representations with the NFA. Captures
++// and longest-match requests must continue to use the ordinary engine.
++func TestPrefixProbe(t *testing.T) {
++	for _, expr := range []string{
++		`ab[0-9]+`, `(a)(b)(x|xy)`, `aa[bx]`, `ab(?:c?|d)*e`, `ab(?:a*)*b`,
++		`ab(?:|a)b`, `ab(a|aa)+x`, `ab\b`, `\bab\B`, `\Bab[0-9]*`, `\b\Bab.`,
++		`(?m)^ab.+$`, `(?m)ab$`, `ab.\z`, `ab(?:\x{FFFD}|Σ)+`, `ab(?i:k|s)`,
++		`ab[^\n]*?\b`, `ab(?s:.)`, `ab(?:z+|.??)`, `ab(.*)Z|ab(.)`, `ab\x{D800}`,
++		`abcdefghijklmnopQ[0-9]`, `ab\p{Greek}+\b`, `ab(?:[a-z]+|[A-Z]*)?`,
++	} {
++		re := MustCompile(expr)
++		ref := *re
++		if _, ok := ref.plan.(*prefixProbe); ok {
++			ref.plan = nil
++		}
++		ref.maxBitStateLen = 0
++		for _, s := range []string{"", "ab", "ab12", "aab", "aaab", "abaabaab", "!abc\naba\n", "abxyabx", "ab\xffaba\xe2", "abΣa abK", "ab\n", "abcdefghijklmnopQ9", strings.Repeat("ab123!", 90), "ab" + strings.Repeat("a", 200) + "bx"} {
++			for _, longest := range []bool{false, true} {
++				re.longest, ref.longest = longest, longest
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
++					t.Fatalf("expr=%q input=%q longest=%t got %v want %v", expr, s, longest, re.FindAllStringIndex(s, -1), want)
++				}
++			}
++		}
++	}
++}
++
++// TestPrefixProbeBounds forces both fixed limits and checks that restarting
++// the search preserves the leftmost candidate after a failed earlier one.
++func TestPrefixProbeBounds(t *testing.T) {
++	for _, expr := range []string{`ab[0-9]+X`, `ab[0-9]{200}X`, `ab(?:[0-9]?)*X`} {
++		re := MustCompile(expr)
++		p := compileProbe(re)
++		if p == nil {
++			t.Fatal(expr)
++		}
++		s := "ab!ab" + strings.Repeat("1", 200) + "X"
++		if expr == `ab(?:[0-9]?)*X` {
++			s = "!!!" + s[3:]
++		}
++		at, _, done := searchProbe(re, p, s, 0)
++		if done || at != 3 || !slices.Equal(re.FindStringIndex(s), []int{3, len(s)}) {
++			t.Fatalf("expr=%q start=%d done=%t match=%v", expr, at, done, re.FindStringIndex(s))
++		}
++	}
++	for _, expr := range []string{`abc`, `^ab.`, `(?i)abc`, `a[0-9]`, `\x{FFFD}ab`, `[a-z]bc`, `\x{D800}ab`} {
++		if compileProbe(MustCompile(expr)) != nil {
++			t.Fatal(expr)
++		}
++	}
++}
++
++// TestPrefixProbeOverlap ensures a failed prefix does not hide its own suffix.
++func TestPrefixProbeOverlap(t *testing.T) {
++	re := MustCompile(`aa[bc]`)
++	p := compileProbe(re)
++	if p == nil {
++		t.Fatal("missing prefix")
++	}
++	for _, tc := range []struct {
++		input      string
++		start, end int
++	}{
++		{"aaab", 1, 4}, {"aaaac", 2, 5}, {"xaa", -1, 0}, {"aaaa", -1, 0},
++	} {
++		start, end, done := searchProbe(re, p, tc.input, 0)
++		if !done || start != tc.start || end != tc.end {
++			t.Fatalf("%q got %d,%d complete=%t", tc.input, start, end, done)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -228,6 +228,14 @@
+ 			regexp.plan = finalRunes(mask)
+ 		} else if mask != 0 {
+ 			regexp.plan = mask
++		}
++	}
++	if regexp.onepass == nil {
++		switch regexp.plan.(type) {
++		case nil, *startFilter:
++			if p := compileProbe(regexp); p != nil {
++				regexp.plan = p
++			}
+ 		}
+ 	}
+ 	if regexp.prefix != "" {

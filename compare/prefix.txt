@@ -1,0 +1,28 @@
+ab[0-9]+
+(ab)(c|cd)
+aa[bc]
+ab(?:c?|d)*e
+ab(?:a*)*b
+ab(?:|a)b
+ab(a|aa)+x
+ab\b
+\bab\B
+\Bab[0-9]*
+\b\Bab.
+(?m)^ab.+$
+(?m)ab$
+ab.\z
+ab(?:\x{FFFD}|Σ)+
+ab(?i:k|s)
+ab[^\n]*?\b
+ab(?s:.)
+ab(?:z+|.??)
+ab(.*)Z|ab(.)
+ab\x{D800}
+abcdefghijklmnopQ[0-9]
+ab\p{Greek}+\b
+ab(?:[a-z]+|[A-Z]*)?
+(?m)^func (?:\([^)\n]+\) )?([a-zA-Z_][a-zA-Z_0-9]*)\(
+(?m)^type ([A-Za-z0-9_]+) (struct|interface)
+(?m)REQ-[0-9]+Z$
+https?://[^\x09\x0A\x0D "<>]+

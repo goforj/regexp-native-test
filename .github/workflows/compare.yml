@@ -1,7 +1,7 @@
-name: Measure 16-byte string searches on Linux amd64
+name: Check bounded prefix verification on native Linux runners
 on:
   push:
-    branches: [validate-narrow-panel]
+    branches: [validate-prefix-check]
 permissions:
   contents: read
 jobs:
@@ -13,11 +13,19 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: standard
+            suite: package
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: package
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: panel
+            suite: standard
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: standard
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
