@@ -1,0 +1,14 @@
+begin.{3,64}end
+begin.{3,64}?end
+(?s)begin.{0,16}end
+begin(?:\s*.+\s*){0,3}end
+begin(?:\s*.+\s*){0,3}?end
+begin(?:[\n,]*.+[\n,]*){1,3}end
+aaa(?:\s*.+\s*){0,3}aa
+aaa.{0,8}aa
+abc.{1,4}xyz|xyz.{1,4}abc
+abc(?:\s*.+\s*){0,2}xyz|xyz(?:\s*.+\s*){0,2}abc
+abc(?:\s*.+\s*){0,2}xyz|xyz.{0,12}abc
+Holmes.{0,25}Watson|Watson.{0,25}Holmes
+Holmes(?:\s*.+\s*){0,10}Watson|Watson(?:\s*.+\s*){0,10}Holmes
+Tom.{10,25}river|river.{10,25}Tom

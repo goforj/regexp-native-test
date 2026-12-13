@@ -822,7 +822,7 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
  )
  
  // A queue is a 'sparse array' holding pending threads of execution.
-@@ -194,6 +197,15 @@
+@@ -194,6 +197,18 @@
  	} else {
  		flag = i.context(pos)
  	}
@@ -832,13 +832,16 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
 +	}
 +	window := m.re.window
 +	starts, _ := m.re.plan.(*startFilter)
++	if g, ok := m.re.plan.(*gapSearch); ok {
++		starts = g.starts
++	}
 +	infix, _ := m.re.plan.(*infixFilter)
 +	search := (infix != nil || starts != nil || class != nil || m.re.prefix != "" || window.size != 0) && i.canCheckPrefix()
 +	next := pos
  	for {
  		if len(runq.dense) == 0 {
  			if startCond&syntax.EmptyBeginText != 0 && pos != 0 {
-@@ -204,15 +216,67 @@
+@@ -204,15 +219,67 @@
  				// Have match; finished exploring alternatives.
  				break
  			}
@@ -914,7 +917,7 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
  			}
  		}
  		if !m.matched {
-@@ -240,6 +304,73 @@
+@@ -240,6 +307,73 @@
  	}
  	m.clear(nextq)
  	return m.matched
@@ -988,7 +991,7 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
  }
  
  // clear frees all threads on the thread queue.
-@@ -524,14 +655,151 @@
+@@ -524,14 +658,162 @@
  		dstCap = arrayNoInts[:0:0]
  	}
  
@@ -1011,6 +1014,17 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
 +	if r == nil && ncap <= 2 && (re.plan != nil || re.prefixComplete) {
 +		var start, end int
 +		switch p := re.plan.(type) {
++		case *gapSearch:
++			var done bool
++			if b != nil {
++				start, end, done = searchGap(b, pos, p, re.longest)
++			} else {
++				start, end, done = searchGap(s, pos, p, re.longest)
++			}
++			if !done {
++				pos = start
++				goto General
++			}
 +		case *startFilter:
 +			if p.paths[0][0] == 0 {
 +				goto General
@@ -1211,6 +1225,348 @@ new file mode 100644
 +	for _, p := range []string{`.*(abc|xyz)`, `.{0,65}(abc|xyz)`, `.abc|.xy`, `.abc|.\w*`, `..a.c`, `(?:abc|xyz)?`} {
 +		if _, ok := MustCompile(p).plan.(*startFilter); ok {
 +			t.Fatalf("unexpected plan for %q", p)
++		}
++	}
++}
+diff --git a/src/regexp/gap.go b/src/regexp/gap.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/gap.go
+@@ -0,0 +1,245 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"bytes"
++	"regexp/syntax"
++	"slices"
++	"strings"
++	"unicode/utf8"
++)
++
++// gapSearch locates pairs of literals separated by a bounded number of
++// runes or a bounded number of runs that cannot cross a newline.
++type gapSearch struct {
++	starts *startFilter
++	pairs  []gapPair
++}
++
++// gapPair keeps the bounds and the padding alphabet of one alternative.
++type gapPair struct {
++	left, right  string
++	min, max     int
++	lazy, dotAll bool
++	pad          [2]uint64
++}
++
++// compileGap requires disjoint initial bytes so only one alternative can
++// succeed at a given start. The original machine resolves ambiguous ends.
++func compileGap(x *syntax.Regexp, p *syntax.Prog) *gapSearch {
++	arms := []*syntax.Regexp{x}
++	if x.Op == syntax.OpAlternate {
++		arms = x.Sub
++	}
++	if len(arms) > 8 {
++		return nil
++	}
++	var buf [8]gapPair
++	for i, a := range arms {
++		if a.Op != syntax.OpConcat || len(a.Sub) != 3 || a.Sub[1].Op != syntax.OpRepeat {
++			return nil
++		}
++		gap := a.Sub[1]
++		b := &buf[i]
++		b.min, b.max = gap.Min, gap.Max
++		if b.max <= 0 || b.max > 128 {
++			return nil
++		}
++		mid := gap.Sub[0]
++		switch mid.Op {
++		case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
++			b.lazy = gap.Flags&syntax.NonGreedy != 0
++			b.dotAll = mid.Op == syntax.OpAnyChar
++		case syntax.OpConcat:
++			// With equivalent padding on both sides of .+, one
++			// repetition can cover any nonempty part of one line.
++			if b.min > 1 || len(mid.Sub) != 3 {
++				return nil
++			}
++			l, d, r := mid.Sub[0], mid.Sub[1], mid.Sub[2]
++			if l.Op != syntax.OpStar || r.Op != syntax.OpStar || d.Op != syntax.OpPlus || d.Sub[0].Op != syntax.OpAnyCharNotNL {
++				return nil
++			}
++			u, v := l.Sub[0], r.Sub[0]
++			if u.Op != syntax.OpCharClass || v.Op != syntax.OpCharClass || !slices.Equal(u.Rune, v.Rune) {
++				return nil
++			}
++			for j := 0; j < len(u.Rune); j += 2 {
++				if u.Rune[j+1] >= utf8.RuneSelf {
++					return nil
++				}
++				for c := u.Rune[j]; c <= u.Rune[j+1]; c++ {
++					b.pad[c/64] |= 1 << (c % 64)
++				}
++			}
++			if !b.padding('\n') {
++				return nil
++			}
++		default:
++			return nil
++		}
++		b.left, b.right = lineLiteral(a.Sub[0]), lineLiteral(a.Sub[2])
++		if len(b.left) < 3 || b.right == "" || b.padding(b.right[0]) {
++			return nil
++		}
++		for j := 0; j < i; j++ {
++			if b.left[0] == buf[j].left[0] {
++				return nil
++			}
++		}
++	}
++	var starts *startFilter
++	if len(arms) > 1 {
++		starts = compileStarts(p)
++		if starts == nil || starts.skip != 0 || starts.run != nil {
++			return nil
++		}
++	}
++	return &gapSearch{starts: starts, pairs: slices.Clone(buf[:len(arms)])}
++}
++
++// padding reports whether a byte may be skipped between nonempty runs.
++// All non-ASCII bytes belong to run contents, including invalid UTF-8.
++func (b *gapPair) padding(c byte) bool {
++	return c < utf8.RuneSelf && b.pad[c/64]&(1<<(c%64)) != 0
++}
++
++// searchGap returns the first unresolved start on fallback. Each probe
++// has a fixed lookahead limit, even when the intervening runs are unbounded.
++func searchGap[S string | []byte](s S, pos int, p *gapSearch, longest bool) (int, int, bool) {
++	// Give dense inputs back to the machine before many failed
++	// prefixes can cause overlapping scans of the same long line.
++	remaining, previous := 4096, pos
++	for pos < len(s) {
++		if p.starts != nil {
++			pos, _ = nextStart(s, pos, p.starts)
++			if pos < 0 {
++				break
++			}
++		} else {
++			n := indexLiteral(s[pos:], p.pairs[0].left)
++			if n < 0 {
++				break
++			}
++			pos += n
++		}
++		for j := range p.pairs {
++			b := &p.pairs[j]
++			if len(s)-pos < len(b.left) || string(s[pos:pos+len(b.left)]) != b.left {
++				continue
++			}
++			body := pos + len(b.left)
++			var end int
++			if b.pad[0] != 0 {
++				remaining = min(4096, remaining+min(pos-previous, 4096))
++				previous = pos
++				var ok bool
++				end, ok = paddedEnd(s, body, b, longest, &remaining)
++				if !ok {
++					return pos, 0, false
++				}
++			} else {
++				end = runeEnd(s, body, b, longest)
++			}
++			if end >= 0 {
++				return pos, end, true
++			}
++			break
++		}
++		pos++
++	}
++	return -1, 0, true
++}
++
++// runeEnd counts decoded runes, including each malformed byte, before
++// selecting the first or last eligible occurrence of the closing literal.
++func runeEnd[S string | []byte](s S, pos int, b *gapPair, longest bool) int {
++	end := -1
++	for n := 0; n <= b.max && len(s)-pos >= len(b.right); n++ {
++		if n >= b.min && s[pos] == b.right[0] && string(s[pos:pos+len(b.right)]) == b.right {
++			end = pos + len(b.right)
++			if b.lazy && !longest {
++				break
++			}
++		}
++		if s[pos] == '\n' && !b.dotAll {
++			break
++		}
++		size := 1
++		if s[pos] >= utf8.RuneSelf {
++			switch v := any(s).(type) {
++			case string:
++				_, size = utf8.DecodeRuneInString(v[pos:])
++			case []byte:
++				_, size = utf8.DecodeRune(v[pos:])
++			}
++		}
++		pos += size
++	}
++	return end
++}
++
++// paddedEnd counts lines with at least one non-padding byte in the gap.
++// Each such line needs its own .+ and one .+ suffices for the whole line.
++// A gap containing only padding still needs a non-newline rune unless
++// the gap is empty and the repetition permits zero iterations.
++func paddedEnd[S string | []byte](s S, start int, b *gapPair, longest bool, remaining *int) (int, bool) {
++	limit := start + min(*remaining, len(s)-start)
++	pos := start
++	for n := 0; ; n++ {
++		for pos < limit && b.padding(s[pos]) {
++			pos++
++		}
++		if pos == limit {
++			if limit < len(s) {
++				return 0, false
++			}
++			break
++		}
++		if n == b.max {
++			break
++		}
++		var i int
++		switch v := any(s).(type) {
++		case string:
++			i = strings.IndexByte(v[pos:limit], '\n')
++		case []byte:
++			i = bytes.IndexByte(v[pos:limit], '\n')
++		}
++		if i < 0 {
++			if limit < len(s) {
++				return 0, false
++			}
++			pos = limit
++			break
++		}
++		pos += i + 1
++	}
++	// A suffix may begin on the next line immediately after the
++	// trailing padding. Include its entire width in the search window.
++	*remaining -= pos - start
++	stop := pos + min(len(b.right), len(s)-pos)
++	end := -1
++	for at := start; at < stop; {
++		i := indexLiteral(s[at:stop], b.right)
++		if i < 0 {
++			break
++		}
++		at += i
++		valid := at == start && b.min == 0
++		for j := start; !valid && j < at; j++ {
++			valid = s[j] != '\n'
++		}
++		if valid {
++			if end >= 0 && !longest {
++				return 0, false
++			}
++			end = at + len(b.right)
++		}
++		at++
++	}
++	return end, true
++}
+diff --git a/src/regexp/gap_test.go b/src/regexp/gap_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/gap_test.go
+@@ -0,0 +1,87 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"math/rand/v2"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestGapSearch exercises both byte and string inputs against the same
++// program with the shortcut disabled, including restarts inside a rune.
++func TestGapSearch(t *testing.T) {
++	parts := []string{"abc", "abca", "aaa", "aa", "abcXYZ", "XYZ", "Y", "Q", "x", "z", " ", ",", "\n", "\t", "\n\n", "\r\n", "\v", "\xff", "\x80", "界", "🤔"}
++	rng := rand.New(rand.NewPCG(7259, 538))
++	for _, expr := range []string{
++		`abc.{1,3}XYZ`, `abc.{0,4}?XYZ`, `aaa.{0,2}aa`, `(?s)abc.{2,5}XYZ`,
++		`abc.{0,3}XYZ|XYZ.{1,4}?abc`, `abc(?:\s*.+\s*){0,2}XYZ`,
++		`abc(?:\s*.+\s*){0,2}?XYZ|XYZ(?:\s*.+\s*){0,2}abc`,
++		`abc(?:[\n,]*?.+?[\n,]*){1,3}XYZ`, `aaa(?:\s*.+\s*){0,2}aa`,
++		`abc(?:\s*.+\s*){0,2}XYZ|XYZ.{0,2}abc`,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*gapSearch); !ok {
++			t.Fatalf("missing gap search for %s", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			check := func(s string, pos int) {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				a := re.find(nil, nil, s, pos, 2, nil)
++				b := re.find(nil, []byte(s), "", pos, 2, nil)
++				if !slices.Equal(a, want) || !slices.Equal(b, want) || re.MatchString(s) != ref.MatchString(s) {
++					t.Fatalf("%q longest=%t input=%.100q pos=%d got %v, %v want %v", expr, longest, s, pos, a, b, want)
++				}
++			}
++			for _, s := range []string{"abcXYZ", "abc\nXYZ", "abc\n\n \nXYZ", "abc\n\nXYZxXYZ", "abcX\nY\nXYZ", "abc\nQ\nY\nQXYZ", "abcX\nY\n,XYZ", "abc XYZ XYZ XYZ", "aaaaaaa", "abc\xff界XYZ", "abc\nXYZ\nabcXYZ"} {
++				for i := 0; i <= len(s); i++ {
++					check(s, i)
++				}
++			}
++			for i := 0; i < 2500; i++ {
++				var s strings.Builder
++				s.WriteString("abc")
++				for n := rng.IntN(28); n > 0; n-- {
++					s.WriteString(parts[rng.IntN(len(parts))])
++				}
++				s.WriteString("XYZ")
++				check(s.String(), i%5)
++			}
++			for _, n := range []int{4095, 4096, 4097} {
++				check("abc"+strings.Repeat(" ", n)+"XYZ", 0)
++				check("abc"+strings.Repeat("a", n)+"XYZ", 0)
++			}
++		}
++	}
++}
++
++// TestGapFallback keeps order-sensitive choices and long scans in the
++// original machine and checks that fallback preserves the first viable start.
++func TestGapFallback(t *testing.T) {
++	re := MustCompile(`abc(?:\s*.+\s*){0,2}XYZ`)
++	p := re.plan.(*gapSearch)
++	for _, s := range []string{"abcXYZXYZ", "abc" + strings.Repeat("x", 4097), "abc" + strings.Repeat("\n", 4097)} {
++		start, _, ok := searchGap("x"+s, 0, p, false)
++		if ok || start != 1 {
++			t.Fatalf("unexpected fallback for %.32q at %d, done=%t", s, start, ok)
++		}
++	}
++	for _, expr := range []string{
++		`ab.{0,2}XYZ`, `abc.{1,129}z`, `abc.{0,}XYZ`, `abc[ab]{1,3}XYZ`, `abc.{1,3}(XYZ)`, `abc.{1,3}界`,
++		`(?i)abc.{1,3}XYZ`, `abc(?:\s*.+\s*){2,3}XYZ`, `abc(?:\s*.+\s*){0,3} XYZ`,
++		`abc(?:\s*.+[ \n]*){0,3}XYZ`, `abc(?:[ \t]*.+[ \t]*){0,3}XYZ`,
++		`abc(?:[\n界]*.+[\n界]*){0,3}XYZ`, `abc(?:\s*.+){0,3}XYZ`, `abc(?:\s*.*\s*){0,3}XYZ`,
++		`abc(?:x*.+x*){0,3}XYZ`, `abc.{1,3}XYZ|abc.*`,
++		`aaa.{1,2}e|baa.{1,2}e|caa.{1,2}e|daa.{1,2}e|eaa.{1,2}e|faa.{1,2}e|gaa.{1,2}e|haa.{1,2}e|iaa.{1,2}e`,
++	} {
++		if _, ok := MustCompile(expr).plan.(*gapSearch); ok {
++			t.Errorf("unexpected gap plan for %q", expr)
 +		}
 +	}
 +}
@@ -2392,7 +2748,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	re = re.Simplify()
  	prog, err := syntax.Compile(re)
  	if err != nil {
-@@ -194,8 +194,26 @@
+@@ -194,8 +194,28 @@
  	if regexp.onepass == nil {
  		regexp.prefix, regexp.prefixComplete = prog.Prefix()
  		regexp.maxBitStateLen = maxBitStateLen(prog)
@@ -2400,6 +2756,8 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 +			regexp.plan = groups
 +		} else if line := compileLine(original); line != nil {
 +			regexp.plan = line
++		} else if gap := compileGap(original, prog); gap != nil {
++			regexp.plan = gap
 +		} else if suffix := compileSuffix(prog); suffix != nil {
 +			regexp.plan = suffix
 +		} else if len(regexp.prefix) == 1 {
@@ -2419,7 +2777,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	}
  	if regexp.prefix != "" {
  		// TODO(rsc): Remove this allocation by adding
-@@ -209,7 +227,7 @@
+@@ -209,7 +229,7 @@
  	for matchSize[i] != 0 && matchSize[i] < n {
  		i++
  	}
@@ -2428,7 +2786,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  
  	return regexp, nil
  }
-@@ -744,7 +762,7 @@
+@@ -744,7 +764,7 @@
  
  // matches yields the location of successive matches in the input text.
  // The input text is b if non-nil, otherwise s.
@@ -2437,7 +2795,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	return func(yield func([]int) bool) {
  		if max == 0 {
  			return
-@@ -754,6 +772,10 @@
+@@ -754,6 +774,10 @@
  			end = len(s)
  		} else {
  			end = len(b)
@@ -2448,7 +2806,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  		}
  		var matches []int
  		for pos, prevMatchEnd := 0, -1; pos <= end; {
-@@ -789,7 +811,12 @@
+@@ -789,7 +813,12 @@
  			prevMatchEnd = matches[1]
  
  			if accept {
@@ -2462,7 +2820,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  					return
  				}
  				if max > 0 {
-@@ -925,7 +952,7 @@
+@@ -925,7 +954,7 @@
  // all returns at most n matches for re in b.
  func (re *Regexp) all(b []byte, n int) iter.Seq[[]byte] {
  	return func(yield func([]byte) bool) {
@@ -2471,7 +2829,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(b[m[0]:m[1]:m[1]]) {
  				break
  			}
-@@ -936,7 +963,7 @@
+@@ -936,7 +965,7 @@
  // allString returns at most n matches for re in s.
  func (re *Regexp) allString(s string, n int) iter.Seq[string] {
  	return func(yield func(string) bool) {
@@ -2480,7 +2838,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(s[m[0]:m[1]]) {
  				break
  			}
-@@ -947,7 +974,7 @@
+@@ -947,7 +976,7 @@
  // allIndex returns the locations of at most n matches for re in b.
  func (re *Regexp) allIndex(b []byte, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -2489,7 +2847,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield([]int{m[0], m[1]}) {
  				break
  			}
-@@ -958,7 +985,7 @@
+@@ -958,7 +987,7 @@
  // allStringIndex returns the locations of at most n matches for re in s.
  func (re *Regexp) allStringIndex(s string, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -2498,7 +2856,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield([]int{m[0], m[1]}) {
  				break
  			}
-@@ -970,7 +997,7 @@
+@@ -970,7 +999,7 @@
  // including submatch locations.
  func (re *Regexp) allSubmatch(b []byte, n int) iter.Seq[[][]byte] {
  	return func(yield func([][]byte) bool) {
@@ -2507,7 +2865,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			sub := make([][]byte, len(m)/2)
  			for i := range sub {
  				if m[2*i] >= 0 {
-@@ -988,7 +1015,7 @@
+@@ -988,7 +1017,7 @@
  // including submatch locations.
  func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
  	return func(yield func([]string) bool) {
@@ -2516,7 +2874,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			sub := make([]string, len(m)/2)
  			for i := range sub {
  				if m[2*i] >= 0 {
-@@ -1006,7 +1033,7 @@
+@@ -1006,7 +1035,7 @@
  // including submatch locations.
  func (re *Regexp) allSubmatchIndex(b []byte, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -2525,7 +2883,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(slices.Clone(m)) {
  				break
  			}
-@@ -1018,7 +1045,7 @@
+@@ -1018,7 +1047,7 @@
  // including submatch locations.
  func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -2534,7 +2892,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(slices.Clone(m)) {
  				break
  			}
-@@ -1380,3 +1407,109 @@
+@@ -1380,3 +1409,109 @@
  	*re = *newRE
  	return nil
  }
