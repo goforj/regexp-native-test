@@ -1,7 +1,7 @@
-name: Test regexp literal sample selection on native Linux runners
+name: Test regexp literal windows and sparse blocks on native Linux runners
 on:
   push:
-    branches: [validate-literal-class]
+    branches: [validate-literal-window]
 permissions:
   contents: read
 jobs:

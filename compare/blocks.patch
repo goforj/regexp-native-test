@@ -1,0 +1,50 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -14,7 +14,7 @@
+ // indexLiteral filters candidate starts using two exact bytes. Keep
+ // short inputs and long needles on the ordinary substring search.
+ func indexLiteral[S string | []byte](s S, lit string) int {
+-	if len(s) >= 256 && len(lit) >= 2 && len(lit) <= 32 && literalSIMD() {
++	if len(s) >= 256 && len(lit) >= 2 && len(lit) <= 32 && !probeLong(lit) && literalSIMD() {
+ 		at, done := filterLiteral(s, lit)
+ 		if done {
+ 			return at
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -50,5 +50,21 @@
+ 			}
+ 		}
+ 	}
+-	return scanLiteral(b, lit, i+1, off, end)
++	// A short burst at the start need not predict the rest of the
++	// input. Between blocks, skip any gap without a leading byte.
++	pos := i + 1
++	for end-pos > 1024 {
++		limit := pos + 1024
++		at, done := scanLiteral(b, lit, pos, off, limit)
++		if done || limit-at >= 64 {
++			return at, done
++		}
++		// A partial final window may still contain a match.
++		n := bytes.IndexByte(b[at:end], lit[0])
++		if n < 0 {
++			return -1, true
++		}
++		pos = at + n
++	}
++	return scanLiteral(b, lit, pos, off, end)
+ }
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+--- a/src/regexp/literal_filter_test.go
++++ b/src/regexp/literal_filter_test.go
+@@ -17,7 +17,7 @@
+ 	for _, lit := range []string{"ab", "aaa", "aba", "abc.Def", "foo_bar", "abCde", "a\x00a", "a\xffb", "界語", strings.Repeat("a", 31) + "b", strings.Repeat("a", 32), strings.Repeat("a", 33)} {
+ 		partial := lit[:1] + strings.Repeat("!", len(lit)-2) + lit[len(lit)-1:]
+ 		for _, lead := range []int{0, 1, 15, 31, 511, 512, 513} {
+-			for _, gap := range []int{0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 127, 128, 129} {
++			for _, gap := range []int{0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2050} {
+ 				start := strings.Repeat("!", lead) + lit[:1] + "!" + strings.Repeat("!", gap)
+ 				for _, before := range []string{start, start + partial + partial, start + strings.Repeat(partial, 6), start + strings.Repeat("!", 256)} {
+ 					for _, tail := range []string{"", lit, lit + strings.Repeat("!", 256), strings.Repeat("!", 512)} {
