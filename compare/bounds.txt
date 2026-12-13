@@ -1,0 +1,6 @@
+\b([az][az][az][az][az][az][az])\b
+\b([az][az][az][az][az][az][az][az])\b
+\b(TODO|FIXME|BUG)\b
+\b(volatile|register)\b
+\b((x|xy)|(a|aa))\b
+\b((?:a?){24}x)\b

@@ -23,7 +23,7 @@ extra('limited',r'\b([az]{7})\b','aaaazzz aa zzzzzzz aaaaaaaaz '*4500)
 extra('limit-control',r'\b([az]{8})\b','aaaazzzz aa zzzzzzzz aaaaaaaaz '*4500)
 extra('fold-control',r'(?i)\b(volatile|register)\b','register VOLATILE Registering '*4000)
 extra('repeated-control',r'\b(ab+|cd)\b','x ab cd abc abbbbbbb cdd '*5000)
-names=['stock','trial','probe','rust']
+names=['stock','trial','earlier','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:
     d=Path(tmp)
@@ -50,9 +50,9 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
         assert g==g.strip() and '\n' not in g
         (d/(str(i)+'.go')).write_text(g+'\n')
         (d/(str(i)+'.rs')).write_text(r+'\n')
-        spans=[run(i,e,'verify') for e in names[:3]]
+        spans=[run(i,e,'verify') for e in names[:4]]
         k=(g,r,hashlib.sha256(data).hexdigest())
-        assert len(set(spans[:3]))==1,(group,c['name'],'mismatch against stock')
+        assert len(set(spans[:4]))==1,(group,c['name'],'mismatch against stock')
         try:
             spans.append(run(i,'rust','verify'))
         except subprocess.CalledProcessError as err:
@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
             print('duplicate',group,c['name'],seen[k],flush=True)
             continue
         seen[k]=group+'/'+c['name']
-        if spans[0]!=spans[3]:
+        if spans[0]!=spans[4]:
             print('different offsets',group,c['name'],[(len(x.splitlines()),hashlib.sha256(x).hexdigest()) for x in spans],flush=True)
             continue
         width=sum(int(y)-int(x) for _,x,y in (line.split() for line in spans[0].splitlines()))
@@ -77,8 +77,8 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
     if len(sys.argv)>4:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for n,i in enumerate(included):
-            for j in range(4):
-                a=(i+j)%4
+            for j in range(5):
+                a=(i+j)%5
                 for e in names[a:]+names[:a]:
                     v=list(map(int,run(i,e,'time').split()))
                     assert v[:3]==[0,*checks[n][5:7]] and v[3]>=100000000 and v[4]>0

@@ -15,7 +15,12 @@ func BenchmarkKeyword(b *testing.B) {
 		b.Fatal(err)
 	}
 	expressions := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	for j, name := range []string{"keywords", "literal", "methods", "limit", "rejected", "repeat", "folded"} {
+	extra, err := os.ReadFile("bounds.txt")
+	if err != nil {
+		b.Fatal(err)
+	}
+	expressions = append(expressions[:7], strings.Split(strings.TrimSpace(string(extra)), "\n")...)
+	for j, name := range []string{"keywords", "literal", "methods", "class7", "class8", "repeat", "folded", "explicit7", "explicit8", "markers", "two", "nested", "ambiguous"} {
 		expr := expressions[j]
 		b.Run("compile/"+name, func(b *testing.B) {
 			for b.Loop() {

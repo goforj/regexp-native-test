@@ -1,7 +1,7 @@
-name: Check bounded word sets on native Linux runners
+name: Check compact word sets on native Linux runners
 on:
   push:
-    branches: [validate-word-set]
+    branches: [validate-compact-words]
 permissions:
   contents: read
 jobs:

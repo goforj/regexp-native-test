@@ -43,7 +43,9 @@ bootstrap() {
     git -C "$work/probe" apply --whitespace=error "$in/candidate.patch"
     git -C "$work/probe" apply --whitespace=error "$in/line.patch"
     git -C "$work/trial" apply --whitespace=error "$in/line.patch"
-    git -C "$work/probe" apply --whitespace=error "$in/keywords.patch"
+    cp -a "$work/trial" "$work/earlier"
+    git -C "$work/earlier" apply --whitespace=error "$in/keywords.patch"
+    git -C "$work/probe" apply --whitespace=error "$in/compact.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
@@ -59,10 +61,10 @@ cd "$in"
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
-for side in stock trial probe; do
+for side in stock trial earlier probe; do
     export GOROOT="$work/$side"
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" words.txt lines.txt keywords.txt > "$out/$side.cross"
+    "$work/$side.cross" words.txt lines.txt keywords.txt bounds.txt > "$out/$side.cross"
     "$GOROOT/bin/go" test -c -o "$work/$side.cost" keyword_test.go
     cmp "$out/stock.cross" "$out/$side.cross"
 done
@@ -72,7 +74,8 @@ for suite in keywords source runtime; do
     python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
 done
 
-for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+for sequence in "stock trial probe earlier" "trial earlier stock probe" "earlier probe trial stock" "probe stock earlier trial" "earlier probe trial stock" "probe stock earlier trial" "stock trial probe earlier" "trial earlier stock probe"; do
+    echo "order $sequence"
     for side in $sequence; do
         "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"
     done

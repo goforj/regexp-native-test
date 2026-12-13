@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export GOMAXPROCS=4 GOWORK=off GOTOOLCHAIN=local
-for side in stock trial probe; do
+for side in stock trial earlier probe; do
     tree="$work/$side"
     export GOROOT=$(cd "$tree" && pwd -P)
     "$GOROOT/bin/go" build -ldflags='-s -w' -o "$work/$side.cold" "$doc/go/benchmark.go"
