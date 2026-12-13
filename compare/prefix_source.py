@@ -5,9 +5,12 @@ b,repo,out=[Path(x).resolve() for x in sys.argv[1:4]]
 stock=b/'stock'
 assert subprocess.check_output(['git','-C',stock,'rev-parse','HEAD'],text=True).strip()=='8b66a5f5102d116d51deb9fcf0619e908ec192ac'
 paths=[p for p in sorted((stock/'src/net/http').glob('*.go')) if not p.name.endswith('_test.go')]
+extra=os.environ.get('GOSRC')=='1'
+if extra:
+    paths=[p for p in sorted((stock/'src/go').rglob('*.go')) if not p.name.endswith('_test.go') and 'testdata' not in p.parts]
 source=b'\n'.join(p.read_bytes() for p in paths)
 source.decode('utf-8')
-(out/'files.txt').write_text(''.join(p.name+'\n' for p in paths))
+(out/'files.txt').write_text(''.join((p.relative_to(stock).as_posix() if extra else p.name)+'\n' for p in paths))
 cases=[
     ('declarations',r'(?m)^func (?:\([^)\n]+\) )?([a-zA-Z_][a-zA-Z_0-9]*)\('),
     ('identifiers',r'\b[a-zA-Z_][a-zA-Z_0-9]*\b'),
@@ -25,8 +28,24 @@ cases=[
     ('missing',r'package_that_does_not_exist'),
     ('errors',r'(?:errors\.New|fmt\.Errorf)\('),
     ('methods',r'\b(GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)\b'),
+    ('keywords','break|case|default|else|for|goto|import|map|package|range|select|type|var'),
+    ('headers','Accept|Cache-Control|Date|ETag|Host|Location|Origin|Referer|Server|User-Agent|Vary'),
+    ('types-list','bool|complex64|error|float64|int32|string|uint64|Writer|Reader|Handler|Client'),
+    ('methods-list','Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|Read|Serve|Write'),
+    ('reports','alert|broken|corrupt|denied|exception|failed|invalid|missing|panic|rejected|timeout|unknown|warning'),
+    ('repeated-start','break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var'),
+    ('more-headers', 'Accept|Authorization|Cache-Control|Content-Type|Date|ETag|Host|Location|Origin|Referer|Server|User-Agent|Vary'),
+    ('more-methods', 'Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|ReadFull|Read|ServeHTTP|Serve|WriteString|Write'),
+    ('more-types', 'bool|complex64|complex128|error|float32|float64|int32|int64|string|uint32|uint64|Writer|Reader|Handler|Client'),
+    ('short-first', 'Read|ReadFull|Write|WriteString|Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|Serve|ServeHTTP'),
+    ('diagnostics', 'assert|assign|break|check|convert|continue|declaration|error|invalid|lookup|missing|panic|recover|return|unknown|unreachable'),
+    ('folded-list', '(?i:break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var)'),
+    ('fold-headers', '(?i:Accept|Authorization|Cache-Control|Content-Type|Date|ETag|Host|Location|Origin|Referer|Server|User-Agent|Vary)'),
+    ('fold-methods', '(?i:Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|ReadFull|Read|ServeHTTP|Serve|WriteString|Write)'),
+    ('fold-diagnostics', '(?i:assert|assign|break|check|convert|continue|declaration|error|invalid|lookup|missing|panic|recover|return|unknown|unreachable)'),
 ]
-names=['stock','single','trial','probe','rust']
+if extra:cases=cases[16:]
+names=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:
     d=Path(tmp)
@@ -52,10 +71,10 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
     if len(sys.argv)>4:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for i,c in enumerate(cases):
-            for j in range(5):
-                a=(i+j)%5
+            for j in range(4):
+                a=(i+j)%4
                 for e in names[a:]+names[:a]:
                     v=list(map(int,run(i,e,'time').split()))
                     assert v[:3]==[0,*checks[i][5:7]] and v[3]>=100000000 and v[4]>0
                     print(json.dumps([i,j,e,v]),file=log,flush=True)
-            if (i+1)%5==0:print('completed',i+1,flush=True)
+            if (i+1)%4==0:print('completed',i+1,flush=True)

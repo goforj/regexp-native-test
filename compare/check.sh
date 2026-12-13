@@ -19,9 +19,10 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/increment.patch"
     git -C "$1" apply --whitespace=error "$in/rune.patch"
     git -C "$1" apply --whitespace=error "$in/narrow.patch"
+    git -C "$1" apply --whitespace=error "$in/prefix.patch"
+    git -C "$1" apply --whitespace=error "$in/runs.patch"
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/prefix.patch"
-        git -C "$1" apply --whitespace=error "$in/runs.patch"
+        git -C "$1" apply --whitespace=error "$in/follow.patch"
     fi
 }
 bootstrap() {
@@ -44,7 +45,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs}.patch
+    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe
@@ -64,5 +65,9 @@ bootstrap() {
     source ./documents.sh
     mkdir "$out/gosrc"
     python3 source.py "$work" "$work/rebar" "$out/gosrc" gosrc
+    mkdir -p "$out/lists/source" "$out/lists/gosrc"
+    python3 prefix_cases.py "$work" "$out/lists"
+    python3 prefix_source.py "$work" "$work" "$out/lists/source"
+    GOSRC=1 python3 prefix_source.py "$work" "$work" "$out/lists/gosrc"
 }
 bootstrap

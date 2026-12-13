@@ -29,7 +29,66 @@ cases=[
     ('ambiguous',r'ab(?:a|aa)*X','ab'+'a'*2048),
     ('word-boundary',r'(?m)^func [a-z]+', 'func name() {\n}\n'*4096),
 ]
-sides=['stock','single','trial','probe','rust']
+terms='author|build|cache|debug|error|field|group|header|index|join|key|load|merge|node|output|parser|query'.split('|')
+sample='the quick brown fox ran past the station and then went home. '*1024
+for n in [8,9,12,16,17]:
+    cases.append(('alternatives-'+str(n),'|'.join(terms[:n]),sample+terms[n-1]))
+cases.extend([
+    ('short-alternatives','|'.join(terms[:12]),sample[:1024]),
+    ('dense-alternatives','|'.join(terms[:12]),' '.join(terms[:12])*256),
+    ('folded-alternatives','(?i:'+'|'.join(terms[:12])+')',sample+'KEY'),
+    ('shared-bit-miss','abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA','azc'*4096),
+    ('shared-bit-hit','abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA','azc'*4096+'yzA'),
+    ('multiple-widths','KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA','世界文書'*4096+'界文字'),
+    ('query-mixed','id=[a-zA-Z_0-9]+;', 'id=ab_cd73; missing value '*2048),
+    ('query-miss','id=[a-zA-Z_0-9]+;', 'id=; no match '*2048),
+    ('long-mixed','id=[a-zA-Z_0-9]+;', 'id='+'abc123_'*1024+';'),
+    ('int-count','id=[0-9]{2,5}[0-9]', 'id=123456 '*1024),
+    ('binary-range',r'ab[\x00-\x1f]{3,}!', 'ab\x00\x01\x1f!'*512),
+])
+hard='ABCD|CDEF|EFGH|GHIJ|IJKL|KLMN|MNOP|OPQR|QRST|STUV|UVWX|WXYZ'
+alpha='abcdefghijklmnopqrstuvwxyz'
+cases.extend([
+    ('hard-1MiB',hard,'a'*1048576),
+    ('hard-dense',hard,'ABCDEFGHIJKLMNOPQRSTUVWXY'*1024),
+    ('wordlist-1MiB','|'.join(terms[:12]),(sample*17)[:1048576]+'load'),
+    ('many-26','|'.join(x+'TAG' for x in alpha),sample+'zTAG'),
+    ('many-52','|'.join(x+'OK' for x in alpha+alpha.upper()),sample+'zOK'),
+    ('overlapping','abcde|bcx|cxj|def|ghi|jkl|mno|pqr|stu','abcxj'*2048),
+    ('punctuation','ABC|DEF|GHI|JKL|MNO|PQR|STU|VWX|!a!|:b:|@c@','AzZ!a!:b:@c@'*1024),
+    ('duplicate','|'.join(terms)+'|address',sample+'address'),
+    ('same-first','|'.join('prefix'+x for x in terms),sample+'prefixload'),
+    ('last-partial','|'.join(terms),sample+'quer'),
+])
+rest='|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd'
+dup='|'.join(terms)+'|address'
+cases.extend([
+    ('duplicate-1MiB',dup,(sample*17)[:1048576]+'address'),
+    ('duplicate-miss',dup,sample),
+    ('duplicate-dense',dup,'address author '*1024),
+    ('duplicate-partial',dup,'addresX authoX '*1024),
+    ('short-first','abc|abcdef'+rest,'abcdef-'*2048),
+    ('long-first','abcdef|abc'+rest,'abcdef-'*2048),
+    ('separated','abcdef'+rest+'|abc','abcdef-abcX'*1024),
+    ('factored','abcd|abcefg'+rest,'abcefg-abcd-abcX'*1024),
+    ('keywords','break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var','const continue return func case struct '*512),
+    ('over-capacity','abc(?:de|fg){6}'+rest,'abcde'*2048),
+])
+fold='(?i:break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var)'
+special='(?i:key|keys|ask|ark|sky|skid|mask|aks|kss|sss|kks|!k!|stu|value|end)'
+cases.extend([
+    ('fold-1MiB',fold,'the quick brown fox '*52429+'ReTURN'),
+    ('fold-miss',fold,'the quick brown fox '*2048),
+    ('fold-dense',fold,'CONST Continue ReTURN func caſe ſtruct '*512),
+    ('fold-width',special,'ſKy maſK ſſſ KKſ Keyſ aſK '*512),
+    ('fold-prefix',special,'KEYSkeys sKID skY! '*1024),
+    ('fold-partial',special,'Kez ſKx ſſX KŦſ ẞ Σ '*1024),
+    ('captured-end','.bc(d|e)*$', 'abcddddddeeeededd'),
+    ('capture-dense','(a|ab)(b*)','abbb ax '*1024),
+    ('capture-empty','(?:()|a)*b','aaab baab '*512),
+    ('capture-overlap','((a?)*)*b','aaaaX'*128+'b'),
+])
+sides=['stock','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):
     blob=text.encode()
@@ -51,9 +110,9 @@ with (out/'offsets.jsonl').open('w') as f, (out/'measure.jsonl').open('w') as m:
             count=len(spans)
             width=sum(hi-lo for _,lo,hi in spans)
             print(json.dumps([i,side,count,width,hashlib.sha256(raw).hexdigest()]),file=f,flush=True)
-        for j in range(5):
-            for k in [0,1,4,2,3]:
-                side=sides[(j+k)%5]
+        for j in range(4):
+            for k in [0,1,3,2]:
+                side=sides[(j+k)%4]
                 v=list(map(int,run(i,side,'time').split()))
                 assert v[:3]==[0,count,width] and v[3]>=100000000 and v[4]>0
                 print(json.dumps([i,j,side,v]),file=m,flush=True)
