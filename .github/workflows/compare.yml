@@ -1,7 +1,7 @@
-name: Check whole word searches on native Linux runners
+name: Check line and word searches on native Linux runners
 on:
   push:
-    branches: [validate-word-search]
+    branches: [validate-line-search]
 permissions:
   contents: read
 jobs:

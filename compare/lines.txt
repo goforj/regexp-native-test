@@ -1,0 +1,27 @@
+(?m)^[ \t]*//[^\n]*
+(?m)^ *#.*
+(?m)^abc.*abc
+(?m)^[ab]*xy.*z
+ab.*ab
+aaa.*aa
+if .* != nil \{
+a.*
+x.*x
+(?m)^\x00.*!
+ab.*?cd
+(?s)ab.*cd
+(?i)ab.*cd
+a.*(?i:b)
+a.*\nb
+a\n.*b
+a.*界
+(?m)^\s*//.*
+(?m)^[ab]*abc.*
+(?m)^[a界]*//.*
+(?m)^界*//.*
+(?m)^(?:ab)*//.*
+(?m)^(x)*//.*
+(ab).*cd
+ab.*(cd)
+ab.*cd.*ef
+a.*$
