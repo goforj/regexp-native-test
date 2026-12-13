@@ -1,0 +1,176 @@
+diff --git a/src/regexp/exact_test.go b/src/regexp/exact_test.go
+--- a/src/regexp/exact_test.go
++++ b/src/regexp/exact_test.go
+@@ -142,3 +142,23 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralProbeShift compares every mismatch position, including
++// offsets inside a multibyte rune and a different byte near the end.
++func TestLiteralProbeShift(t *testing.T) {
++	for _, lit := range []string{"abc", "aba", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "Шерлок Холмс", "夏洛克·福尔摩斯", "a\xffz"} {
++		for i := 1; i < len(lit); i++ {
++			miss := []byte(lit)
++			miss[i] ^= 1
++			for _, gap := range []int{0, 1, 127, 128, 129, 2047, 2048} {
++				for _, end := range []string{"", lit, lit[1:]} {
++					s := strings.Repeat(string(miss), 4) + strings.Repeat("!", gap) + strings.Repeat(string(miss), 97) + end
++					want := strings.Index(s, lit)
++					if indexLiteral(s, lit) != want || indexLiteral([]byte(s), lit) != want {
++						t.Fatalf("literal %q mismatch at %d gap %d, want %d", lit, i, gap, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -727,9 +727,7 @@
+ 			if !re.prefixComplete {
+ 				goto General
+ 			}
+-			// Longer needles may use slower scalar comparisons in
+-			// the native search. Keep their usual cutover policy.
+-			if len(re.prefix) >= 2 && len(re.prefix) <= 11 && len(s)+len(b)-pos >= 128 {
++			if len(re.prefix) >= 2 && len(re.prefix) <= 32 && len(s)+len(b)-pos >= 128 {
+ 				if b != nil {
+ 					start = indexLiteral(b[pos:], re.prefix)
+ 				} else {
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -10,9 +10,9 @@
+ 	"strings"
+ )
+ 
+-// indexLiteral switches to the native substring search on frequent false
+-// starts. Probe again after each block so that a dense prefix cannot force
+-// the slower scan over a long suffix with no occurrences of the first byte.
++// indexLiteral probes a different byte when the leading byte gives
++// frequent false starts. All possible matches contain the chosen byte
++// at the same offset, even when the literal contains multibyte runes.
+ func indexLiteral[S string | []byte](s S, lit string) int {
+ 	if len(lit) < 2 || len(lit) > bytealg.MaxLen || len(s) < 128 {
+ 		switch v := any(s).(type) {
+@@ -23,14 +23,14 @@
+ 		}
+ 	}
+ 	end := len(s) - len(lit) + 1
+-	near := false
++	probe, misses := 0, 0
+ 	for pos := 0; pos < end; {
+ 		var delta int
+ 		switch v := any(s).(type) {
+ 		case string:
+-			delta = strings.IndexByte(v[pos:end], lit[0])
++			delta = strings.IndexByte(v[pos+probe:end+probe], lit[probe])
+ 		case []byte:
+-			delta = bytes.IndexByte(v[pos:end], lit[0])
++			delta = bytes.IndexByte(v[pos+probe:end+probe], lit[probe])
+ 		}
+ 		if delta < 0 {
+ 			return -1
+@@ -41,12 +41,36 @@
+ 		}
+ 		pos++
+ 		if delta >= 128 {
+-			near = false
++			misses = 0
+ 			continue
+ 		}
+-		if !near || pos == end {
+-			near = true
++		misses++
++		if misses == 2 {
++			// Try the last mismatching byte. This also avoids searching
++			// for the same common lead byte in a long repeated prefix.
++			for j := len(lit) - 1; j > 0; j-- {
++				if lit[j] != s[pos-1+j] {
++					probe = j
++					break
++				}
++			}
+ 			continue
++		}
++		if misses < 4 || pos == end {
++			continue
++		}
++		if len(lit) > 11 {
++			var i int
++			switch v := any(s).(type) {
++			case string:
++				i = strings.Index(v[pos:], lit)
++			case []byte:
++				i = bytes.Index(v[pos:], []byte(lit))
++			}
++			if i < 0 {
++				return -1
++			}
++			return pos + i
+ 		}
+ 
+ 		// Limit the number of starts, keeping the entire last candidate.
+@@ -62,6 +86,7 @@
+ 			return pos + delta
+ 		}
+ 		pos = next
++		probe, misses = 0, 0
+ 	}
+ 	return -1
+ }
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -80,39 +80,3 @@
+ 	}
+ 	return pos
+ }
+-
+-// pairStart skips starts whose first or last byte cannot match. A dense
+-// sequence of false positives returns to the ordinary substring search.
+-func pairStart[S string | []byte](s S, lit string) int {
+-	var buf [64]byte
+-	last := len(lit) - 1
+-	x0 := simd.BroadcastUint8s(lit[0])
+-	x1 := simd.BroadcastUint8s(lit[last])
+-	w := x0.Len()
+-	if simd.Emulated() || w > len(buf) {
+-		return 0
+-	}
+-	pos := 0
+-	misses := 0
+-	for pos <= len(s)-w-last {
+-		copy(buf[:w], s[pos:pos+w])
+-		x := simd.LoadUint8s(buf[:])
+-		copy(buf[:w], s[pos+last:pos+last+w])
+-		y := simd.LoadUint8s(buf[:])
+-		hits := x.Equal(x0).And(y.Equal(x1))
+-		if !hits.Any() {
+-			pos += w
+-			continue
+-		}
+-		pos += hits.TrailingZeros()
+-		if string(s[pos:pos+len(lit)]) == lit {
+-			break
+-		}
+-		pos++
+-		misses++
+-		if misses > 4+pos/32 {
+-			break
+-		}
+-	}
+-	return pos
+-}
+diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -11,6 +11,3 @@
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
+-
+-// pairStart keeps scalar searches on the standard substring path.
+-func pairStart[S string | []byte](s S, lit string) int { return 0 }
