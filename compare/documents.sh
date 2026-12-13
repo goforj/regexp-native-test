@@ -5,7 +5,7 @@
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
-    "$GOROOT/bin/go" test -count=1 -run '^Test(OnePassExecution|OnePassReadAhead|LiteralWidth|GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(VectorStarts|OnePassExecution|OnePassReadAhead|LiteralWidth|GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521

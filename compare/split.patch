@@ -1,0 +1,103 @@
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -24,13 +24,19 @@
+ 	c, _ := simd.LoadUint8sPart(f.low[2][:])
+ 	low := simd.BroadcastUint8s(15)
+ 	step := f.stride
+-	var buf [68]byte
++	// Each copy covers exactly one vector, so even unaligned windows
++	// need no load across the boundary between two stack stores.
++	var buf [64]byte
+ 	for pos <= len(s)-w-5 {
+ 		start := pos + step - 1
+-		copy(buf[:w+4], s[start:start+w+4])
++		copy(buf[:w], s[start:start+w])
+ 		x := simd.LoadUint8s(buf[:])
+-		y := simd.LoadUint8s(buf[step:])
+-		z := simd.LoadUint8s(buf[2*step:])
++		start += step
++		copy(buf[:w], s[start:start+w])
++		y := simd.LoadUint8s(buf[:])
++		start += step
++		copy(buf[:w], s[start:start+w])
++		z := simd.LoadUint8s(buf[:])
+ 		bits := a.LookupOrZero(x.And(low)).And(b.LookupOrZero(y.And(low))).And(c.LookupOrZero(z.And(low)))
+ 		hits := bits.NotEqual(zero)
+ 		if !hits.Any() {
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/vector_test.go
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"math/rand/v2"
++	"strings"
++	"testing"
++	"unicode/utf8"
++)
++
++// TestVectorStarts compares each possible starting offset with the full
++// byte tables so a lost lane cannot be hidden by a later match.
++func TestVectorStarts(t *testing.T) {
++	rng := rand.New(rand.NewPCG(307, 750))
++	for _, tc := range []struct {
++		expr string
++		hits []string
++	}{
++		{`abc|xyz|pqr`, []string{"abc", "xyz"}},
++		{`(?i:kss|xyz)`, []string{"Kſs", "ksſ", "KSS", "xyz"}},
++		{`夏洛克|约翰华生`, []string{"夏洛克", "约翰华生"}},
++		{`(?i:Шерлок|парк)`, []string{"ПАРК", "шерлок"}},
++		{`😀𐐀x|🙂abc`, []string{"😀𐐀x", "🙂abc"}},
++	} {
++		re := MustCompile(tc.expr)
++		filter := compileStarts(re.prog)
++		if filter == nil {
++			t.Fatalf("missing start filter for %q", tc.expr)
++		}
++		check := func(s string, pos int) {
++			want, mask := -1, byte(0)
++			d := filter.stride
++			for k := pos; k <= len(s)-3*d; k++ {
++				m := filter.full[0][s[k+d-1]] & filter.full[1][s[k+2*d-1]] & filter.full[2][s[k+3*d-1]]
++				if m != 0 && utf8.RuneStart(s[k]) {
++					want, mask = k, m
++					break
++				}
++			}
++			got, bits := nextStart(s, pos, filter)
++			at, b := nextStart([]byte(s), pos, filter)
++			if got != want || at != want || bits != mask || b != mask {
++				t.Fatalf("%q at %d in %q: string=(%d,%x) bytes=(%d,%x) want=(%d,%x)", tc.expr, pos, s, got, bits, at, b, want, mask)
++			}
++		}
++		for _, hit := range tc.hits {
++			for n := 0; n <= 160; n++ {
++				for _, pad := range []string{"!", "\x80", "qrs", "\xff\xc2"} {
++					s := strings.Repeat(pad, n) + hit + strings.Repeat("!", 80)
++					check(s, 0)
++					check(s[:len(s)-80], 0)
++					check(s[:len(s)-81], 0)
++					check(s, min(len(s), n%17))
++				}
++			}
++		}
++		for range 2000 {
++			buf := make([]byte, rng.IntN(257))
++			for i := range buf {
++				buf[i] = byte(rng.Uint32())
++			}
++			if len(buf) > 0 {
++				copy(buf[rng.IntN(len(buf)):], tc.hits[rng.IntN(len(tc.hits))])
++			}
++			check(string(buf), rng.IntN(len(buf)+1))
++		}
++	}
++}

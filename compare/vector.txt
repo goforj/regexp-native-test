@@ -1,0 +1,12 @@
+abc|xyz|pqr
+Tom|Sawyer|Huckleberry|Finn
+(?i:Tom|Sawyer|Huckleberry|Finn)
+(?i:kss|xyz)
+夏洛克|约翰华生
+(?i:Шерлок|парк)
+Huck[a-zA-Z]+|Saw[a-zA-Z]+
+([A-Za-z]awyer|[A-Za-z]inn)\s
+.{0,2}(Tom|Sawyer|Huckleberry|Finn)
+aaa|bbb|ccc|ddd|eee|fff|ggg|hhh
+context[.]Context
+"[a-z]+"
