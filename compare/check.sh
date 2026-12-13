@@ -26,11 +26,15 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/reuse.patch"
     git -C "$1" apply --whitespace=error "$in/native.patch"
     git -C "$1" apply --whitespace=error "$in/branch-compact.patch"
+    git -C "$1" apply --whitespace=error "$in/range.patch"
+    git -C "$1" apply --whitespace=error "$in/blocks.patch"
     if test "$2" = probe || { test "$SUITE" = standard && test "$2" = trial; }; then
-        git -C "$1" apply --whitespace=error "$in/range.patch"
+        git -C "$1" apply --whitespace=error "$in/window.patch"
+        git -C "$1" apply --whitespace=error "$in/priority.patch"
+        git -C "$1" apply --whitespace=error "$in/vex.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/blocks.patch"
+        git -C "$1" apply --whitespace=error "$in/pair-class.patch"
     fi
 }
 bootstrap() {
@@ -53,7 +57,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks}.patch "$in"/{list_fuzz,range_fuzz,block_guard}_test.go
+    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority,vex,pair-class}.patch "$in"/{list_fuzz,range_fuzz,block_guard,gap_fuzz,pair_class_fuzz}_test.go
     sha256sum "$work/stock/src/regexp/backtrack.go"
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe

@@ -1,0 +1,172 @@
+diff --git a/src/regexp/gap.go b/src/regexp/gap.go
+--- a/src/regexp/gap.go
++++ b/src/regexp/gap.go
+@@ -199,6 +199,9 @@
+ 			}
+ 		}
+ 		body := pos + len(b.left)
++		if b.lazy && b.min == 0 && !longest && len(s)-body >= len(b.right) && string(s[body:body+len(b.right)]) == b.right {
++			return pos, body + len(b.right), true
++		}
+ 		// A single arm must consume the first closing literal or a later
+ 		// one. Even successive iterator calls cannot rescan that prefix.
+ 		credit := 0
+@@ -230,6 +233,18 @@
+ 			var ok bool
+ 			end, ok = paddedEnd(s, body, b, longest, &remaining)
+ 			remaining = min(remaining, allowance)
++			if !ok && p.starts != nil && (longest || !b.lazy && !b.lazyPad && !b.lazyDot) {
++				// No alternative can start before the next filtered candidate.
++				// Even a failed retry can charge that prefix to forward progress.
++				next, _ := nextStart(s, pos+1, p.starts)
++				if next < 0 {
++					next = len(s)
++				}
++				if next > body {
++					extra := next - body + min(allowance, len(s)-next)
++					end, ok = paddedEnd(s, body, b, longest, &extra)
++				}
++			}
+ 			if !ok {
+ 				return pos, 0, false
+ 			}
+@@ -289,6 +304,11 @@
+ 			}
+ 			break
+ 		}
++		// After each full line and its greedy padding, a lazy outer
++		// repeat tries the suffix before entering the next repetition.
++		if n > 0 && b.lazy && !longest && !b.lazyPad && !b.lazyDot && len(s)-pos >= len(b.right) && string(s[pos:pos+len(b.right)]) == b.right {
++			return pos + len(b.right), true
++		}
+ 		if n == b.max {
+ 			break
+ 		}
+@@ -326,9 +346,6 @@
+ 			valid = s[j] != '\n'
+ 		}
+ 		if valid {
+-			if !longest && b.lazy && at == start {
+-				return at + len(b.right), true
+-			}
+ 			if end >= 0 {
+ 				if !longest && (b.lazy || b.lazyPad || b.lazyDot) {
+ 					return chooseGapEnd(s[:stop], start, at, b)
+@@ -354,25 +371,33 @@
+ 		return 0, false
+ 	}
+ 	if b.lazyDot {
+-		// Follow only the highest-priority path. Each greedy repetition
+-		// takes one rune for .+? and as much padding as possible.
++		// Take the shortest possible dot in each greedy repetition.
++		// Only the final dot may expand before an earlier choice changes.
+ 		i := start
+-		for n := 0; ; n++ {
++		for n := 0; n < b.max; n++ {
+ 			for i < len(s) && b.padding(s[i]) {
+ 				i++
+ 			}
+-			if n == b.max {
+-				if len(s)-i >= len(b.right) && string(s[i:i+len(b.right)]) == b.right {
+-					return i + len(b.right), true
+-				}
+-				return 0, false
+-			}
+ 			if i == len(s) {
+ 				return 0, false
+ 			}
+ 			_, size := classRune(s, i)
+ 			i += size
+ 		}
++		j := indexLiteral(s[i:], b.right)
++		if j < 0 {
++			return 0, false
++		}
++		// After the first LF only trailing padding may reach the suffix.
++		line := true
++		for k := i; k < i+j; k++ {
++			if s[k] == '\n' {
++				line = false
++			} else if !line && !b.padding(s[k]) {
++				return 0, false
++			}
++		}
++		return i + j + len(b.right), true
+ 	}
+ 	// A lazy repetition may stop between lines before trying
+ 	// another greedy dot on the next line.
+diff --git a/src/regexp/gap_test.go b/src/regexp/gap_test.go
+--- a/src/regexp/gap_test.go
++++ b/src/regexp/gap_test.go
+@@ -142,7 +142,7 @@
+ 		{`abc(?:\s*.+\s*){0,17}XYZ`, false},
+ 		{`abc(?:\s*.+\s*){0,2}?XYZ`, false},
+ 		{`abc(?:\s*?.+\s*){0,2}XYZ`, true},
+-		{`abc(?:\s*.+?\s*){0,2}XYZ`, true},
++		{`abc(?:\s*.+?\s*){0,2}XYZ`, false},
+ 		{`abc(?:\s*.+\s*?){0,2}XYZ`, true},
+ 	} {
+ 		re := MustCompile(tc.pattern)
+@@ -204,8 +204,8 @@
+ 		{`abc(?:\s*.+\s*){0,2}?xyz`, "abcxyzxyz", false},
+ 		{`abc(?:\s*.+\s*){0,2}?xyz`, "abc  xyzxyz", false},
+ 		{`abc(?:\s*.+\s*){1,2}?xyz`, "abcxyzxyzxyz", false},
+-		{`abc(?:\s*.+\s*){0,2}?xyz`, "abc xxyz\nxyz", true},
+-		{`abc(?:\s*.+\s*){0,2}?xyz`, "abcxyz" + tail, true},
++		{`abc(?:\s*.+\s*){0,2}?xyz`, "abc xxyz\nxyz", false},
++		{`abc(?:\s*.+\s*){0,2}?xyz`, "abcxyz" + tail, false},
+ 		{`abc(?:\s*.+?\s*){0,2}xyz`, "abc xyzxyz" + tail, true},
+ 		{`abc(?:\s*.+\s*){0,2}xyz`, "abc" + tail + "xyz\n" + tail + "xyz\nxxyz", false},
+ 		{`abc(?:\s*.+\s*){0,2}xyz`, "abc\n\nxyz" + tail + "abcxyz", false},
+@@ -215,10 +215,17 @@
+ 		{`abc(?:\s*.+?\s*){0,4}xyz`, "abc x xyz xyz y xyz", false},
+ 		{`abc(?:\s*.+?\s*){1,1}xyz`, "abc\n\xffxyz xyz", false},
+ 		{`abc(?:\s*.+?\s*){1,2}xyz`, "abc\n界\n🤔 xyz xyz", false},
+-		{`abc(?:\s*.+?\s*){0,2}xyz`, "abcxyzxyz", true},
++		{`abc(?:\s*.+?\s*){0,2}xyz`, "abcxyzxyz", false},
+ 		{`abc(?:\s*.+?\s*){0,8}xyz`, "abcxyzxyz", true},
+ 		{`abc(?:\s*.+?\s*){0,2}?xyz`, "abc x xyz xyz", true},
+ 		{`abc(?:\s*?.+\s*){0,2}xyz`, "abc x xyz xyz", true},
++		{`abc(?:\s*.+?\s*){0,2}xyz`, "abcxyz\na xyz", true},
++		{`abc(?:\s*.+?\s*){0,2}xyz`, "abcxyz\n \nxyz", false},
++		{`abc(?:\s*.+?\s*){0,4}xyz`, "abc 界 🌐 abc xyz xyz", false},
++		{`abc(?:\s*.+\s*){0,2}?xyz`, "abc xxyz\n xyz xyz", false},
++		{`abc(?:\s*.+\s*){0,2}?xyz`, "abc xxyz\n a xyz", true},
++		{`abc(?:\s*.+\s*){0,2}xyz|xyz(?:\s*.+\s*){0,2}abc`, "abc" + tail + "xyz", false},
++		{`abc(?:\s*.+\s*){0,2}xyz|xyz(?:\s*.+\s*){0,2}abc`, "abc" + tail, false},
+ 	} {
+ 		re := MustCompile(tc.expr)
+ 		ref := *re
+@@ -240,3 +247,32 @@
+ 		}
+ 	}
+ }
++
++// TestGapRetry keeps the first unresolved opening when the next
++// alternative is too close to fund a complete second scan.
++func TestGapRetry(t *testing.T) {
++	tail := strings.Repeat("x", 5000)
++	for _, expr := range []string{
++		`abc(?:\s*.+\s*){0,2}xyz|xyz(?:\s*.+\s*){0,2}abc`,
++		`aaa(?:\s*.+\s*){0,2}xyz|xyz(?:\s*.+\s*){0,2}aaa`,
++	} {
++		re := MustCompile(expr)
++		plan := re.plan.(*gapSearch)
++		ref := *re
++		ref.plan = nil
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			s := "!" + expr[:3] + tail + "xyz" + tail
++			if expr[0:3] == "aaa" {
++				s = "!aaaa" + tail + "xyz"
++			}
++			i, _, done := searchGap(s, 0, plan, longest)
++			if done || i != 1 {
++				t.Fatalf("got (%d,%v), want fallback at 1", i, done)
++			}
++			if got, want := re.FindStringIndex(s), ref.FindStringIndex(s); !slices.Equal(got, want) {
++				t.Fatalf("got %v, want %v", got, want)
++			}
++		}
++	}
++}

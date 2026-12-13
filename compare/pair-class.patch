@@ -1,0 +1,127 @@
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -234,9 +234,9 @@
+ 				if end == len(s) {
+ 					break
+ 				}
+-				// Every later match needs a class byte after its prefix.
+-				// Stop at the first such byte or at an untested tail.
+-				pos = skipAtom(s, end+1, &p.class, false) - len(p.literal)
++				// The next prefix must end outside this run and be
++				// followed immediately by a member of the class.
++				pos = skipPrefixClass(s, end+1, p) - len(p.literal)
+ 				continue
+ 			}
+ 			if re.prog.Inst[p.pc].Op == syntax.InstMatch {
+diff --git a/src/regexp/probe_test.go b/src/regexp/probe_test.go
+--- a/src/regexp/probe_test.go
++++ b/src/regexp/probe_test.go
+@@ -125,3 +125,57 @@
+ 		}
+ 	}
+ }
++
++// TestPrefixClassPairs checks both sides of block boundaries, false
++// candidates, overlapping prefixes and the first untested scalar tail.
++func TestPrefixClassPairs(t *testing.T) {
++	for _, expr := range []string{
++		`id=[a-zA-Z_0-9]+;`, `aa[0-9]{2}!`, `abcab[ac]{2,4}`,
++		`(?m)^ab[0-9]+X`, `\bab[0-9]+X`, `a\x00[\x7fA]+`,
++	} {
++		re := MustCompile(expr)
++		p, ok := compileProbe(re).(*prefixProbe)
++		if !ok || p.count == 0 {
++			t.Fatalf("no required class for %s", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		ref.maxBitStateLen = 0
++		lead := p.literal
++		for n := 0; n <= 130; n++ {
++			for _, tail := range []string{"", "!", "1", "12!", "a12!", "cabaca", "\n" + lead + "12X", lead + "x7;", lead + "\xff" + lead + "\x7fA"} {
++				s := lead + "!" + strings.Repeat("z", n) + tail
++				want := ref.FindStringIndex(s)
++				a, b := re.FindStringIndex(s), re.FindIndex([]byte(s))
++				if !slices.Equal(a, want) || !slices.Equal(b, want) {
++					t.Fatalf("%s length %d tail %q got %v and %v want %v", expr, n, tail, a, b, want)
++				}
++				start, end, done := searchProbe(re, p, s, 0)
++				if !done || (len(want) == 0 && start != -1) || (len(want) != 0 && !slices.Equal(want, []int{start, end})) {
++					t.Fatalf("%s length %d tail %q direct %d,%d done=%v want %v", expr, n, tail, start, end, done, want)
++				}
++			}
++		}
++	}
++}
++
++// TestPrefixClassFilter checks that the first valid byte pair survives
++// at every offset and that any returned position before it is an untested tail.
++func TestPrefixClassFilter(t *testing.T) {
++	for _, trail := range []byte{0, 1, '=', 127} {
++		p := prefixProbe{literal: string([]byte{'x', trail})}
++		p.class[15] = 1 << 7
++		p.class[0] = 1 << 4
++		for n := 1; n <= 130; n++ {
++			b := []byte(strings.Repeat("@", n+140))
++			b[n-1], b[n] = trail, 127
++			for pos := 1; pos <= n; pos += 13 {
++				i := skipPrefixClass(b, pos, &p)
++				j := skipPrefixClass(string(b), pos, &p)
++				if i != j || i < pos || i > n || i != pos && i != n {
++					t.Fatalf("end byte %d pair %d pos %d got %d and %d", trail, n, pos, i, j)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -14,3 +14,8 @@
+ 
+ // skipLeads leaves the remaining bytes to the scalar lead test.
+ func skipLeads[S string | []byte](s S, pos int, leads *[16]byte) int { return pos }
++
++// skipPrefixClass leaves the first untested pair to the literal search.
++func skipPrefixClass[S string | []byte](s S, pos int, p *prefixProbe) int {
++	return pos
++}
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -108,3 +108,34 @@
+ 	}
+ 	return pos
+ }
++
++// skipPrefixClass locates a possible first class byte after a failed run.
++// Include the preceding byte in each load so a pair can straddle blocks.
++// The caller still checks the full prefix and any leading assertions.
++func skipPrefixClass[S string | []byte](s S, pos int, p *prefixProbe) int {
++	var zero simd.Uint8s
++	w := zero.Len()
++	var buf [65]byte
++	if simd.Emulated() || w >= len(buf) || len(s)-pos < w {
++		return pos
++	}
++	columns, _ := simd.LoadUint8sPart(p.class[:])
++	bits := [16]byte{1, 2, 4, 8, 16, 32, 64, 128}
++	rows, _ := simd.LoadUint8sPart(bits[:])
++	mask := simd.BroadcastUint8s(15)
++	last := simd.BroadcastUint8s(p.literal[len(p.literal)-1])
++	for pos <= len(s)-w {
++		copy(buf[:w+1], s[pos-1:pos+w])
++		prev := simd.LoadUint8s(buf[:])
++		x := simd.LoadUint8s(buf[1:])
++		lo := x.And(mask)
++		hi := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask)
++		inClass := columns.LookupOrZero(lo).And(rows.LookupOrZero(hi))
++		hits := prev.Equal(last).And(inClass.NotEqual(zero))
++		if hits.Any() {
++			return pos + hits.TrailingZeros()
++		}
++		pos += w
++	}
++	return pos
++}

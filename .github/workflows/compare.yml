@@ -1,7 +1,7 @@
-name: Test regexp block filtering across the Go distribution and document searches
+name: Check regexp prefix pairs and scanner fixes against Go and Rust
 on:
   push:
-    branches: [validate-blocks-panel]
+    branches: [validate-pair-panel]
 permissions:
   contents: read
 jobs:

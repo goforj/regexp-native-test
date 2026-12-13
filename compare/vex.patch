@@ -1,0 +1,11 @@
+--- a/src/regexp/starts_block_amd64.s
++++ b/src/regexp/starts_block_amd64.s
+@@ -34,7 +34,7 @@
+ 	VBROADCASTI128 32(SI), Y2
+ 	VBROADCASTI128 48(SI), Y3
+ 	MOVL $15, AX
+-	MOVD AX, X4
++	VMOVD AX, X4
+ 	VPBROADCASTB X4, Y4
+ 	VPXOR Y5, Y5, Y5
+ 	PCALIGN $16
