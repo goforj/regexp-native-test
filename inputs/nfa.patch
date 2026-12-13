@@ -1,0 +1,60 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+index b8e30b21..b4507f52 100644
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -173,6 +173,19 @@ func (f lazyFlag) match(op syntax.EmptyOp) bool {
+ // It reports whether a match was found.
+ // If so, m.matchcap holds the submatch information.
+ func (m *machine) match(i input, pos int) bool {
++	// A complete literal fixes the match without tracking overlapping
++	// starts, unless the caller needs the positions of subexpressions.
++	if m.re.literal && len(m.matchcap) <= 2 && i.canCheckPrefix() {
++		advance := i.index(m.re, pos)
++		if advance < 0 {
++			return false
++		}
++		if len(m.matchcap) == 2 {
++			pos += advance
++			m.matchcap[0], m.matchcap[1] = pos, pos+len(m.re.prefix)
++		}
++		return true
++	}
+ 	startCond := m.re.cond
+ 	if startCond == ^syntax.EmptyOp(0) { // impossible
+ 		return false
+diff --git a/src/regexp/find_test.go b/src/regexp/find_test.go
+index b3e42894..2f5e5656 100644
+--- a/src/regexp/find_test.go
++++ b/src/regexp/find_test.go
+@@ -126,6 +126,9 @@ var findTests = []FindTest{
+ 	{"\\`", "`", -1, build(1, 0, 1)},
+ 	{"[\\`]+", "`", -1, build(1, 0, 1)},
+ 
++	// Use long programs to exercise the NFA even on short inputs.
++	{`(a{512})b`, strings.Repeat("a", 513) + "b", -1, build(1, 1, 514, 1, 513)},
++	{`a{512}\x{D800}`, strings.Repeat("a", 512) + "\ufffd", -1, nil},
+ 	{"\ufffd", "\xff", -1, build(1, 0, 1)},
+ 	{"\ufffd", "hello\xffworld", -1, build(1, 5, 6)},
+ 	{`.*`, "hello\xffworld", -1, build(1, 0, 11)},
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+index 0bddb0a7..b1807450 100644
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,6 +91,7 @@ type Regexp struct {
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	literal        bool           // an unanchored search for prefix is sufficient
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -193,6 +194,9 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 	}
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
++		// Prefix encodes surrogate escapes such as \x{D800} as RuneError,
++		// but the corresponding instruction cannot match that rune.
++		regexp.literal = regexp.prefixComplete && !strings.Contains(regexp.prefix, "\uFFFD")
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
