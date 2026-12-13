@@ -1,0 +1,217 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+index 7c37c66a..c7de290d 100644
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -17,6 +17,8 @@ package regexp
+ import (
+ 	"regexp/syntax"
+ 	"sync"
++	"unicode"
++	"unicode/utf8"
+ )
+ 
+ // A job is an entry on the backtracker's job stack. It holds
+@@ -301,6 +303,58 @@ func (re *Regexp) tryBacktrack(b *bitState, i input, pc uint32, pos int) bool {
+ 	return longest && len(b.matchcap) > 1 && b.matchcap[1] >= 0
+ }
+ 
++// startMask returns a conservative mask of possible first ASCII bytes.
++// Zero disables skipping. Collisions between bytes with the same low five
++// bits are harmless because tryBacktrack verifies each candidate.
++func startMask(re *syntax.Regexp) uint32 {
++	switch re.Op {
++	case syntax.OpCapture, syntax.OpPlus, syntax.OpConcat:
++		return startMask(re.Sub[0])
++	case syntax.OpAlternate:
++		var mask uint32
++		for _, sub := range re.Sub {
++			m := startMask(sub)
++			if m == 0 {
++				return 0
++			}
++			mask |= m
++		}
++		return mask
++	case syntax.OpLiteral:
++		if len(re.Rune) == 0 {
++			return 0
++		}
++		r := re.Rune[0]
++		if r >= utf8.RuneSelf {
++			return 0
++		}
++		mask := uint32(1) << (r & 31)
++		if re.Flags&syntax.FoldCase != 0 {
++			for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
++				if f >= utf8.RuneSelf {
++					return 0
++				}
++				mask |= uint32(1) << (f & 31)
++			}
++		}
++		return mask
++	case syntax.OpCharClass:
++		var mask uint32
++		for j := 0; j < len(re.Rune); j += 2 {
++			lo, hi := re.Rune[j], re.Rune[j+1]
++			// A range covering every bit cannot skip any ASCII byte.
++			if hi >= utf8.RuneSelf || hi-lo >= 31 {
++				return 0
++			}
++			for r := lo; r <= hi; r++ {
++				mask |= uint32(1) << (r & 31)
++			}
++		}
++		return mask
++	}
++	return 0
++}
++
+ // backtrack runs a backtracking search of prog on the input starting at pos.
+ func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []int) []int {
+ 	startCond := re.cond
+@@ -325,6 +379,28 @@ func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []in
+ 			freeBitState(b)
+ 			return nil
+ 		}
++	} else if mask := re.startMask; mask != 0 {
++		// All matches start with an ASCII rune, so even malformed UTF-8
++		// can be scanned byte by byte. Keep the visited set across starts.
++		for ; pos < end; pos++ {
++			var c byte
++			if ib != nil {
++				c = ib[pos]
++			} else {
++				c = is[pos]
++			}
++			if c >= utf8.RuneSelf || mask&(uint32(1)<<(c&31)) == 0 {
++				continue
++			}
++			if len(b.cap) > 0 {
++				b.cap[0] = pos
++			}
++			if re.tryBacktrack(b, i, uint32(re.prog.Start), pos) {
++				goto Match
++			}
++		}
++		freeBitState(b)
++		return nil
+ 	} else {
+ 
+ 		// Unanchored search, starting from each possible text position.
+diff --git a/src/regexp/exec_test.go b/src/regexp/exec_test.go
+index ad33169a..a207e8b7 100644
+--- a/src/regexp/exec_test.go
++++ b/src/regexp/exec_test.go
+@@ -734,3 +734,82 @@ func TestProgramTooLongForBacktrack(t *testing.T) {
+ 		t.Errorf("longRegex.MatchString(\"xxx\") was true, want false")
+ 	}
+ }
++
++// TestBacktrackStartMask checks the filter and the resulting byte offsets.
++// Uppercase ASCII can collide with lowercase letters in the mask.
++func TestBacktrackStartMask(t *testing.T) {
++	for _, tc := range []struct {
++		expr, text string
++		filter     bool
++		want       [][]int
++	}{
++		{"(?i)(TODO|FIXME|XXX)", "東京\xfffixMe TODO xxx", true, [][]int{{7, 12, 7, 12}, {13, 17, 13, 17}, {18, 21, 18, 21}}},
++		{"[ab]c", "Ac Bc", true, nil},
++		{"[ab]c", "Ac Bc acbc", true, [][]int{{6, 8}, {8, 10}}},
++		{"[ab]c", "", true, nil},
++		{"[ab]c", "ac", true, [][]int{{0, 2}}},
++		{"[ab]+(c)?", "\xffab ac", true, [][]int{{1, 3, -1, -1}, {4, 6, 5, 6}}},
++		{"[\\x00\\x1f]x", "\x00x\x1fx", true, [][]int{{0, 2}, {2, 4}}},
++		{"(?i)kz", "Kz", false, [][]int{{0, 4}}},
++		{"(?i)sz", "ſz", false, [][]int{{0, 3}}},
++		{"(?i)åz", "Åz", false, [][]int{{0, 3}}},
++		{"[a東京]z", "京z", false, [][]int{{0, 4}}},
++		{"aa|é", "é", false, [][]int{{0, 2}}},
++		{"[ -~]z", " z", false, [][]int{{0, 2}}},
++		{"(a?)+x", "x", false, [][]int{{0, 1, 0, 0}}},
++		{"a*|b", "b", false, [][]int{{0, 0}, {1, 1}}},
++		{"\\b[XY]", " X", false, [][]int{{1, 2}}},
++		{"^x", "x", false, [][]int{{0, 1}}},
++		{"literal", "literal", false, [][]int{{0, 7}}},
++		{"[a�]x", "\xffx", false, [][]int{{0, 2}}},
++	} {
++		re := MustCompile(tc.expr)
++		if (re.startMask != 0) != tc.filter {
++			t.Errorf("%q: got mask %#x, want filter %v", tc.expr, re.startMask, tc.filter)
++		}
++		wantMatch := len(tc.want) != 0
++		if re.MatchString(tc.text) != wantMatch || re.Match([]byte(tc.text)) != wantMatch {
++			t.Errorf("%q on %q: want match %v", tc.expr, tc.text, wantMatch)
++		}
++		if got := re.FindAllStringSubmatchIndex(tc.text, -1); !slices.EqualFunc(got, tc.want, slices.Equal[[]int]) {
++			t.Errorf("%q.FindAllStringSubmatchIndex(%q) = %v, want %v", tc.expr, tc.text, got, tc.want)
++		}
++		if got := re.FindAllSubmatchIndex([]byte(tc.text), -1); !slices.EqualFunc(got, tc.want, slices.Equal[[]int]) {
++			t.Errorf("%q.FindAllSubmatchIndex(%q) = %v, want %v", tc.expr, tc.text, got, tc.want)
++		}
++	}
++}
++
++// TestBacktrackStartPriority checks that a skipped prefix changes neither
++// leftmost-first nor leftmost-longest submatch selection.
++func TestBacktrackStartPriority(t *testing.T) {
++	const text = "!Aaa"
++	re := MustCompile("(a|aa)|(bb)")
++	if re.startMask == 0 {
++		t.Fatal("expected start filter")
++	}
++	if got, want := re.FindStringSubmatchIndex(text), []int{2, 3, 2, 3, -1, -1}; !slices.Equal(got, want) {
++		t.Errorf("first match = %v, want %v", got, want)
++	}
++	re.Longest()
++	if got, want := re.FindStringSubmatchIndex(text), []int{2, 4, 2, 4, -1, -1}; !slices.Equal(got, want) {
++		t.Errorf("longest match = %v, want %v", got, want)
++	}
++}
++
++// BenchmarkBacktrackStarts includes both sparse and dense candidate positions.
++func BenchmarkBacktrackStarts(b *testing.B) {
++	for _, tc := range []struct{ name, expr, text string }{
++		{"Early", "(?i)http", "HTTP://example.com"},
++		{"Late", "(?i)http", strings.Repeat("x", 1024) + "HTTP"},
++		{"Alternation", "(?i)(TODO|FIXME|XXX)", strings.Repeat("ordinary line of text ", 32)},
++		{"Dense", "[ab]c", strings.Repeat("a", 1024)},
++	} {
++		re := MustCompile(tc.expr)
++		b.Run(tc.name, func(b *testing.B) {
++			for b.Loop() {
++				re.MatchString(tc.text)
++			}
++		})
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+index 0bddb0a7..b8b142e8 100644
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,11 +91,13 @@ type Regexp struct {
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
+-	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+ 	// but it is otherwise read-only.
+ 	longest bool // whether regexp prefers leftmost-longest match
++
++	startMask   uint32 // possible first bytes for unanchored backtracking
++	minInputLen int    // minimum length of the input in bytes
+ }
+ 
+ // String returns the source text used to compile the regular expression.
+@@ -194,6 +196,9 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
++		if regexp.prefix == "" && regexp.maxBitStateLen > 0 {
++			regexp.startMask = startMask(re)
++		}
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+ 	}
