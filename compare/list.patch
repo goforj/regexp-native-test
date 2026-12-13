@@ -1,0 +1,184 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -717,6 +717,12 @@
+ 				pos = start
+ 				goto General
+ 			}
++		case *literalList:
++			if b != nil {
++				start, end = searchList(b, pos, re.prog, p)
++			} else {
++				start, end = searchList(s, pos, re.prog, p)
++			}
+ 		case *startFilter:
+ 			if p.paths[0][0] == 0 {
+ 				goto General
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/list.go
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// literalList uses one instruction index per leading byte. Two alternatives
++// may share a filter bit, but they must never share an initial byte.
++type literalList struct {
++	starts startFilter
++	next   [utf8.RuneSelf]byte
++}
++
++// compileList accepts the compiler's left-associated tree of alternatives
++// when every arm is a literal of at least three ASCII bytes. Limit the
++// program size so the dispatch table fits in bytes and verification is bounded.
++func compileList(p *syntax.Prog) *literalList {
++	if len(p.Inst) > 256 {
++		return nil
++	}
++	var list literalList
++	list.starts.stride = 1
++	budget := len(p.Inst)
++	for pc, n := uint32(p.Start), 0; ; n++ {
++		start := pc
++		if i := &p.Inst[pc]; i.Op == syntax.InstAlt {
++			start, pc = i.Arg, i.Out
++		} else {
++			pc = 0
++		}
++		mask := byte(1) << (n % 8)
++		width := 0
++		for i := &p.Inst[start]; i.Op != syntax.InstMatch; i = &p.Inst[i.Out] {
++			budget--
++			if budget < 0 || i.Op != syntax.InstRune1 || i.Rune[0] >= utf8.RuneSelf {
++				return nil
++			}
++			c := byte(i.Rune[0])
++			if width == 0 {
++				if list.next[c] != 0 {
++					return nil
++				}
++				list.next[c] = byte(i.Out)
++			}
++			if width < 3 {
++				list.starts.full[width][c] |= mask
++				list.starts.low[width][c&15] |= mask
++			}
++			width++
++		}
++		if width < 3 {
++			return nil
++		}
++		if pc == 0 {
++			break
++		}
++	}
++	// Keep the temporary table on the stack for ineligible programs.
++	result := list
++	return &result
++}
++
++// searchList verifies the entire remainder of the only possible word.
++// A failed check leaves even the next byte eligible for an overlapping hit.
++func searchList[S string | []byte](s S, pos int, p *syntax.Prog, list *literalList) (int, int) {
++	for {
++		pos, _ = nextStart(s, pos, &list.starts)
++		if pos < 0 {
++			return -1, 0
++		}
++		// The full first-byte table excludes non-ASCII bytes.
++		i := &p.Inst[list.next[s[pos]]]
++		at := pos + 1
++		for at < len(s) && i.Op == syntax.InstRune1 && s[at] == byte(i.Rune[0]) {
++			i = &p.Inst[i.Out]
++			at++
++		}
++		if i.Op == syntax.InstMatch {
++			return pos, at
++		}
++		pos++
++	}
++}
+diff --git a/src/regexp/list_test.go b/src/regexp/list_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/list_test.go
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestLiteralList checks false starts assembled from two different words,
++// overlapping matches, and the final byte of both scalar and vector tails.
++func TestLiteralList(t *testing.T) {
++	const nine = `abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA`
++	const words = `author|build|cache|debug|error|field|group|header|index|join|key|load`
++	const hard = `ABCD|CDEF|EFGH|GHIJ|IJKL|KLMN|MNOP|OPQR|QRST|STUV|UVWX|WXYZ`
++	re := MustCompile(nine)
++	list, ok := re.plan.(*literalList)
++	if !ok {
++		t.Fatal("no list")
++	}
++	if pos, _ := nextStart("azc", 0, &list.starts); pos != 0 || re.MatchString("azc") {
++		t.Fatal("expected a rejected collision")
++	}
++	for _, expr := range []string{nine, words, words + "|merge|node|output|parser|query", hard, nine + `|B\x00C`, nine + `|B` + strings.Repeat("!", 217)} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*literalList); !ok {
++			t.Fatalf("no literal list for %s", expr)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, n := range []int{0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 2048} {
++				for _, tail := range []string{"", "ab", "azcyzA", "abcd", "andindex", "author", "autho", "xxquery", "WXYZ", "ab\xff世界abc", "B\x00C", "B" + strings.Repeat("!", 217)} {
++					s := strings.Repeat("!", n) + tail
++					want := ref.FindAllStringIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.MatchReader(strings.NewReader(s)) != (len(want) > 0) {
++						t.Fatalf("expr=%s n=%d tail=%q want %v", expr, n, tail, want)
++					}
++				}
++			}
++		}
++	}
++	for _, expr := range []string{nine + "|apple", nine + "|ZA", nine + "|Zy.", nine + "|Zyz$", nine + "|ZΣx", nine + "|(Zyz)", "(?i:" + nine + ")", nine + "|Zy*", nine + "|Z" + strings.Repeat("x", 218)} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*literalList); ok {
++			t.Fatalf("unexpected list for %s with %d instructions", expr, len(re.prog.Inst))
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1476,6 +1476,13 @@
+ 		re.plan = f
+ 		return
+ 	}
++	// The ordinary three-byte filter assigns one bit per path.
++	if original.Op == syntax.OpAlternate && len(original.Sub) > 8 && re.minInputLen >= 3 {
++		if list := compileList(p); list != nil {
++			re.plan = list
++			return
++		}
++	}
+ 	op := p.Inst[p.Start].Op
+ 	if re.minInputLen >= 3 && (op == syntax.InstAlt || op == syntax.InstCapture || op == syntax.InstRuneAny || op == syntax.InstRuneAnyNotNL || op == syntax.InstEmptyWidth || (op == syntax.InstRune && len(p.Inst[p.Start].Rune) == 1)) {
+ 		if starts := compileStarts(p); starts != nil {

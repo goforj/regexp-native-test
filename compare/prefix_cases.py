@@ -46,6 +46,20 @@ cases.extend([
     ('int-count','id=[0-9]{2,5}[0-9]', 'id=123456 '*1024),
     ('binary-range',r'ab[\x00-\x1f]{3,}!', 'ab\x00\x01\x1f!'*512),
 ])
+hard='ABCD|CDEF|EFGH|GHIJ|IJKL|KLMN|MNOP|OPQR|QRST|STUV|UVWX|WXYZ'
+alpha='abcdefghijklmnopqrstuvwxyz'
+cases.extend([
+    ('hard-1MiB',hard,'a'*1048576),
+    ('hard-dense',hard,'ABCDEFGHIJKLMNOPQRSTUVWXY'*1024),
+    ('wordlist-1MiB','|'.join(terms[:12]),(sample*17)[:1048576]+'load'),
+    ('many-26','|'.join(x+'TAG' for x in alpha),sample+'zTAG'),
+    ('many-52','|'.join(x+'OK' for x in alpha+alpha.upper()),sample+'zOK'),
+    ('overlapping','abcde|bcx|cxj|def|ghi|jkl|mno|pqr|stu','abcxj'*2048),
+    ('punctuation','ABC|DEF|GHI|JKL|MNO|PQR|STU|VWX|!a!|:b:|@c@','AzZ!a!:b:@c@'*1024),
+    ('duplicate','|'.join(terms)+'|address',sample+'address'),
+    ('same-first','|'.join('prefix'+x for x in terms),sample+'prefixload'),
+    ('last-partial','|'.join(terms),sample+'quer'),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):

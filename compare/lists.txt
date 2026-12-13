@@ -1,0 +1,9 @@
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|B\x00C
+author|build|cache|debug|error|field|group|header|index|join|key|load
+author|build|cache|debug|error|field|group|header|index|join|key|load|merge|node|output|parser|query
+abcde|bcx|cxj|def|ghi|jkl|mno|pqr|stu
+ABC|DEF|GHI|JKL|MNO|PQR|STU|VWX|!a!|:b:|@c@
+break|case|default|else|for|goto|import|map|package|range|select|type|var
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|apple
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|(Zyz)
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|ZΣx

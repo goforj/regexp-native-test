@@ -25,6 +25,12 @@ cases=[
     ('missing',r'package_that_does_not_exist'),
     ('errors',r'(?:errors\.New|fmt\.Errorf)\('),
     ('methods',r'\b(GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)\b'),
+    ('keywords','break|case|default|else|for|goto|import|map|package|range|select|type|var'),
+    ('headers','Accept|Cache-Control|Date|ETag|Host|Location|Origin|Referer|Server|User-Agent|Vary'),
+    ('types-list','bool|complex64|error|float64|int32|string|uint64|Writer|Reader|Handler|Client'),
+    ('methods-list','Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|Read|Serve|Write'),
+    ('reports','alert|broken|corrupt|denied|exception|failed|invalid|missing|panic|rejected|timeout|unknown|warning'),
+    ('repeated-start','break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var'),
 ]
 names=['stock','single','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'

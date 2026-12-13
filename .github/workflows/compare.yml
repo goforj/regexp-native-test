@@ -1,7 +1,7 @@
-name: Test compact prefix metadata and shared masks on native Linux runners
+name: Compare direct keyword dispatch and shared filter bits on native Linux runners
 on:
   push:
-    branches: [validate-shared-starts]
+    branches: [validate-literal-list]
 permissions:
   contents: read
 jobs:
