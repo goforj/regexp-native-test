@@ -1,0 +1,230 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -714,6 +714,12 @@
+ 			} else {
+ 				start, end = searchAtom(p, s, pos, ncap == 0)
+ 			}
++		case *groupSearch:
++			if b != nil {
++				start, end = searchGroups(b, pos, p)
++			} else {
++				start, end = searchGroups(s, pos, p)
++			}
+ 		case *runSearch:
+ 			if re.longest {
+ 				goto General
+diff --git a/src/regexp/groups.go b/src/regexp/groups.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/groups.go
+@@ -0,0 +1,116 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// groupSearch describes a repeated sequence of disjoint ASCII classes.
++// Only its first class can begin a group and it consumes exactly one byte.
++type groupSearch struct {
++	flags                byteFlags
++	first                [16]byte
++	last, many, optional byte
++	min, max             int
++}
++
++// compileGroups requires a unique parse for each group. Greedy repetition
++// then accepts the longest sequence of whole groups at the earliest start.
++func compileGroups(x *syntax.Regexp) *groupSearch {
++	if x.Op != syntax.OpRepeat || x.Min < 1 || x.Flags&syntax.NonGreedy != 0 {
++		return nil
++	}
++	body := x.Sub[0]
++	if body.Op == syntax.OpCapture {
++		body = body.Sub[0]
++	}
++	if body.Op != syntax.OpConcat || len(body.Sub) < 2 || len(body.Sub) > 8 {
++		return nil
++	}
++	var p groupSearch
++	p.min, p.max = x.Min, x.Max
++	for j, part := range body.Sub {
++		bit := byte(1 << j)
++		if j > 0 && (part.Op == syntax.OpStar || part.Op == syntax.OpPlus) {
++			if part.Flags&syntax.NonGreedy != 0 {
++				return nil
++			}
++			p.many |= bit
++			if part.Op == syntax.OpStar {
++				p.optional |= bit
++			}
++			part = part.Sub[0]
++		}
++		switch part.Op {
++		case syntax.OpLiteral:
++			if len(part.Rune) != 1 || part.Rune[0] >= utf8.RuneSelf || part.Flags&syntax.FoldCase != 0 {
++				return nil
++			}
++			p.flags[part.Rune[0]] |= bit
++		case syntax.OpCharClass:
++			if !p.flags.addRanges(part.Rune, bit) || p.flags[utf8.RuneSelf] != 0 {
++				return nil
++			}
++		default:
++			return nil
++		}
++		p.last = bit
++	}
++	for b, mask := range p.flags[:utf8.RuneSelf] {
++		if mask&(mask-1) != 0 {
++			return nil
++		}
++		if mask == 1 {
++			p.first[b&15] |= 1 << (b >> 4)
++		}
++	}
++	return &p
++}
++
++// searchGroups never revisits a failed prefix. A later group in that
++// prefix would reach the same failure with fewer complete groups.
++func searchGroups[S string | []byte](s S, pos int, p *groupSearch) (int, int) {
++	for len(s)-pos >= p.min {
++		if p.flags[s[pos]] != 1 {
++			if len(s)-pos >= 64 {
++				pos = skipAtom(s, pos, &p.first, false)
++			}
++			for pos < len(s) && p.flags[s[pos]] != 1 {
++				pos++
++			}
++		}
++		start, end, count := pos, pos, 0
++	nextGroup:
++		for pos < len(s) && p.flags[s[pos]] == 1 {
++			pos++
++			for bit := byte(2); ; bit <<= 1 {
++				if pos < len(s) && p.flags[s[pos]] == bit {
++					pos++
++					if p.many&bit != 0 {
++						for pos < len(s) && p.flags[s[pos]] == bit {
++							pos++
++						}
++					}
++				} else if p.optional&bit == 0 {
++					break nextGroup
++				}
++				if bit == p.last {
++					break
++				}
++			}
++			end = pos
++			count++
++			if count == p.max {
++				break
++			}
++		}
++		if count >= p.min {
++			return start, end
++		}
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/groups_test.go b/src/regexp/groups_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/groups_test.go
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestGroupSearch checks incomplete groups, exact limits, captures, and
++// invalid UTF-8 on both sides of the vector search threshold.
++func TestGroupSearch(t *testing.T) {
++	for _, expr := range []string{
++		`(?:[A-Z][a-z]+\s*){2,4}`,
++		`([A-Z][a-z]+\s*){2,}`,
++		`(?:[A-Z]a*b+){1,3}`,
++		`(?:Aa*b+){1,3}`,
++		`(?:[A-Z][a-b]){2}`,
++		`(?:[A-Z]a*b*c*d*e*f*g*){2,5}`,
++		`(?:[A-Z]\x00+){2,5}`,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*groupSearch); !ok {
++			t.Fatalf("no group search for %q", expr)
++		}
++		for _, pad := range []int{0, 15, 31, 63, 64, 65, 256} {
++			for _, text := range []string{"", "Aaa Bbb C", "AaBbbbAAaBa", "AbAbAbAbAbAbAb", "AAAaBbC", "AabcdefgBA", "Z\x00B\x00\x00C", "Aba界Ab\xffAbAb", "AaBb    Cccc Dddd Ea Fbb Gbb", "AbbAbbAa", "AAaabAb"} {
++				checkSearch(t, re, strings.Repeat("!", pad)+text)
++			}
++		}
++	}
++}
++
++// TestGroupStarts enumerates possible restart positions in a failed group.
++func TestGroupStarts(t *testing.T) {
++	for _, expr := range []string{`(?:[AB]a*b+){2,3}`, `(?:[AB]a+b*){1,}`, `(?:[AB]a*b*){2,}`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*groupSearch); !ok {
++			t.Fatalf("no group search for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for v := range 1 << 14 {
++			var buf [7]byte
++			for i := range buf {
++				buf[i] = "Aab!"[(v>>(2*i))&3]
++			}
++			s := string(buf[:])
++			want := ref.FindAllStringIndex(s, -1)
++			if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex(buf[:], -1), want) {
++				t.Fatalf("%q on %q: want %v", expr, s, want)
++			}
++		}
++	}
++}
++
++// TestGroupFallback protects ambiguous, nullable and non-ASCII repetitions.
++func TestGroupFallback(t *testing.T) {
++	for _, expr := range []string{
++		`(?:[AB]a+){0,3}`, `(?:[AB]a+){2,3}?`, `(?:[AB]a+?){2,3}`,
++		`(?:[AB]+a+){2,3}`, `(?:[AB][aA]+){2,3}`, `(?:[AB]a*a+){2,3}`,
++		`(?:[AB][a界]+){2,3}`, `(?:[AB][^x]+){2,3}`, `(?:[AB]界+){2,3}`,
++		`(?:[AB](?i:a)+){2,3}`, `(?:[AB]ab){2,3}`, `(?:[AB].+){2,3}`,
++		`(?:[AB]a*b*c*d*e*f*g*h*){2,3}`, `[AB]{2,3}`,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*groupSearch); ok {
++			t.Errorf("unexpected group search for %q", expr)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -194,7 +194,9 @@
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
+-		if suffix := compileSuffix(prog); suffix != nil {
++		if groups := compileGroups(original); groups != nil {
++			regexp.plan = groups
++		} else if suffix := compileSuffix(prog); suffix != nil {
+ 			regexp.plan = suffix
+ 		} else if len(regexp.prefix) == 1 {
+ 			if d := compileDelimited(original); d != nil {
