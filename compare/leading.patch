@@ -16,7 +16,7 @@ diff --git a/src/regexp/starts.go b/src/regexp/starts.go
 -	loop   bool // repeated consuming instructions can keep many NFA threads active
 -	skip   int  // maximum number of runes preceding the literal
 +	run    *syntax.Inst // common class repeated before the fixed leading runes
-+	skip   int          // maximum number of runes preceding the literal
++	skip   int          // maximum fixed runes after the leading run
  	full   [3][256]byte
  	low    [3][16]byte
  }
@@ -66,7 +66,7 @@ diff --git a/src/regexp/starts.go b/src/regexp/starts.go
  	}
  	return &result
  }
-@@ -174,15 +175,20 @@
+@@ -174,15 +175,25 @@
  		return -1, 0
  	}
  	next := at + 1
@@ -75,6 +75,11 @@ diff --git a/src/regexp/starts.go b/src/regexp/starts.go
 +	// Back up over the maximum fixed prefix first. Extending that
 +	// bound over a common class stays monotone in the candidate offset.
 +	for k := 0; at > pos && (k < f.skip || f.run != nil); k++ {
++		// Long runs would be decoded twice. Resume the NFA at its
++		// original position and defer the next search past this hit.
++		if k == f.skip+64 {
++			return pos, next
++		}
 +		r, w := rune(s[at-1]), 1
  		if s[at-1] >= utf8.RuneSelf {
  			switch v := any(s).(type) {
@@ -95,7 +100,7 @@ diff --git a/src/regexp/starts.go b/src/regexp/starts.go
 diff --git a/src/regexp/starts_test.go b/src/regexp/starts_test.go
 --- a/src/regexp/starts_test.go
 +++ b/src/regexp/starts_test.go
-@@ -86,3 +86,52 @@
+@@ -86,3 +86,70 @@
  		}
  	}
  }
@@ -145,6 +150,24 @@ diff --git a/src/regexp/starts_test.go b/src/regexp/starts_test.go
 +	for _, expr := range []string{`[ab]+xyz|[cd]+abc`, `[ab]+?xyz|[ab]+?abc`, `[ab]+[cd]+abc|[ab]+xyz`} {
 +		if f, ok := MustCompile(expr).plan.(*startFilter); ok && f.run != nil {
 +			t.Errorf("unsupported leading run for %q", expr)
++		}
++	}
++}
++
++// TestLeadingRunLimit checks that a partial reverse scan cannot trim
++// a valid match or allow the same candidate to be searched again.
++func TestLeadingRunLimit(t *testing.T) {
++	re := MustCompile(`\pL+abc|\pL+xyz`)
++	f := re.plan.(*startFilter)
++	for _, n := range []int{62, 63, 64, 65, 1024} {
++		for _, r := range []string{"a", "Ж", "界"} {
++			prefix := "!" + strings.Repeat(r, n)
++			s := prefix + "xyz"
++			start, next := earliestStart(s, 0, f)
++			if start > 1 || next != len(prefix)+1 || n >= 64 && start != 0 {
++				t.Fatalf("run of %d %s: start %d next %d", n, r, start, next)
++			}
++			checkSearch(t, re, s)
 +		}
 +	}
 +}

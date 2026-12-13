@@ -1,7 +1,7 @@
-name: Check repeated classes before alternative literals
+name: Bound reverse scans for repeated leading classes
 on:
   push:
-    branches: [validate-leading-runs]
+    branches: [validate-bounded-leading]
 permissions:
   contents: read
 jobs:

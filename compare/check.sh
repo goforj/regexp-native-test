@@ -50,7 +50,7 @@ cd "$in"
 (
     export GOROOT="$work/probe"
     test -z "$("$GOROOT/bin/gofmt" -l "$GOROOT/src/regexp/"{starts,starts_test}.go)"
-    "$GOROOT/bin/go" test -count=1 -run '^Test(LeadingRuns|StartFilter|StartNibbleCollisions)$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(LeadingRuns|LeadingRunLimit|StartFilter|StartNibbleCollisions)$' -v regexp
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
