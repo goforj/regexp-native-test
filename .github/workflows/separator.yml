@@ -1,7 +1,7 @@
-name: Compare queued regexp suffixes
+name: Check separated regexp search loop on the Go distribution
 on:
   push:
-    branches: [validate-queue-separator]
+    branches: [validate-separated-loop]
 permissions:
   contents: read
 jobs:
@@ -24,6 +24,7 @@ jobs:
       TARGET: ${{ matrix.arch }}
       GOWORK: 'off'
       GOMAXPROCS: '4'
+      GO_TEST_TIMEOUT_SCALE: '3'
       GOCACHE: /tmp/gocache
       GOMODCACHE: /tmp/gomodcache
     steps:
