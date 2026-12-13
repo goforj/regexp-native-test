@@ -25,7 +25,7 @@ cases.extend([
     ('prefix-control','ab[c-z]+','abc def '*512),
     ('anchored-control','^a+b$','a'*4096+'b'),
 ])
-sides=['stock','single','trial','probe','rust']
+sides=['stock','early','candidate','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):
     blob=text.encode()
@@ -48,9 +48,9 @@ with (out/'offsets.jsonl').open('w') as f, (out/'measure.jsonl').open('w') as m:
             width=sum(hi-lo for _,lo,hi in spans)
             if name.startswith('any-'):assert spans==[[0,j,j+1] for j in range(len(text))]
             print(json.dumps([i,side,count,width,hashlib.sha256(raw).hexdigest()]),file=f,flush=True)
-        for j in range(5):
-            for k in [0,1,4,2,3]:
-                side=sides[(j+k)%5]
+        for j in range(8):
+            for k in [0,1,3,2]:
+                side=sides[(j+k if j<4 else j-k)%4]
                 v=list(map(int,run(i,side,'time').split()))
                 assert v[:3]==[0,count,width] and v[3]>=100000000 and v[4]>0
                 print(json.dumps([i,j,side,v]),file=m,flush=True)

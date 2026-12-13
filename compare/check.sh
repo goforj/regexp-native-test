@@ -13,15 +13,6 @@ fetch() {
     git -C "$1" checkout -q --detach FETCH_HEAD
     test "$(git -C "$1" rev-parse HEAD)" = "$3"
 }
-apply_combined() {
-    git -C "$1" apply --whitespace=error "$in/candidate.patch"
-    git -C "$1" apply --whitespace=error "$in/backtrack.patch"
-    git -C "$1" apply --whitespace=error "$in/increment.patch"
-    git -C "$1" apply --whitespace=error "$in/rune.patch"
-    if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/next.patch"
-    fi
-}
 bootstrap() {
     uname -sm
     if test "$SYSTEM" = darwin; then
@@ -42,46 +33,35 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,iterator,increment,rune,next}.patch
+    sha256sum "$in"/{iterator,late}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = standard || test "$SUITE" = singlebench; then
-        cp -a "$work/stock" "$work/candidate"
-        if test "$SUITE" = singlebench; then
-            git -C "$work/candidate" apply --whitespace=error "$in/iterator.patch"
-        else
-            apply_combined "$work/candidate" probe
-        fi
-        # Keep the stock benchmark inventory and avoid linking experimental tests.
-        for testfile in "$work/candidate/src/regexp/"*_test.go; do
-            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
-        done
+    cp -a "$work/stock" "$work/early"
+    cp -a "$work/stock" "$work/candidate"
+    git -C "$work/early" apply --whitespace=error "$in/iterator.patch"
+    git -C "$work/candidate" apply --whitespace=error "$in/late.patch"
+    if test "$SUITE" = standard; then
         cd "$in"
-        for side in stock candidate; do
+        for side in stock early candidate; do
             export GOROOT="$work/$side"
+            if test "$side" != stock; then
+                rm "$GOROOT/src/regexp/iterator_state_test.go"
+            fi
             "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
             "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
         done
         export GOMAXPROCS=1
-        python3 standard.py "$work" "$out/standard"
+        python3 standard_triple.py "$work" "$out/standard"
         python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
         exit 0
     fi
-    for side in single trial probe; do
-        cp -a "$work/stock" "$work/$side"
-        if test "$side" = single; then
-            git -C "$work/$side" apply --whitespace=error "$in/iterator.patch"
-        else
-            apply_combined "$work/$side" "$side"
-        fi
-    done
 }
 bootstrap
 cd "$in"
-for side in stock single trial probe; do
+for side in stock early candidate; do
     export GOROOT="$work/$side"
     echo "testing $side"
-    if test "$side" = single || test "$side" = probe; then
+    if test "$side" = candidate; then
         "$GOROOT/bin/go" test -count=1 -v -run '^TestIterator(State|Boundary|Isolation)$' regexp
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
@@ -94,7 +74,7 @@ for side in stock single trial probe; do
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
 done
 (
-    export GOROOT="$work/single"
+    export GOROOT="$work/candidate"
     cp iterator_fuzz_test.go "$GOROOT/src/regexp/"
     cd "$GOROOT/src/regexp"
     "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzIteratorState$' -fuzztime=75s .

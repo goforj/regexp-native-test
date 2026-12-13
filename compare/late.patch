@@ -1,0 +1,197 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -363,3 +363,77 @@
+ 	freeBitState(b)
+ 	return dstCap
+ }
++
++// nextBacktrack finds the next match on the same immutable string.
++// Any visit strictly beyond the previous match end must have failed:
++// the interpreter finishes a higher-priority path before trying the next
++// one, and no path can move backward. A visit at the end itself may have
++// led to the match through empty transitions, so forget that column.
++func (re *Regexp) nextBacktrack(b *bitState, s string, pos int) []int {
++	if b.matchcap[1] >= 0 {
++		if pos == b.matchcap[1] {
++			for pc := range re.prog.Inst {
++				n := uint(pc*(b.end+1) + pos)
++				b.visited[n/visitedBits] &^= 1 << (n & (visitedBits - 1))
++			}
++		}
++		b.jobs = b.jobs[:0]
++		for i := range b.cap {
++			b.cap[i] = -1
++		}
++		b.matchcap[1] = -1
++	}
++
++	in := b.inputs.newString(s)
++	for pos <= b.end {
++		b.cap[0] = pos
++		if re.tryBacktrack(b, in, uint32(re.prog.Start), pos) {
++			return b.matchcap
++		}
++		_, width := in.step(pos)
++		if width == 0 {
++			break
++		}
++		pos += width
++	}
++	return nil
++}
++
++// backtrackMatches keeps the visited table local to this iteration.
++// Keep the pool lifetime and the per-match reset out of other searches.
++func (re *Regexp) backtrackMatches(s string, limit, ncap int, yield func([]int) bool) {
++	prog := re.prog
++	b := newBitState()
++	defer freeBitState(b)
++	b.reset(prog, len(s), ncap)
++	for pos, prevEnd := 0, -1; pos <= len(s); {
++		var m []int
++		if re.prog == prog {
++			m = re.nextBacktrack(b, s, pos)
++		} else {
++			// A callback can replace the compiled expression.
++			m = re.find(nil, nil, s, pos, ncap, nil)
++		}
++		if len(m) == 0 {
++			return
++		}
++		// Suppress an empty match immediately after a previous match.
++		accept := m[1] != pos || m[0] != prevEnd
++		prevEnd = m[1]
++		if pos == prevEnd {
++			in := inputString{str: s}
++			_, width := in.step(pos)
++			pos += max(1, width)
++		} else {
++			pos = prevEnd
++		}
++		if accept {
++			if !yield(re.pad(m)) || limit == 1 {
++				return
++			}
++			if limit > 0 {
++				limit--
++			}
++		}
++	}
++}
+diff --git a/src/regexp/iterator_state_test.go b/src/regexp/iterator_state_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/iterator_state_test.go
+@@ -0,0 +1,94 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestIteratorState compares repeated string searches to independent byte
++// searches and to the NFA. In particular an empty transition at the match
++// end must be available again to the next search.
++func TestIteratorState(t *testing.T) {
++	for _, expr := range []string{
++		`.*[^A-Z]|[A-Z]`, `(.*?x)|(.)`, `(a*X)|(a)`, `([ab]+c)|([ab])`,
++		`(a*)|(b?)`, `((a?)*)?`, `(a)|(a+)()`, `(a)|(b)|(c)`, `(a)?(b)?`,
++		`\b|[a-z]`, `\B|.\b`, `(?m)^(x?)|.$`, `(?s)(.*X)|(.)`, `^a|b`,
++		`(?i)(.*k)|(s)`, `(?:\x{fffd}+z)|.`, `(a){0}|(b)`, `(a){0}`, `(a)\z|a`,
++		`^ab`, `abc`, `a.*?b`, `(ab)?(?:b|a)*`, `(a+)?(b+)?(c+)?`,
++	} {
++		re := MustCompile(expr)
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			ref := *re
++			ref.maxBitStateLen = 0
++			for _, text := range []string{"", "a", "aa", "ababab", "aaabbc", "aaaXaa", "baab", "b a\nxx", "Kſ", "\x80\xffa\xe2\x82", "A\nB\n", strings.Repeat("A", 128)} {
++				for _, max := range []int{-1, 0, 1, 2, 5} {
++					want := ref.FindAllStringSubmatchIndex(text, max)
++					got := re.FindAllStringSubmatchIndex(text, max)
++					if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(got, re.FindAllSubmatchIndex([]byte(text), max)) || !reflect.DeepEqual(re.FindAllStringIndex(text, max), ref.FindAllStringIndex(text, max)) {
++						t.Fatalf("%q %q longest=%t max=%d got=%v want=%v", expr, text, longest, max, got, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestIteratorBoundary checks that the old search limit still bounds the table.
++func TestIteratorBoundary(t *testing.T) {
++	re := MustCompile(`(a*X)|(b)`)
++	for _, delta := range []int{-1, 0, 1} {
++		s := "bb" + strings.Repeat("!", re.maxBitStateLen+delta-4) + "bb"
++		if !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), re.FindAllSubmatchIndex([]byte(s), -1)) {
++			t.Fatalf("mismatch at length %d", len(s))
++		}
++	}
++}
++
++// TestIteratorIsolation exercises stopped, restarted and recursive iteration,
++// including a caller that changes unconsumed input or replaces the regexp.
++func TestIteratorIsolation(t *testing.T) {
++	re := MustCompile(`.*X|.`)
++	seq := re.AllStringIndex("abc")
++	for range seq {
++		break
++	}
++	for i, m := range slices.Collect(seq) {
++		if !slices.Equal(m, []int{i, i + 1}) {
++			t.Fatal(m)
++		}
++	}
++	for m := range seq {
++		if len(slices.Collect(seq)) != 3 {
++			t.Fatal("recursive iteration lost a match")
++		}
++		m[0] = 42
++	}
++	b := []byte("abc")
++	var got [][]int
++	for m := range re.AllIndex(b) {
++		got = append(got, m)
++		b[2] = 'X'
++	}
++	if !reflect.DeepEqual(got, [][]int{{0, 1}, {1, 3}}) {
++		t.Fatal(got)
++	}
++	got = nil
++	for m := range seq {
++		got = append(got, m)
++		if len(got) == 1 {
++			if err := re.UnmarshalText([]byte("c")); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if !reflect.DeepEqual(got, [][]int{{0, 1}, {2, 3}}) {
++		t.Fatal(got)
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -752,6 +752,13 @@
+ 		var end int
+ 		if b == nil {
+ 			end = len(s)
++			// A byte slice can change between calls to yield. Only strings
++			// can safely reuse failed states from a previous match.
++			if max != 1 && end >= re.minInputLen && end < re.maxBitStateLen &&
++				re.prefix == "" && re.cond&syntax.EmptyBeginText == 0 {
++				re.backtrackMatches(s, max, ncap, yield)
++				return
++			}
+ 		} else {
+ 			end = len(b)
+ 		}
