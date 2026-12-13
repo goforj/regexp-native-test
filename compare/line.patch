@@ -24,7 +24,7 @@ diff --git a/src/regexp/line.go b/src/regexp/line.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/line.go
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,158 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -34,6 +34,7 @@ new file mode 100644
 +import (
 +	"bytes"
 +	"regexp/syntax"
++	"slices"
 +	"strings"
 +	"unicode/utf8"
 +)
@@ -60,6 +61,17 @@ new file mode 100644
 +	return string(x.Rune)
 +}
 +
++// lineWildcard accepts both dot and the explicit complement of newline.
++// The parser can leave a repeated character class in its original form.
++func lineWildcard(x *syntax.Regexp) bool {
++	if x.Op != syntax.OpStar || x.Flags&syntax.NonGreedy != 0 {
++		return false
++	}
++	body := x.Sub[0]
++	return body.Op == syntax.OpAnyCharNotNL ||
++		body.Op == syntax.OpCharClass && slices.Equal(body.Rune, []rune{0, '\n' - 1, '\n' + 1, utf8.MaxRune})
++}
++
 +// compileLine requires the prefix to start outside the indentation class.
 +// This makes the end of the indentation unambiguous even on a failed match.
 +func compileLine(x *syntax.Regexp) *lineSearch {
@@ -76,7 +88,7 @@ new file mode 100644
 +			sub = sub[1:]
 +		}
 +	}
-+	if len(sub) < 2 || len(sub) > 3 || sub[1].Op != syntax.OpStar || sub[1].Flags&syntax.NonGreedy != 0 || sub[1].Sub[0].Op != syntax.OpAnyCharNotNL {
++	if len(sub) < 2 || len(sub) > 3 || !lineWildcard(sub[1]) {
 +		return nil
 +	}
 +	var p lineSearch
@@ -175,7 +187,7 @@ diff --git a/src/regexp/line_test.go b/src/regexp/line_test.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/line_test.go
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,40 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -194,7 +206,8 @@ new file mode 100644
 +	for _, expr := range []string{`(?m)^[ \t]*//[^\n]*`, `(?m)^ *#.*`, `(?m)^abc.*abc`, `(?m)^[ab]*xy.*z`, `ab.*ab`, `aaa.*aa`, `if .* != nil \{`, `a.*`, `x.*x`, `(?m)^\x00.*!`} {
 +		re := MustCompile(expr)
 +		if _, ok := re.plan.(*lineSearch); !ok {
-+			t.Fatalf("no line search for %q", expr)
++			t.Errorf("no line search for %q", expr)
++			continue
 +		}
 +		ref := *re
 +		ref.plan = nil
@@ -209,7 +222,7 @@ new file mode 100644
 +			checkSearch(t, re, s)
 +		}
 +	}
-+	for _, expr := range []string{`ab.*?cd`, `(?s)ab.*cd`, `(?i)ab.*cd`, `a.*(?i:b)`, `a.*\nb`, `a\n.*b`, `a.*界`, `(?m)^\s*//.*`, `(?m)^[ab]*abc.*`, `(?m)^[a界]*//.*`, `(?m)^界*//.*`, `(?m)^(?:ab)*//.*`, `(?m)^(x)*//.*`, `(ab).*cd`, `ab.*(cd)`, `ab.*cd.*ef`, `a.*$`, strings.Repeat("a", 33) + ".*b"} {
++	for _, expr := range []string{`ab[^\r\n]*cd`, `ab[^x]*cd`, `ab[^\n]*?cd`, `ab.*?cd`, `(?s)ab.*cd`, `(?i)ab.*cd`, `a.*(?i:b)`, `a.*\nb`, `a\n.*b`, `a.*界`, `(?m)^\s*//.*`, `(?m)^[ab]*abc.*`, `(?m)^[a界]*//.*`, `(?m)^界*//.*`, `(?m)^(?:ab)*//.*`, `(?m)^(x)*//.*`, `(ab).*cd`, `ab.*(cd)`, `ab.*cd.*ef`, `a.*$`, strings.Repeat("a", 33) + ".*b"} {
 +		if _, ok := MustCompile(expr).plan.(*lineSearch); ok {
 +			t.Errorf("unexpected line search for %q", expr)
 +		}
