@@ -1,0 +1,130 @@
+diff --git a/src/regexp/exact_test.go b/src/regexp/exact_test.go
+--- a/src/regexp/exact_test.go
++++ b/src/regexp/exact_test.go
+@@ -162,3 +162,34 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralPair verifies transitions in and out of vector blocks,
++// overlapping candidates and matches adjacent to the last possible load.
++func TestLiteralPair(t *testing.T) {
++	for _, lit := range []string{"ab", "aba", "aaab", "abc", "abca", "Twain", "aaaaaaaa", "x1234567890x", "context.Context", "界面", "\xff\xfe", "abcdefghijklmnopqrsabcdefghijklmn"} {
++		for _, part := range []string{lit[:1] + "!", lit[:len(lit)-1] + "!", lit[:1] + strings.Repeat(".", len(lit)-2) + lit[len(lit)-1:], "a", "z"} {
++			for _, at := range []int{0, 1, 15, 16, 31, 32, 63, 64, 126, 127, 128, 129, 254, 255, 256, 257, 510, 511, 512, 513, 2047, 2048, 2049, 2063, 2111, 4095, 4096, 4112} {
++				text := strings.Repeat(part, at/len(part)+1)[:at]
++				for _, tail := range []string{"", lit, lit + "!", lit[:len(lit)-1], lit + strings.Repeat("a", 129)} {
++					s := text + tail
++					want := strings.Index(s, lit)
++					if got := indexLiteral(s, lit); got != want {
++						t.Fatalf("string %q at %d got %d, want %d", lit, at, got, want)
++					}
++					if got := indexLiteral([]byte(s), lit); got != want {
++						t.Fatalf("bytes %q at %d got %d, want %d", lit, at, got, want)
++					}
++					if len(s) < len(lit) {
++						continue
++					}
++					limit := len(s) - len(lit) + 1
++					pos, found := vectorLiteral(s, lit, 0, limit)
++					i, ok := vectorLiteral([]byte(s), lit, 0, limit)
++					if pos != i || ok != found || pos < 0 || pos > limit || found && pos != want || want >= 0 && pos > want {
++						t.Fatalf("pair %q at %d got (%d,%t) (%d,%t), want first match %d", lit, at, pos, found, i, ok, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -55,6 +55,14 @@
+ 
+ 		// Limit the number of starts, keeping the entire last candidate.
+ 		next := pos + min(end-pos, 2048)
++		var found bool
++		pos, found = vectorLiteral(s, lit, pos, next)
++		if found {
++			return pos
++		}
++		if pos == next {
++			continue
++		}
+ 		block := s[pos : next+(len(lit)-1)]
+ 		switch v := any(block).(type) {
+ 		case string:
+diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -11,3 +11,8 @@
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
++
++// vectorLiteral keeps the entire block on the native search without SIMD.
++func vectorLiteral[S string | []byte](s S, lit string, pos, limit int) (int, bool) {
++	return pos, false
++}
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -9,6 +9,7 @@
+ import (
+ 	"simd"
+ 	"unicode/utf8"
++	"unsafe"
+ )
+ 
+ // vectorStart filters several starts using only the low nibbles. The full
+@@ -80,3 +81,50 @@
+ 	}
+ 	return pos
+ }
++
++// vectorLiteral tests two necessary bytes at a time. It returns the first
++// full match or the earliest start left to check. A high density of false
++// positives hands the rest of the block back to the native search.
++func vectorLiteral[S string | []byte](s S, lit string, pos, limit int) (int, bool) {
++	var zero simd.Uint8s
++	w := zero.Len()
++	if simd.Emulated() || w > 64 || limit-pos < 128 {
++		return pos, false
++	}
++	offset := len(lit) - 1
++	for offset > 1 && lit[offset] == lit[0] {
++		offset--
++	}
++	first := simd.BroadcastUint8s(lit[0])
++	second := simd.BroadcastUint8s(lit[offset])
++	misses := 0
++	var data []byte
++	switch v := any(s).(type) {
++	case []byte:
++		data = v
++	case string:
++		// The view is used only by the two read-only vector loads below.
++		// It never escapes this scan or outlives the backing string.
++		data = unsafe.Slice(unsafe.StringData(v), len(v))
++	}
++	for pos <= limit-w {
++		x := simd.LoadUint8s(data[pos:])
++		y := simd.LoadUint8s(data[pos+offset:])
++		hits := x.Equal(first).And(y.Equal(second))
++		if !hits.Any() {
++			pos += w
++			misses = 0
++			continue
++		}
++		pos += hits.TrailingZeros()
++		if string(s[pos:pos+len(lit)]) == lit {
++			return pos, true
++		}
++		pos++
++		misses++
++		if misses == 3 {
++			break
++		}
++	}
++	return pos, false
++}

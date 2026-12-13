@@ -1,7 +1,7 @@
-name: Check literal pairs on native Linux runners
+name: Check read-only vector loads on native Linux runners
 on:
   push:
-    branches: [validate-literal-pairs]
+    branches: [validate-direct-load]
 permissions:
   contents: read
 jobs:

@@ -43,7 +43,9 @@ bootstrap() {
     git -C "$work/probe" apply --whitespace=error "$in/candidate.patch"
     git -C "$work/probe" apply --whitespace=error "$in/line.patch"
     git -C "$work/trial" apply --whitespace=error "$in/line.patch"
-    git -C "$work/probe" apply --whitespace=error "$in/pairs.patch"
+    cp -a "$work/trial" "$work/copy"
+    git -C "$work/copy" apply --whitespace=error "$in/copy.patch"
+    git -C "$work/probe" apply --whitespace=error "$in/direct.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
@@ -55,11 +57,12 @@ cd "$in"
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
+    "$GOROOT/bin/go" test -count=1 -gcflags=regexp=-d=checkptr=2 -run '^TestLiteral' regexp
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
-for side in stock trial probe; do
+for side in stock trial copy probe; do
     export GOROOT="$work/$side"
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$GOROOT/bin/go" test -c -o "$work/$side.literal" probe_test.go
@@ -68,14 +71,16 @@ for side in stock trial probe; do
 done
 export GOMAXPROCS=1
 "$GOROOT/bin/go" tool objdump -s 'regexp.vectorLiteral' "$work/probe.literal" > "$out/loop.txt"
+"$GOROOT/bin/go" tool objdump -s 'regexp.vectorLiteral' "$work/copy.literal" > "$out/copy-loop.txt"
 export BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
 for suite in literals source runtime; do
     mkdir "$out/$suite"
     python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
 done
 
-for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+for sequence in "stock trial probe copy" "trial copy stock probe" "copy probe trial stock" "probe stock copy trial"; do
+    echo "order $sequence"
     for side in $sequence; do
-        "$work/$side.literal" -test.run='^$' -test.bench=. -test.benchtime=80ms -test.benchmem >>"$out/$side.literal"
+        "$work/$side.literal" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.literal"
     done
 done

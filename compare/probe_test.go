@@ -10,7 +10,7 @@ import (
 )
 
 // BenchmarkLiteralProbe compares immediate hits and sparse and dense misses
-// using identical byte offsets on all three implementations.
+// using identical byte offsets on all four implementations.
 func BenchmarkLiteralProbe(b *testing.B) {
 	data, err := os.ReadFile(os.Getenv("BOOK"))
 	if err != nil {
@@ -54,9 +54,15 @@ func BenchmarkLiteralProbe(b *testing.B) {
 		if !slices.Equal(want, re.FindStringIndex(tc.text)) || !slices.Equal(want, re.FindIndex([]byte(tc.text))) {
 			b.Fatalf("%s wrong offset, want %v", tc.name, want)
 		}
-		b.Run(tc.name, func(b *testing.B) {
+		raw := []byte(tc.text)
+		b.Run(tc.name+"/string", func(b *testing.B) {
 			for b.Loop() {
 				re.MatchString(tc.text)
+			}
+		})
+		b.Run(tc.name+"/bytes", func(b *testing.B) {
+			for b.Loop() {
+				re.Match(raw)
 			}
 		})
 	}
