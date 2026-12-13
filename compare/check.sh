@@ -41,7 +41,7 @@ bootstrap() {
     git -C "$TRIAL" diff --check
     cp -a "$work/stock" "$work/probe"
     git -C "$work/probe" apply --whitespace=error "$in/integrated.patch"
-    git -C "$work/probe" apply --whitespace=error "$in/groups.patch"
+    git -C "$work/probe" apply --whitespace=error "$in/leading.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
@@ -49,8 +49,8 @@ bootstrap
 cd "$in"
 (
     export GOROOT="$work/probe"
-    test -z "$("$GOROOT/bin/gofmt" -l "$GOROOT/src/regexp/"{exec,regexp,groups,groups_test}.go)"
-    "$GOROOT/bin/go" test -count=1 -run '^TestGroup' -v regexp
+    test -z "$("$GOROOT/bin/gofmt" -l "$GOROOT/src/regexp/"{starts,starts_test}.go)"
+    "$GOROOT/bin/go" test -count=1 -run '^Test(LeadingRuns|StartFilter|StartNibbleCollisions)$' -v regexp
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
@@ -61,8 +61,8 @@ fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
 for side in stock trial probe; do
     export GOROOT="$work/$side"
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" groups.txt > "$out/$side.cross"
+    "$work/$side.cross" leading.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
 done
 export GOMAXPROCS=1
-python3 groups.py "$work" "$work/rebar" "$out"
+python3 leading.py "$work" "$work/rebar" "$out"

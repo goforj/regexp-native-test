@@ -1,0 +1,150 @@
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -7,6 +7,7 @@
+ import (
+ 	"math/bits"
+ 	"regexp/syntax"
++	"slices"
+ 	"unicode"
+ 	"unicode/utf8"
+ )
+@@ -16,8 +17,8 @@
+ type startFilter struct {
+ 	paths  [8][3]uint32
+ 	stride int
+-	loop   bool // repeated consuming instructions can keep many NFA threads active
+-	skip   int  // maximum number of runes preceding the literal
++	run    *syntax.Inst // common class repeated before the fixed leading runes
++	skip   int          // maximum number of runes preceding the literal
+ 	full   [3][256]byte
+ 	low    [3][16]byte
+ }
+@@ -30,6 +31,7 @@
+ 	stride := 2
+ 	mask, budget := byte(1), 64
+ 	var skip int
++	var run *syntax.Inst
+ 	var branches [8][3]uint32
+ 	direct := true
+ 	var first [8]uint32
+@@ -52,6 +54,13 @@
+ 				}
+ 			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+ 				if n == 0 && (len(i.Rune) != 1 || i.Rune[0] == utf8.RuneError) {
++					if after, ok := greedyRun(p, pc); ok && len(i.Rune) >= 2 && leading == 0 {
++						if run != nil && !slices.Equal(run.Rune, i.Rune) {
++							return false
++						}
++						run, direct, pc = i, false, after
++						continue
++					}
+ 					leading++
+ 					skip = max(skip, leading)
+ 					break
+@@ -125,7 +134,7 @@
+ 	}
+ 	// When every path occupies at least six bytes, sample every
+ 	// second byte to avoid common UTF-8 leading bytes.
+-	result := startFilter{stride: stride, skip: skip}
++	result := startFilter{stride: stride, skip: skip, run: run}
+ 	for j := range result.full {
+ 		i := (j+1)*stride - 1
+ 		result.full[j], result.low[j] = table[i], low[i]
+@@ -134,14 +143,6 @@
+ 	// mask bits give the original leftmost-first branch order.
+ 	if direct && skip == 0 && linearPaths(p, &branches) {
+ 		result.paths = branches
+-	}
+-	if len(p.Inst) > 64 {
+-		for pc, i := range p.Inst {
+-			if i.Op == syntax.InstAlt && (p.Inst[i.Out].Out == uint32(pc) || p.Inst[i.Arg].Out == uint32(pc)) {
+-				result.loop = true
+-				break
+-			}
+-		}
+ 	}
+ 	return &result
+ }
+@@ -174,15 +175,20 @@
+ 		return -1, 0
+ 	}
+ 	next := at + 1
+-	for k := 0; k < f.skip && at > pos; k++ {
+-		w := 1
++	// Back up over the maximum fixed prefix first. Extending that
++	// bound over a common class stays monotone in the candidate offset.
++	for k := 0; at > pos && (k < f.skip || f.run != nil); k++ {
++		r, w := rune(s[at-1]), 1
+ 		if s[at-1] >= utf8.RuneSelf {
+ 			switch v := any(s).(type) {
+ 			case string:
+-				_, w = utf8.DecodeLastRuneInString(v[pos:at])
++				r, w = utf8.DecodeLastRuneInString(v[pos:at])
+ 			case []byte:
+-				_, w = utf8.DecodeLastRune(v[pos:at])
+-			}
++				r, w = utf8.DecodeLastRune(v[pos:at])
++			}
++		}
++		if k >= f.skip && !f.run.MatchRune(r) {
++			break
+ 		}
+ 		at -= w
+ 	}
+diff --git a/src/regexp/starts_test.go b/src/regexp/starts_test.go
+--- a/src/regexp/starts_test.go
++++ b/src/regexp/starts_test.go
+@@ -86,3 +86,52 @@
+ 		}
+ 	}
+ }
++
++// TestLeadingRuns exercises branch priority, captures and assertions when
++// a variable number of runes can precede the first required literal.
++func TestLeadingRuns(t *testing.T) {
++	for _, expr := range []string{
++		`\pL+herloc\pL+|\pL+olme\pL+`,
++		`[ab]+xyz|[ab]+abc`,
++		`([ab]+)xyz|\b[ab]+abc`,
++		`[ab]+.abc|..xyz`,
++		`[ab]*xyz|[ab]+abc`,
++		`[ab]+xyz|xyz`,
++		`[^!]+abc|[^!]+xyz`,
++	} {
++		re := MustCompile(expr)
++		f, ok := re.plan.(*startFilter)
++		if !ok || f.run == nil || f.paths[0][0] != 0 {
++			t.Fatalf("missing leading run for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		ref.maxBitStateLen, re.maxBitStateLen = 0, 0
++		rng := rand.New(rand.NewPCG(17, 71))
++		parts := []string{"", "abc", "ba", "!", "\x80", "aa", "xyz", "abcxyz", "a", "A", "界", "\xff", "a界abc", " ", "Holmes", "Sherlock", "herloc", "olme", "ß"}
++		for j := range 1024 {
++			var text strings.Builder
++			for range 24 {
++				text.WriteString(parts[rng.IntN(len(parts))])
++			}
++			s := text.String()
++			raw := []byte(s)
++			re.longest, ref.longest = j%2 == 0, j%2 == 0
++			pos := rng.IntN(len(s) + 1)
++			for _, n := range []int{0, 2, re.matchcap} {
++				want := ref.find(nil, nil, s, pos, n, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, n, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, n, nil), want) {
++					t.Fatalf("%q at %d in %q, want %v", expr, pos, s, want)
++				}
++			}
++			if j%16 == 0 && !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
++				t.Fatalf("iteration mismatch for %q on %q", expr, s)
++			}
++		}
++	}
++	for _, expr := range []string{`[ab]+xyz|[cd]+abc`, `[ab]+?xyz|[ab]+?abc`, `[ab]+[cd]+abc|[ab]+xyz`} {
++		if f, ok := MustCompile(expr).plan.(*startFilter); ok && f.run != nil {
++			t.Errorf("unsupported leading run for %q", expr)
++		}
++	}
++}

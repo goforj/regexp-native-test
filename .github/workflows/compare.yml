@@ -1,7 +1,7 @@
-name: Compare repeated group searches on Linux
+name: Check repeated classes before alternative literals
 on:
   push:
-    branches: [validate-groups]
+    branches: [validate-leading-runs]
 permissions:
   contents: read
 jobs:

@@ -1,0 +1,11 @@
+\pL+herloc\pL+|\pL+olme\pL+
+[ab]+xyz|[ab]+abc
+([ab]+)xyz|\b[ab]+abc
+[ab]+.abc|..xyz
+[ab]*xyz|[ab]+abc
+[ab]+xyz|xyz
+[^!]+abc|[^!]+xyz
+[ab]+xyz|[cd]+abc
+[ab]+?xyz|[ab]+?abc
+[ab]+[cd]+abc|[ab]+xyz
+[ab]+aab|[ab]+abb
