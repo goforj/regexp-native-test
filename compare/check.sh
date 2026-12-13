@@ -33,11 +33,6 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    if test "$SUITE" = distribution; then
-        git -C "$work/stock" apply --whitespace=error "$in/search.patch"
-        (cd "$work/stock/src" && bash all.bash)
-        exit 0
-    fi
     (cd "$work/stock/src" && ./make.bash)
     cp -a "$work/stock" "$work/trial"
     export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
@@ -49,25 +44,16 @@ bootstrap() {
 }
 bootstrap
 cd "$in"
-for tree in "$SOURCE" "$TRIAL"; do
-    GOROOT="$tree" "$tree/bin/go" test -count=1 regexp/...
-done
-GOROOT="$TRIAL" "$TRIAL/bin/go" test -race -count=1 regexp/...
-GOROOT="$TRIAL" GOEXPERIMENT=nosimdstable "$TRIAL/bin/go" test -count=1 regexp/...
-cp branches_test.go "$TRIAL/src/regexp/supplemental_branches_test.go"
-GOROOT="$TRIAL" "$TRIAL/bin/go" test -count=1 -run '^TestBranchEquivalence$' -v regexp
+cp -a "$TRIAL" "$work/probe"
+git -C "$work/probe" apply --whitespace=error "$in/class.patch"
+(
+    export GOROOT="$work/probe"
+    "$GOROOT/bin/go" test -count=1 regexp/...
+    "$GOROOT/bin/go" test -count=1 -run '^TestInfixClass$' -v regexp
+    GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
+    "$GOROOT/bin/go" build -o "$work/probe.warm" scan.go
+)
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
-for side in stock trial; do
-    GOROOT="$work/$side" "$work/$side/bin/go" test -c -o "$work/$side.cost" construction_test.go
-done
-export GOMAXPROCS=1 CORPUS="$doc/input-text.txt"
-python3 measure.py
-for i in {1..6}; do
-    if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
-    for side in $order; do
-        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"
-    done
-done
-python3 recheck.py "$work" "$work/rebar" "$out"
-python3 followup.py "$work" "$work/rebar" "$out"
+export GOMAXPROCS=1
+python3 class.py "$work" "$work/rebar" "$out"

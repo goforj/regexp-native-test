@@ -1,0 +1,130 @@
+--- a/src/regexp/infix.go
++++ b/src/regexp/infix.go
+@@ -9,10 +9,11 @@
+ 	"unicode/utf8"
+ )
+ 
+-// infixFilter bounds how far a match can start before a required literal.
++// infixFilter bounds how far a match can start before a required literal or class.
+ type infixFilter struct {
+ 	runs    *literalRuns
+ 	literal string
++	class   *atomSearch
+ 	before  []backwardClass
+ }
+ 
+@@ -29,10 +30,15 @@
+ 	}
+ 	var before [4]backwardClass
+ 	n := 0
+-	for _, x := range expr.Sub {
++	for j, x := range expr.Sub {
+ 		switch x.Op {
+ 		case syntax.OpBeginLine, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+ 			continue
++		case syntax.OpCharClass:
++			if j == len(expr.Sub)-1 && n > 0 && before[n-1].max > 1 && smallClass(x.Rune) {
++				inst := &syntax.Inst{Op: syntax.InstRune, Rune: x.Rune}
++				return &infixFilter{class: newAtom(inst), before: append([]backwardClass(nil), before[:n]...)}
++			}
+ 		case syntax.OpLiteral:
+ 			if n == 0 || x.Flags&syntax.FoldCase != 0 {
+ 				return nil
+@@ -70,25 +76,50 @@
+ 	return nil
+ }
+ 
++// smallClass limits searches to sets that can reject most ASCII bytes
++// without admitting large Unicode ranges on non-ASCII input.
++func smallClass(ranges []rune) bool {
++	var total, ascii rune
++	for j := 0; j < len(ranges); j += 2 {
++		lo, hi := ranges[j], ranges[j+1]
++		total += hi - lo + 1
++		if lo < utf8.RuneSelf {
++			ascii += min(hi, utf8.RuneSelf-1) - lo + 1
++		}
++		if ascii > 16 || total > 128 {
++			return false
++		}
++	}
++	return total > 0
++}
++
+ // infixStart finds a lower bound on every remaining match start. Walking
+ // back over at most k members of a class is monotone in the ending position.
+ // Composing these bounds, even for overlapping classes, preserves that order.
+ // Minimum counts and assertions can only rule out more starts.
+ func infixStart[S string | []byte](s S, pos int, f *infixFilter, backtrack bool) (int, int) {
+-	off := indexLiteral(s[pos:], f.literal)
+-	if off < 0 {
+-		return -1, 0
++	var at int
++	if f.class != nil {
++		at, _ = searchAtom(f.class, s, pos, true)
++		if at < 0 {
++			return -1, 0
++		}
++	} else {
++		off := indexLiteral(s[pos:], f.literal)
++		if off < 0 {
++			return -1, 0
++		}
++		at = pos + off
+ 	}
+-	at := pos + off
+ 	// Do not search again until the NFA has passed this occurrence.
+ 	// Each reverse scan is confined to the newly searched interval.
+ 	next := at + 1
+ 	// Backtracking still has to retry every skipped instruction when
+ 	// the class runs reach pos. Spend only a fraction of the distance
+-	// to the literal, then give up the bound and keep the original start.
++	// to the candidate, then give up the bound and keep the original start.
+ 	stop := pos
+ 	if backtrack {
+-		stop = at - off/16
++		stop = at - (at-pos)/16
+ 	}
+ 	for j := len(f.before) - 1; j >= 0 && at > stop; j-- {
+ 		c := &f.before[j]
+--- a/src/regexp/search_test.go
++++ b/src/regexp/search_test.go
+@@ -85,3 +85,38 @@
+ 		}
+ 	}
+ }
++
++// TestInfixClass compares bounded searches against the original program.
++// Word boundaries, malformed UTF-8 and repeated candidates exercise the
++// backward bound in both the backtracker and the NFA.
++func TestInfixClass(t *testing.T) {
++	for _, expr := range []string{`[a-q][^u-z]{8}[x\xE0-\xFF]`, `[a-z]{2,4}[0-9]`, `\b[ab]{1,8}[b界]`, `[^x]{2,3}[\x{FFFD}x]`, `[az]{2,4}?[az]`, `[a-z]{2,7}[\x80-\xff]`} {
++		re := MustCompile(expr)
++		if f, ok := re.plan.(*infixFilter); !ok || f.class == nil {
++			t.Fatalf("missing class for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, limit := range []int{0, re.maxBitStateLen} {
++			re.maxBitStateLen, ref.maxBitStateLen = limit, limit
++			for _, text := range []string{"", "aaaaaaaabx aaà", "ab界aaaaabb", "ba\xffa\x80baxx", "aaaaab1 aaa2", "éabababbab", "aa\xc2\x80"} {
++				s := strings.Repeat("!", 137) + text
++				b := []byte(s)
++				for i := 0; i <= len(s); i++ {
++					for _, longest := range []bool{false, true} {
++						re.longest, ref.longest = longest, longest
++						want := ref.find(nil, nil, s, i, 2, nil)
++						if !reflect.DeepEqual(re.find(nil, nil, s, i, 2, nil), want) || !reflect.DeepEqual(re.find(nil, b, "", i, 2, nil), want) {
++							t.Fatalf("%q on %q at %d longest %v", expr, s, i, longest)
++						}
++					}
++				}
++			}
++		}
++	}
++	for _, expr := range []string{`[ab]{3}[a-z]`, `[ab]{3}[\x80-\x{100}]`, `[ab]{3}[xy]?`, `[ab]{3}[xy]*`, `[ab]+[xy]`, `[ab][xy]`} {
++		if f, ok := MustCompile(expr).plan.(*infixFilter); ok && f.class != nil {
++			t.Errorf("unexpected class for %q", expr)
++		}
++	}
++}

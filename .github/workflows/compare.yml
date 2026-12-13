@@ -1,7 +1,7 @@
-name: Validate standalone regexp searches
+name: Compare required character class searches
 on:
   push:
-    branches: [validate-search]
+    branches: [validate-class]
 permissions:
   contents: read
 jobs:
@@ -18,10 +18,6 @@ jobs:
             arch: arm64
             os: linux
             suite: package
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: distribution
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
