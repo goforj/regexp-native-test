@@ -20,8 +20,8 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/rune.patch"
     case "$2" in
         trial) ;;
-        probe) git -C "$1" apply --whitespace=error "$in/lanes.patch" ;;
-        shuffle) git -C "$1" apply --whitespace=error "$in/copy.patch" ;;
+        probe) git -C "$1" apply --whitespace=error "$in/joined.patch" ;;
+        shuffle) git -C "$1" apply --whitespace=error "$in/narrow.patch" ;;
         *) exit 1 ;;
     esac
 }
@@ -45,39 +45,9 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,lanes,copy}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,joined,narrow}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = panel; then
-        for side in trial probe; do
-            cp -a "$work/stock" "$work/$side"
-            apply_combined "$work/$side" "$side"
-        done
-        export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
-        fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
-        rustc -vV
-        cd "$in"
-        source ./documents.sh
-        exit 0
-    fi
-    if test "$SUITE" = standard; then
-        cp -a "$work/stock" "$work/candidate"
-        apply_combined "$work/candidate" probe
-        # Keep the stock benchmark inventory and avoid linking experimental tests.
-        for testfile in "$work/candidate/src/regexp/"*_test.go; do
-            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
-        done
-        cd "$in"
-        for side in stock candidate; do
-            export GOROOT="$work/$side"
-            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
-            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
-        done
-        export GOMAXPROCS=1
-        python3 standard.py "$work" "$out/standard"
-        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
-        exit 0
-    fi
     for side in trial probe shuffle; do
         cp -a "$work/stock" "$work/$side"
         apply_combined "$work/$side" "$side"
