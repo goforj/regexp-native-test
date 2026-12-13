@@ -1,7 +1,7 @@
-name: Test regexp SIMD literal filters on native Linux runners
+name: Test regexp literal sample selection on native Linux runners
 on:
   push:
-    branches: [validate-literal-vector]
+    branches: [validate-literal-class]
 permissions:
   contents: read
 jobs:
