@@ -20,8 +20,13 @@ python3 compare/moves.py "$work"
     GO111MODULE=off go build -o "$RUNNER_TEMP/probe" .
     GOMAXPROCS=1 "$RUNNER_TEMP/probe" > "$out/moves.txt"
 )
-if grep -q '6975P-C' /proc/cpuinfo; then
-    echo 'pinned=true' >> "$GITHUB_OUTPUT"
-else
-    echo 'pinned=false' >> "$GITHUB_OUTPUT"
-fi
+python3 - "$out/moves.txt" >> "$GITHUB_OUTPUT" <<'PYTHON'
+from statistics import median
+import sys
+rows=[list(map(int,line.split())) for line in open(sys.argv[1])]
+assert len(rows)==216
+samples=[[ns/n for step,size,j,k,ns,n in rows if step==1 and size==32 and k==i] for i in range(2)]
+assert all(len(x)==12 for x in samples)
+affected=median(samples[0])>2*median(samples[1])
+print('pinned='+str(affected).lower())
+PYTHON

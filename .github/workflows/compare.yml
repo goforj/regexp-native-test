@@ -1,7 +1,7 @@
-name: Isolate the regexp scanner startup cost on amd64
+name: Compare full regexp searches on amd64 after measuring scanner startup
 on:
   push:
-    branches: [validate-intel-moves]
+    branches: [validate-move-effect]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slot: [1, 2, 3]
+        slot: [1, 2]
     name: amd64 ${{ matrix.slot }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -32,7 +32,7 @@ jobs:
         id: moves
         run: bash compare/moves.sh
       - name: Test and compare on pinned Go sources
-        if: steps.moves.outputs.pinned == 'true'
+        if: matrix.slot == 1 || steps.moves.outputs.pinned == 'true'
         run: bash compare/vex.sh
       - name: Save measurements
         if: always()
