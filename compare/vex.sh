@@ -21,7 +21,7 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/narrow.patch"
     git -C "$1" apply --whitespace=error "$in/prefix.patch"
     git -C "$1" apply --whitespace=error "$in/runs.patch"
-    git -C "$1" apply --whitespace=error "$in/folblocks.patch"
+    git -C "$1" apply --whitespace=error "$in/follow.patch"
     git -C "$1" apply --whitespace=error "$in/delay.patch"
     git -C "$1" apply --whitespace=error "$in/reuse.patch"
     git -C "$1" apply --whitespace=error "$in/native.patch"
