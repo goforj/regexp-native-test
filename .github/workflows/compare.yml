@@ -1,7 +1,7 @@
-name: Test string iterator reuse on native Linux runners
+name: Test string iterator dispatch on native Linux runners
 on:
   push:
-    branches: [validate-string-iterator]
+    branches: [validate-iterator-dispatch]
 permissions:
   contents: read
 jobs:

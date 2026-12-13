@@ -100,6 +100,7 @@ for side in stock single trial probe; do
     "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt lists.txt ordered.txt folded.txt leads.txt iterators.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
+    "$GOROOT/bin/go" test -c -o "$work/$side.dispatch" dispatch_test.go
 done
 for side in trial probe; do
     (
@@ -125,3 +126,11 @@ cargo build --release --locked --manifest-path "$work/rust/Cargo.toml"
 cp "$work/rust/target/release/benchmark" "$work/rust.warm"
 export GOMAXPROCS=1
 python3 iterator.py "$work" "$out"
+
+for repeat in 1 2; do
+    for order in "stock single probe trial" "single trial stock probe" "trial probe single stock" "probe stock trial single"; do
+        for side in $order; do
+            "$work/$side.dispatch" -test.run='^$' -test.bench=. -test.benchtime=40ms -test.benchmem >> "$out/$side.dispatch"
+        done
+    done
+done

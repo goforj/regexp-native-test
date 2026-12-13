@@ -41,26 +41,26 @@ diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
 +	return nil
 +}
 +
-+// stringMatches can retain failed searches across yields because the
-+// string cannot change. Byte slices may be edited by the caller.
-+func (re *Regexp) stringMatches(s string, limit, ncap int, yield func([]int) bool) {
-+	prog := re.prog
-+	if limit == 0 {
-+		return
-+	}
-+	if limit == 1 || len(s) < re.minInputLen || len(s) >= re.maxBitStateLen ||
++// reuseVisits limits iteration state to repeated searches of immutable
++// strings that would otherwise start the bounded backtracker from scratch.
++func (re *Regexp) reuseVisits(s string, limit int) bool {
++	if limit == 0 || limit == 1 || len(s) < re.minInputLen || len(s) >= re.maxBitStateLen ||
 +		re.onepass != nil || re.prefix != "" || re.prefixComplete || re.cond&syntax.EmptyBeginText != 0 {
-+		re.matches(s, nil, limit, ncap)(yield)
-+		return
++		return false
 +	}
-+	// InstAltMatch can mark a deferred job at the end of the input
-+	// before it has been tried. Only reuse visits from ordinary forks.
-+	for pc := range prog.Inst {
-+		if prog.Inst[pc].Op == syntax.InstAltMatch {
-+			re.matches(s, nil, limit, ncap)(yield)
-+			return
++	// InstAltMatch can mark an end-of-input job before it is tried.
++	for pc := range re.prog.Inst {
++		if re.prog.Inst[pc].Op == syntax.InstAltMatch {
++			return false
 +		}
 +	}
++	return true
++}
++
++// stringMatches retains the visited set for a single traversal of s.
++// A callback can start another independent traversal of the same input.
++func (re *Regexp) stringMatches(s string, limit, ncap int, yield func([]int) bool) {
++	prog := re.prog
 +	b := newBitState()
 +	defer freeBitState(b)
 +	b.reset(prog, len(s), ncap)
@@ -242,42 +242,46 @@ new file mode 100644
 diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 --- a/src/regexp/regexp.go
 +++ b/src/regexp/regexp.go
-@@ -936,11 +936,9 @@
+@@ -936,8 +936,15 @@
  // allString returns at most n matches for re in s.
  func (re *Regexp) allString(s string, n int) iter.Seq[string] {
  	return func(yield func(string) bool) {
--		for m := range re.matches(s, nil, n, 2) {
--			if !yield(s[m[0]:m[1]]) {
--				break
--			}
--		}
-+		re.stringMatches(s, n, 2, func(m []int) bool {
++		emit := func(m []int) bool {
 +			return yield(s[m[0]:m[1]])
-+		})
- 	}
- }
- 
-@@ -958,11 +956,9 @@
++		}
++		if re.reuseVisits(s, n) {
++			re.stringMatches(s, n, 2, emit)
++			return
++		}
+ 		for m := range re.matches(s, nil, n, 2) {
+-			if !yield(s[m[0]:m[1]]) {
++			if !emit(m) {
+ 				break
+ 			}
+ 		}
+@@ -958,8 +965,15 @@
  // allStringIndex returns the locations of at most n matches for re in s.
  func (re *Regexp) allStringIndex(s string, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
--		for m := range re.matches(s, nil, n, 2) {
--			if !yield([]int{m[0], m[1]}) {
--				break
--			}
--		}
-+		re.stringMatches(s, n, 2, func(m []int) bool {
++		emit := func(m []int) bool {
 +			return yield([]int{m[0], m[1]})
-+		})
- 	}
- }
- 
-@@ -988,17 +984,15 @@
++		}
++		if re.reuseVisits(s, n) {
++			re.stringMatches(s, n, 2, emit)
++			return
++		}
+ 		for m := range re.matches(s, nil, n, 2) {
+-			if !yield([]int{m[0], m[1]}) {
++			if !emit(m) {
+ 				break
+ 			}
+ 		}
+@@ -988,14 +1002,21 @@
  // including submatch locations.
  func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
  	return func(yield func([]string) bool) {
 -		for m := range re.matches(s, nil, n, re.prog.NumCap) {
-+		re.stringMatches(s, n, re.prog.NumCap, func(m []int) bool {
++		emit := func(m []int) bool {
  			sub := make([]string, len(m)/2)
  			for i := range sub {
  				if m[2*i] >= 0 {
@@ -285,26 +289,31 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  				}
  			}
 -			if !yield(sub) {
--				break
--			}
--		}
 +			return yield(sub)
-+		})
- 	}
- }
- 
-@@ -1018,11 +1012,9 @@
++		}
++		if re.reuseVisits(s, n) {
++			re.stringMatches(s, n, re.prog.NumCap, emit)
++			return
++		}
++		for m := range re.matches(s, nil, n, re.prog.NumCap) {
++			if !emit(m) {
+ 				break
+ 			}
+ 		}
+@@ -1018,8 +1039,15 @@
  // including submatch locations.
  func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
--		for m := range re.matches(s, nil, n, re.prog.NumCap) {
--			if !yield(slices.Clone(m)) {
--				break
--			}
--		}
-+		re.stringMatches(s, n, re.prog.NumCap, func(m []int) bool {
++		emit := func(m []int) bool {
 +			return yield(slices.Clone(m))
-+		})
- 	}
- }
- 
++		}
++		if re.reuseVisits(s, n) {
++			re.stringMatches(s, n, re.prog.NumCap, emit)
++			return
++		}
+ 		for m := range re.matches(s, nil, n, re.prog.NumCap) {
+-			if !yield(slices.Clone(m)) {
++			if !emit(m) {
+ 				break
+ 			}
+ 		}
