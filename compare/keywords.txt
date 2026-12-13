@@ -1,0 +1,12 @@
+\b(Self|a(?:bstract|s)|b(?:ecome|o(?:ol|x)|reak)|c(?:har|on(?:st|tinue)|rate)|do|e(?:lse|num|xtern)|f(?:32|64|alse|inal|n|or)|i(?:1(?:28|6)|32|64|mpl|size|[8fn])|l(?:et|oop)|m(?:a(?:cro|tch)|o(?:d|ve)|ut)|override|p(?:riv|ub)|re(?:f|turn)|s(?:elf|t(?:atic|r(?:(?:uct)?))|uper)|t(?:r(?:ait|ue|y)|ype(?:(?:of)?))|u(?:1(?:28|6)|32|64|8|ns(?:afe|ized)|s(?:(?:(?:iz)?)e))|virtual|wh(?:(?:er|il)e)|yield)\b
+\breturn\b
+\b(GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)\b
+\b([ab]{7})\b
+\b([ab]{8})\b
+\b(ab+|cd)\b
+(?i)\b(volatile|register)\b
+\b(ab(c)?|x[ab]|_[0-9])\b
+\b(a|aa|aaaa)\b
+\b(x|xx|xxx|xxxx)\b
+\b(abc|abcxyz|xy|x)\b
+\b(foo|)\b

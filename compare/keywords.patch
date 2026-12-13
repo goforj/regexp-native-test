@@ -1,0 +1,226 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -720,6 +720,12 @@
+ 			} else {
+ 				start, end = searchLine(s, pos, p)
+ 			}
++		case *wordSet:
++			if b != nil {
++				start, end = searchWordSet(b, pos, p)
++			} else {
++				start, end = searchWordSet(s, pos, p)
++			}
+ 		case *wordSearch:
+ 			if b != nil {
+ 				start, end = searchWord(b, pos, p)
+diff --git a/src/regexp/keywords.go b/src/regexp/keywords.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/keywords.go
+@@ -0,0 +1,141 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import "regexp/syntax"
++
++// wordSet holds a finite set of whole ASCII words. The word boundaries
++// determine both ends, so alternative order cannot change the overall span.
++type wordSet struct {
++	flags   byteFlags
++	lengths uint64
++	words   map[string]struct{}
++	single  string
++}
++
++// compileWordSet enumerates only small programs with explicit word boundaries.
++// Independent limits on visits, depth, word length and count keep ambiguous
++// programs and repeated subexpressions from expanding without bound.
++func compileWordSet(p *syntax.Prog, x *syntax.Regexp) *wordSet {
++	if x.Op != syntax.OpConcat || len(x.Sub) != 3 || x.Sub[0].Op != syntax.OpWordBoundary || x.Sub[2].Op != syntax.OpWordBoundary || len(p.Inst) > 512 {
++		return nil
++	}
++	switch x.Sub[1].Op {
++	case syntax.OpLiteral, syntax.OpAlternate, syntax.OpCapture:
++	default:
++		return nil
++	}
++	start := &p.Inst[p.Start]
++	if start.Op != syntax.InstEmptyWidth || start.Arg != uint32(syntax.EmptyWordBoundary) {
++		return nil
++	}
++	var buf [32]byte
++	var set wordSet
++	budget := 1024
++	var visit func(uint32, int, int) bool
++	visit = func(pc uint32, n, depth int) bool {
++		budget--
++		if depth > 64 || budget < 0 {
++			return false
++		}
++		i := &p.Inst[pc]
++		switch i.Op {
++		case syntax.InstAlt:
++			return visit(i.Out, n, depth+1) && visit(i.Arg, n, depth+1)
++		case syntax.InstNop, syntax.InstCapture:
++			return visit(i.Out, n, depth+1)
++		case syntax.InstRune1, syntax.InstRune:
++			if n == len(buf) || syntax.Flags(i.Arg)&syntax.FoldCase != 0 {
++				return false
++			}
++			if len(i.Rune) == 1 {
++				if !syntax.IsWordChar(i.Rune[0]) {
++					return false
++				}
++				buf[n] = byte(i.Rune[0])
++				return visit(i.Out, n+1, depth+1)
++			}
++			for j := 0; j < len(i.Rune); j += 2 {
++				for r := i.Rune[j]; r <= i.Rune[j+1]; r++ {
++					if !syntax.IsWordChar(r) {
++						return false
++					}
++					buf[n] = byte(r)
++					if !visit(i.Out, n+1, depth+1) {
++						return false
++					}
++				}
++			}
++			return len(i.Rune) > 0
++		case syntax.InstEmptyWidth:
++			if i.Arg != uint32(syntax.EmptyWordBoundary) || p.Inst[i.Out].Op != syntax.InstMatch || n == 0 || len(set.words) >= 128 {
++				return false
++			}
++			if set.words == nil {
++				set.words = make(map[string]struct{})
++			}
++			set.words[string(buf[:n])] = struct{}{}
++			set.flags[buf[0]] |= wordStart
++			set.lengths |= 1 << n
++			return true
++		}
++		return false
++	}
++	if !visit(start.Out, 0, 0) || len(set.words) == 0 {
++		return nil
++	}
++	if len(set.words) == 1 {
++		for word := range set.words {
++			set.single = word
++		}
++		set.words = nil
++	}
++	for c := range set.flags {
++		if syntax.IsWordChar(rune(c)) {
++			set.flags[c] |= wordByte
++		}
++	}
++	return &set
++}
++
++// searchWordSet skips the rest of a word even if a search begins in its
++// interior. Every complete candidate is checked against the original bytes.
++func searchWordSet[S string | []byte](s S, pos int, p *wordSet) (int, int) {
++	if p.single != "" {
++		for pos < len(s) {
++			i := indexLiteral(s[pos:], p.single)
++			if i < 0 {
++				break
++			}
++			start := pos + i
++			end := start + len(p.single)
++			if (start == 0 || p.flags[s[start-1]]&wordByte == 0) && (end == len(s) || p.flags[s[end]]&wordByte == 0) {
++				return start, end
++			}
++			pos = end
++		}
++		return -1, 0
++	}
++	for pos < len(s) {
++		for pos < len(s) && p.flags[s[pos]]&wordStart == 0 {
++			pos++
++		}
++		if pos == len(s) {
++			break
++		}
++		start := pos
++		pos++
++		for pos < len(s) && p.flags[s[pos]]&wordByte != 0 {
++			pos++
++		}
++		if start > 0 && p.flags[s[start-1]]&wordByte != 0 || p.lengths&(1<<(pos-start)) == 0 {
++			continue
++		}
++		if _, ok := p.words[string(s[start:pos])]; ok {
++			return start, pos
++		}
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/keywords_test.go b/src/regexp/keywords_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/keywords_test.go
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestWordSet compares ambiguous alternatives, captures, missing boundaries
++// and malformed encodings at every possible starting byte.
++func TestWordSet(t *testing.T) {
++	for _, expr := range []string{`\breturn\b`, `\b(GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)\b`, `\b(a|aa|aaaa)\b`, `\b(ab(c)?|x[ab]|_[0-9])\b`, `\b((a)|(a))\b`, `\b(if|i[8f]|i32|u(?:16|8)|use|us(?:ize)?)\b`, `\b([ab]{7})\b`, `\b` + strings.Repeat("a", 32) + `\b`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*wordSet); !ok {
++			t.Errorf("missing word set %q", expr)
++			continue
++		}
++		ref := *re
++		ref.plan = nil
++		for _, s := range []string{"", "a aa aaaa aaaaaaa return _return returnX xreturn_ XGET", "POST GET\xffHEAD PATCH界DELETE\x80OPTIONS", "if i8 i32 xab _3 __7 _1 abc ab xa use us usize u8 u16", strings.Repeat("a", 32) + " " + strings.Repeat("a", 67) + " aa", strings.Repeat("return", 40) + " return!"} {
++			b := []byte(s)
++			for _, longest := range []bool{false, true} {
++				re.longest, ref.longest = longest, longest
++				for pos := 0; pos <= len(s); pos++ {
++					for _, n := range []int{0, 2, re.matchcap} {
++						want := ref.find(nil, nil, s, pos, n, nil)
++						if !reflect.DeepEqual(re.find(nil, nil, s, pos, n, nil), want) || !reflect.DeepEqual(re.find(nil, b, "", pos, n, nil), want) {
++							t.Fatalf("%s %q pos %d longest %t captures %d want %v", expr, s, pos, longest, n, want)
++						}
++					}
++				}
++			}
++			checkSearch(t, re, s)
++		}
++	}
++	for _, expr := range []string{`\b(foo|)\b`, `\b(fo[o-])\b`, `\b(ab|界)\b`, `\b([ab]{8})\b`, `\b(a*)\b`, `\b(a+?)\b`, `\b(\w+)\b`, `\b(aa\Bbb)\b`, `(?i)\b(abc|def)\b`, `\b(x.*y)\b`, `\b(foo)\B`, `\b` + strings.Repeat("a", 33) + `\b`, `\b(` + strings.Repeat("(?:a?)", 24) + `x)\b`, `\b(a{600})\b`} {
++		if _, ok := MustCompile(expr).plan.(*wordSet); ok {
++			t.Errorf("unexpected word set %q", expr)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1431,6 +1431,10 @@
+ 		re.plan = word
+ 		return
+ 	}
++	if set := compileWordSet(p, original); set != nil {
++		re.plan = set
++		return
++	}
+ 	if re.minInputLen < 2 {
+ 		return
+ 	}

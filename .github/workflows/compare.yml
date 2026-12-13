@@ -1,7 +1,7 @@
-name: Check line and word searches on native Linux runners
+name: Check bounded word sets on native Linux runners
 on:
   push:
-    branches: [validate-line-search]
+    branches: [validate-word-set]
 permissions:
   contents: read
 jobs:
