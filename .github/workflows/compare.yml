@@ -1,7 +1,7 @@
-name: Compare final-rune boolean searches on native Linux runners
+name: Compare early and late final-rune checks on native Linux runners
 on:
   push:
-    branches: [validate-final-rune]
+    branches: [validate-rune-dispatch]
 permissions:
   contents: read
 jobs:
@@ -13,43 +13,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: package
+            suite: dispatch
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: package
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: standard
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: standard
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: singlebench
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: singlebench
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: panel
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: panel
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: standalone
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: combined
+            suite: dispatch
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
@@ -70,7 +38,7 @@ jobs:
           go-version: '1.27.0'
           cache: false
       - name: Test and compare on pinned Go sources
-        run: bash compare/check.sh
+        run: bash compare/dispatch.sh
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

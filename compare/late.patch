@@ -1,0 +1,186 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -531,6 +531,12 @@
+ 	if re.onepass != nil {
+ 		return re.doOnePass(r, b, s, pos, ncap, dstCap)
+ 	}
++	if re.finalRune && r == nil && ncap == 0 && pos == 0 {
++		if matchFinalRune(re.prog, b, s) {
++			return dstCap
++		}
++		return nil
++	}
+ 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+ 		return re.backtrack(b, s, pos, ncap, dstCap)
+ 	}
+diff --git a/src/regexp/finalrune.go b/src/regexp/finalrune.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/finalrune.go
+@@ -0,0 +1,84 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// canMatchFinalRune reports whether existence of a match depends only
++// on the last rune. Restrict the scan to small programs.
++func canMatchFinalRune(x *syntax.Regexp, p *syntax.Prog) bool {
++	if len(p.Inst) > 32 {
++		return false
++	}
++	for x.Op == syntax.OpCapture {
++		x = x.Sub[0]
++	}
++	return x.Op == syntax.OpConcat && len(x.Sub) == 2 && x.Sub[1].Op == syntax.OpEndText && singleRuneSuffix(x.Sub[0])
++}
++
++// singleRuneSuffix requires a nonempty match, and each possible last
++// rune must itself be a match. Alternation, captures and one or more
++// repetitions preserve both properties, regardless of greediness.
++func singleRuneSuffix(x *syntax.Regexp) bool {
++	switch x.Op {
++	case syntax.OpLiteral:
++		return len(x.Rune) == 1
++	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
++		return true
++	case syntax.OpCapture, syntax.OpPlus:
++		return singleRuneSuffix(x.Sub[0])
++	case syntax.OpAlternate:
++		for _, sub := range x.Sub {
++			if !singleRuneSuffix(sub) {
++				return false
++			}
++		}
++		return true
++	}
++	return false
++}
++
++// matchFinalRune checks each consuming instruction in the proven
++// suffix. A one-rune match establishes existence, but an earlier match
++// may have different bounds or captures.
++func matchFinalRune(p *syntax.Prog, b []byte, s string) bool {
++	var r rune
++	if len(b) > 0 {
++		r = rune(b[len(b)-1])
++		if r >= utf8.RuneSelf {
++			r, _ = utf8.DecodeLastRune(b)
++		}
++	} else if len(s) > 0 {
++		r = rune(s[len(s)-1])
++		if r >= utf8.RuneSelf {
++			r, _ = utf8.DecodeLastRuneInString(s)
++		}
++	} else {
++		return false
++	}
++	for j := range p.Inst {
++		i := &p.Inst[j]
++		switch i.Op {
++		case syntax.InstRune1:
++			if r == i.Rune[0] {
++				return true
++			}
++		case syntax.InstRune:
++			if i.MatchRune(r) {
++				return true
++			}
++		case syntax.InstRuneAny:
++			return true
++		case syntax.InstRuneAnyNotNL:
++			if r != '\n' {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/src/regexp/finalrune_test.go b/src/regexp/finalrune_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/finalrune_test.go
+@@ -0,0 +1,57 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestFinalRune checks the compiler's proof and compares both input
++// forms to an index search and an independent reader search.
++func TestFinalRune(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		ok   bool
++	}{
++		{`(?:a+|b+)+$`, true}, {`(?:a+?|b+)+?\z`, true}, {`([A-Z]+|[0-9]+)+$`, true},
++		{`((a+|b+)+$)`, true}, {`(?:界+|🍎)+$`, true}, {`(?i)k+$`, true},
++		{`(?i)s+$`, true}, {`\pL+$`, true}, {`\x{fffd}+$`, true}, {`[^a]+$`, true},
++		{`(?s).+$`, true}, {`.+$`, true}, {`\x00+$`, true}, {`\x{d800}+$`, true},
++		{`a+$`, true}, {`(a+|b?)+$`, false}, {`a*$`, false}, {`a?$`, false},
++		{`a{2,}$`, false}, {`(a+|bc)+$`, false}, {`(a+|\bb)+$`, false},
++		{`^a+$`, false}, {`(?m)a+$`, false}, {`\ba+$`, false}, {`\Ba+$`, false},
++		{`a+\b$`, false}, {`a+|b+$`, false}, {`abc$`, false}, {`$`, false},
++		{strings.Repeat("(", 20) + "a" + strings.Repeat(")", 20) + "$", false},
++	} {
++		re := MustCompile(tc.expr)
++		x, err := syntax.Parse(tc.expr, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := canMatchFinalRune(x.Simplify(), re.prog); got != tc.ok {
++			t.Fatalf("%q proof=%t want=%t", tc.expr, got, tc.ok)
++		}
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			check := func(s string) {
++				reader := strings.NewReader(s)
++				want := re.FindReaderSubmatchIndex(reader)
++				b := []byte(s)
++				if re.Match(b) != (want != nil) || re.MatchString(s) != (want != nil) || !slices.Equal(re.FindSubmatchIndex(b), want) || !slices.Equal(re.FindStringSubmatchIndex(s), want) {
++					t.Fatalf("%q input=%.32q longest=%t want=%v", tc.expr, s, longest, want)
++				}
++			}
++			for _, s := range []string{"", "a", "ba", "abc", "xabc", "aaabb", "aaao", "a\nx", "\n", "a\n", "a\x00", "a界", "a🍎", "ſ", "K", "Σ", "\ufffd", "\xef\xbf", "\x80", "\xe0\x80\x80", "\xffa", "a\xff", "\xc2\xa2\x80", "\xed\xa0\x80"} {
++				check(s)
++			}
++			for i := range 256 {
++				check("xa" + string([]byte{byte(i)}))
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,6 +91,7 @@
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	finalRune      bool           // a one-rune suffix decides Match
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -194,6 +195,7 @@
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
++		regexp.finalRune = canMatchFinalRune(re, prog)
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+ 	}
