@@ -1,0 +1,313 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -17,6 +17,7 @@
+ import (
+ 	"regexp/syntax"
+ 	"sync"
++	"unicode/utf8"
+ )
+ 
+ // A job is an entry on the backtracker's job stack. It holds
+@@ -40,8 +41,6 @@
+ 	matchcap []int
+ 	jobs     []job
+ 	visited  []uint32
+-
+-	inputs inputs
+ }
+ 
+ var bitStatePool sync.Pool
+@@ -55,7 +54,6 @@
+ }
+ 
+ func freeBitState(b *bitState) {
+-	b.inputs.clear()
+ 	bitStatePool.Put(b)
+ }
+ 
+@@ -134,33 +132,57 @@
+ 	}
+ }
+ 
++// backtrackInput stays on the caller's stack. The backtracker never
++// handles streams, so it need not store the input in the pooled state.
++type backtrackInput struct {
++	bytes inputBytes
++	text  inputString
++}
++
++// step avoids calling the UTF-8 decoder for a single ASCII byte.
++func (i *backtrackInput) step(pos int) (rune, int) {
++	if pos < len(i.bytes.str) {
++		if c := i.bytes.str[pos]; c < utf8.RuneSelf {
++			return rune(c), 1
++		}
++		return utf8.DecodeRune(i.bytes.str[pos:])
++	}
++	if pos < len(i.text.str) {
++		if c := i.text.str[pos]; c < utf8.RuneSelf {
++			return rune(c), 1
++		}
++		return utf8.DecodeRuneInString(i.text.str[pos:])
++	}
++	return endOfText, 0
++}
++
++// index uses the same prefix search as the NFA.
++func (i *backtrackInput) index(re *Regexp, pos int) int {
++	if i.bytes.str != nil {
++		return i.bytes.index(re, pos)
++	}
++	return i.text.index(re, pos)
++}
++
++// context needs the original input on both sides of an assertion.
++func (i *backtrackInput) context(pos int) lazyFlag {
++	if i.bytes.str != nil {
++		return i.bytes.context(pos)
++	}
++	return i.text.context(pos)
++}
++
+ // tryBacktrack runs a backtracking search starting at pos.
+-func (re *Regexp) tryBacktrack(b *bitState, i input, pc uint32, pos int) bool {
++func (re *Regexp) tryBacktrack(b *bitState, i *backtrackInput, pc uint32, pos int) bool {
+ 	longest := re.longest
+ 
+-	b.push(re, pc, pos, false)
+-	for len(b.jobs) > 0 {
+-		l := len(b.jobs) - 1
+-		// Pop job off the stack.
+-		pc := b.jobs[l].pc
+-		pos := b.jobs[l].pos
+-		arg := b.jobs[l].arg
+-		b.jobs = b.jobs[:l]
+-
+-		// Optimization: rather than push and pop,
+-		// code that is going to Push and continue
+-		// the loop simply updates ip, p, and arg
+-		// and jumps to CheckAndLoop. We have to
+-		// do the ShouldVisit check that Push
+-		// would have, but we avoid the stack
+-		// manipulation.
+-		goto Skip
+-	CheckAndLoop:
+-		if !b.shouldVisit(pc, pos) {
+-			continue
+-		}
+-	Skip:
+-
++	// The initial state is already in hand. Only deferred alternatives
++	// and capture restores need to go on the job stack.
++	if re.prog.Inst[pc].Op == syntax.InstFail || !b.shouldVisit(pc, pos) {
++		return false
++	}
++	arg := false
++	for {
+ 		inst := &re.prog.Inst[pc]
+ 
+ 		switch inst.Op {
+@@ -181,12 +203,10 @@
+ 				// Finished inst.Out; try inst.Arg.
+ 				arg = false
+ 				pc = inst.Arg
+-				goto CheckAndLoop
+-			} else {
+-				b.push(re, pc, pos, true)
+-				pc = inst.Out
+-				goto CheckAndLoop
+-			}
++				break
++			}
++			b.push(re, pc, pos, true)
++			pc = inst.Out
+ 
+ 		case syntax.InstAltMatch:
+ 			// One opcode consumes runes; the other leads to match.
+@@ -196,75 +216,66 @@
+ 				b.push(re, inst.Arg, pos, false)
+ 				pc = inst.Arg
+ 				pos = b.end
+-				goto CheckAndLoop
+-			}
+-			// inst.Out is the match - non-greedy
+-			b.push(re, inst.Out, b.end, false)
+-			pc = inst.Out
+-			goto CheckAndLoop
++			default:
++				// inst.Out is the match - non-greedy
++				b.push(re, inst.Out, b.end, false)
++				pc = inst.Out
++			}
+ 
+ 		case syntax.InstRune:
+ 			r, width := i.step(pos)
+ 			if !inst.MatchRune(r) {
+-				continue
++				goto Next
+ 			}
+ 			pos += width
+ 			pc = inst.Out
+-			goto CheckAndLoop
+ 
+ 		case syntax.InstRune1:
+ 			r, width := i.step(pos)
+ 			if r != inst.Rune[0] {
+-				continue
++				goto Next
+ 			}
+ 			pos += width
+ 			pc = inst.Out
+-			goto CheckAndLoop
+ 
+ 		case syntax.InstRuneAnyNotNL:
+ 			r, width := i.step(pos)
+ 			if r == '\n' || r == endOfText {
+-				continue
++				goto Next
+ 			}
+ 			pos += width
+ 			pc = inst.Out
+-			goto CheckAndLoop
+ 
+ 		case syntax.InstRuneAny:
+ 			r, width := i.step(pos)
+ 			if r == endOfText {
+-				continue
++				goto Next
+ 			}
+ 			pos += width
+ 			pc = inst.Out
+-			goto CheckAndLoop
+ 
+ 		case syntax.InstCapture:
+ 			if arg {
+ 				// Finished inst.Out; restore the old value.
+ 				b.cap[inst.Arg] = pos
+-				continue
+-			} else {
+-				if inst.Arg < uint32(len(b.cap)) {
+-					// Capture pos to register, but save old value.
+-					b.push(re, pc, b.cap[inst.Arg], true) // come back when we're done.
+-					b.cap[inst.Arg] = pos
+-				}
+-				pc = inst.Out
+-				goto CheckAndLoop
+-			}
++				goto Next
++			}
++			if inst.Arg < uint32(len(b.cap)) {
++				// Restore this slot if the continuation fails.
++				b.push(re, pc, b.cap[inst.Arg], true)
++				b.cap[inst.Arg] = pos
++			}
++			pc = inst.Out
+ 
+ 		case syntax.InstEmptyWidth:
+ 			flag := i.context(pos)
+ 			if !flag.match(syntax.EmptyOp(inst.Arg)) {
+-				continue
+-			}
+-			pc = inst.Out
+-			goto CheckAndLoop
++				goto Next
++			}
++			pc = inst.Out
+ 
+ 		case syntax.InstNop:
+ 			pc = inst.Out
+-			goto CheckAndLoop
+ 
+ 		case syntax.InstMatch:
+ 			// We found a match. If the caller doesn't care
+@@ -294,8 +305,21 @@
+ 			}
+ 
+ 			// Otherwise, continue on in hope of a longer match.
++			goto Next
++		}
++		if b.shouldVisit(pc, pos) {
+ 			continue
+ 		}
++	Next:
++		// A saved job was checked when it was pushed, or resumes
++		// an instruction whose first path has just been exhausted.
++		if len(b.jobs) == 0 {
++			break
++		}
++		last := len(b.jobs) - 1
++		j := b.jobs[last]
++		b.jobs = b.jobs[:last]
++		pc, pos, arg = j.pc, j.pos, j.arg
+ 	}
+ 
+ 	return longest && len(b.matchcap) > 1 && b.matchcap[1] >= 0
+@@ -313,7 +337,8 @@
+ 	}
+ 
+ 	b := newBitState()
+-	i, end := b.inputs.init(nil, ib, is)
++	i := &backtrackInput{bytes: inputBytes{str: ib}, text: inputString{str: is}}
++	end := len(ib) + len(is)
+ 	b.reset(re.prog, end, ncap)
+ 
+ 	// Anchored search must start at the beginning of the input
+diff --git a/src/regexp/backtrack_exec_test.go b/src/regexp/backtrack_exec_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/backtrack_exec_test.go
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestBacktrackExecution compares the bounded interpreter with the NFA
++// after failed alternatives, including paths which must restore captures.
++func TestBacktrackExecution(t *testing.T) {
++	for _, expr := range []string{
++		`a+b+`, `a(a+b+)b`, `(a|aa)(a?)`, `(a(b)?)?(a+)b`, `(a?)*?b`,
++		`(a*)(a*?)$`, `((a|b)*?)(b|$)`, `(a|ab)*c`, `(.*)b`, `(?s)(.*?)b`,
++		`\b(a+)\B`, `(?m)^a.*$`, `(?:\b|\B)(?:a?|b)`, `\A(a|ab)`,
++		`界(.|\n)`, `(?i)k[ſs]*`, `\x{FFFD}.`, `\pL+\b`, `(?:)`, `$`,
++	} {
++		re := MustCompile(expr)
++		if re.onepass != nil || re.maxBitStateLen == 0 {
++			t.Fatalf("%q bypasses backtracking", expr)
++		}
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			ref := *re
++			ref.maxBitStateLen = 0
++			for _, s := range []string{
++				"", "a", "aa", "ab", "aab", "abba", "acb", "acbbaaabbdd", "baaa", "a\nb", "\na\n",
++				"界\n", "x界a", "界界", "Kſs", "\xffa", "a\xc3", "\x80界\x80", "\ufffda", "a\x00b",
++				strings.Repeat("a", 300) + "c",
++			} {
++				// The sentinel includes the final empty position, even on invalid UTF-8.
++				for pos := range s + " " {
++					if pos > 4 && pos < len(s) {
++						continue
++					}
++					for _, n := range []int{0, 2, re.matchcap} {
++						want := ref.find(nil, nil, s, pos, n, nil)
++						buf := []int{}
++						got := re.backtrack([]byte(s), "", pos, n, buf)
++						text := re.backtrack(nil, s, pos, n, buf)
++						if (got == nil) != (want == nil) || (text == nil) != (want == nil) || !slices.Equal(got, want) || !slices.Equal(text, want) {
++							t.Fatalf("%q longest=%t input=%.24q pos=%d ncap=%d bytes=%v string=%v want=%v", expr, longest, s, pos, n, got, text, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
