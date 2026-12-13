@@ -1,0 +1,16 @@
+\p{Greek}+
+\p{Greek}
+\p{Han}+
+\p{Cyrillic}+
+[α-ω]+
+[\x{80}-\x{800}]+
+[\x{d800}-\x{e050}]+
+[\x{ffff}-\x{10ffff}]+
+[\x{d700}-\x{dfff}]+
+[\x{80}-\x{10ffff}]+
+[aα]+
+\p{Greek}*
+(?i:[α-ω]+)
+[\x{fffd}-\x{ffff}]+
+[\x{10000}-\x{10001}]+
+[\x{10fffe}-\x{10ffff}]

@@ -1,0 +1,58 @@
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -137,6 +137,9 @@
+ 				break
+ 			}
+ 			pos++
++			if len(s)-pos >= 64 {
++				pos = skipLeads(s, pos, &a.ascii)
++			}
+ 			continue
+ 		}
+ 		width := 1
+diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -11,3 +11,6 @@
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
++
++// skipLeads leaves the remaining bytes to the scalar lead test.
++func skipLeads[S string | []byte](s S, pos int, leads *[16]byte) int { return pos }
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -80,3 +80,31 @@
+ 	}
+ 	return pos
+ }
++
++// skipLeads tests only bytes C0 through FF. The compiled table has
++// bits only for possible UTF-8 leads. A partial final block can begin
++// on a continuation byte, which the scalar lead test rejects.
++func skipLeads[S string | []byte](s S, pos int, leads *[16]byte) int {
++	var buf [64]byte
++	var zero simd.Uint8s
++	w := zero.Len()
++	if simd.Emulated() || w > len(buf) {
++		return pos
++	}
++	columns, _ := simd.LoadUint8sPart(leads[:])
++	bits := [16]byte{12: 1, 2, 4, 8}
++	rows, _ := simd.LoadUint8sPart(bits[:])
++	mask := simd.BroadcastUint8s(15)
++	for pos <= len(s)-w {
++		copy(buf[:w], s[pos:pos+w])
++		x := simd.LoadUint8s(buf[:])
++		lo := x.And(mask)
++		hi := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask)
++		hits := columns.LookupOrZero(lo).And(rows.LookupOrZero(hi)).NotEqual(zero)
++		if hits.Any() {
++			return pos + hits.TrailingZeros()
++		}
++		pos += w
++	}
++	return pos
++}

@@ -1,7 +1,7 @@
-name: Compare SIMD start filters on native Linux runners
+name: Compare Unicode class searches on native Linux runners
 on:
   push:
-    branches: [validate-start-nibbles]
+    branches: [validate-class-leads]
 permissions:
   contents: read
 jobs:
