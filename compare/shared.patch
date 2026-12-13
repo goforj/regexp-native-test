@@ -1,0 +1,152 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -842,15 +842,26 @@
+ 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+ 		// Backtracking starts at the same lower bound as the NFA. Keep the
+ 		// entire input so that assertions still see the preceding rune.
+-		if f, ok := re.plan.(*infixFilter); ok {
++		switch f := re.plan.(type) {
++		case *infixFilter:
+ 			if b != nil {
+ 				pos, _ = infixStart(b, pos, f, true)
+ 			} else {
+ 				pos, _ = infixStart(s, pos, f, true)
+ 			}
+-			if pos < 0 {
+-				return nil
+-			}
++		case *startFilter:
++			// With no leading run the first candidate is a lower bound
++			// on the start itself. Keep short inputs on the scalar path.
++			if f.skip == 0 && f.run == nil && len(b)+len(s)-pos >= 64 {
++				if b != nil {
++					pos, _ = nextStart(b, pos, f)
++				} else {
++					pos, _ = nextStart(s, pos, f)
++				}
++			}
++		}
++		if pos < 0 {
++			return nil
+ 		}
+ 		return re.backtrack(b, s, pos, ncap, dstCap)
+ 	}
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -12,7 +12,7 @@
+ 	"unicode/utf8"
+ )
+ 
+-// startFilter uses a bit per path through the first three literal instructions.
++// startFilter assigns bits to paths through the first three literal instructions.
+ // A nonzero intersection selects candidates for verification.
+ type startFilter struct {
+ 	paths  [8][3]uint32
+@@ -29,18 +29,18 @@
+ 	var table [6][256]byte
+ 	var low [6][16]byte
+ 	stride := 2
+-	mask, budget := byte(1), 64
++	used, budget := 0, 64
+ 	var skip int
+ 	var run *syntax.Inst
+ 	var branches [8][3]uint32
+ 	direct := true
+-	var first [8]uint32
++	var first [16]uint32
+ 	var count int
+ 	var walk func(uint32, int, int, [3]uint32) bool
+ 	walk = func(pc uint32, n, leading int, path [3]uint32) bool {
+ 		for n < len(path) {
+ 			budget--
+-			if budget < 0 || mask == 0 {
++			if budget < 0 {
+ 				return false
+ 			}
+ 			i := &p.Inst[pc]
+@@ -93,7 +93,16 @@
+ 		// Different members of a fold cycle can occupy different
+ 		// numbers of bytes. Keep every possible offset of the next rune.
+ 		offsets := [6]bool{true}
+-		branches[bits.TrailingZeros8(mask)] = path
++		// A shared bit can combine bytes from different paths. It still
++		// rejects impossible starts, but it cannot identify the winner.
++		// Leave verification and priority to the ordinary matcher.
++		mask := byte(1) << (used % len(branches))
++		if used < len(branches) {
++			branches[used] = path
++		} else {
++			direct = false
++		}
++		used++
+ 		for _, index := range path {
+ 			inst := &p.Inst[index]
+ 			var next [6]bool
+@@ -126,7 +135,6 @@
+ 		if offsets != [6]bool{} {
+ 			stride = 1
+ 		}
+-		mask <<= 1
+ 		return true
+ 	}
+ 	if !walk(uint32(p.Start), 0, 0, [3]uint32{}) {
+diff --git a/src/regexp/starts_test.go b/src/regexp/starts_test.go
+--- a/src/regexp/starts_test.go
++++ b/src/regexp/starts_test.go
+@@ -58,7 +58,7 @@
+ 			}
+ 		}
+ 	}
+-	for _, expr := range []string{"a|xyz", "abc|[ab]cd", "abc|xyz|xy", "aaa|bbb|ccc|ddd|eee|fff|ggg|hhh|iii", "(?i:ab.)", "(?i:abc)|\\x{fffd}xy"} {
++	for _, expr := range []string{"a|xyz", "abc|[ab]cd", "abc|xyz|xy", "aaa|bbb|ccc|ddd|eee|fff|ggg|hhh|iii|jjj|kkk|lll|mmm|nnn|ooo|ppp|qqq", "(?i:ab.)", "(?i:abc)|\\x{fffd}xy"} {
+ 		if _, ok := MustCompile(expr).plan.(*startFilter); ok {
+ 			t.Fatalf("unexpected filter for %s", expr)
+ 		}
+@@ -153,3 +153,45 @@
+ 		}
+ 	}
+ }
++
++// TestSharedStartBits forces the first and ninth branches to use the same
++// bit. A splice of the two is a candidate but must never become a match.
++func TestSharedStartBits(t *testing.T) {
++	const nine = `abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA`
++	re := MustCompile(nine)
++	f, ok := re.plan.(*startFilter)
++	if !ok || f.paths[0][0] != 0 {
++		t.Fatal("shared mask enabled direct matching")
++	}
++	if pos, _ := nextStart("azc", 0, f); pos != 0 || re.MatchString("azc") {
++		t.Fatal("invalid collision check")
++	}
++	for _, pattern := range []string{
++		nine, nine + "|BCD|EFG|HIJ|KLM|NOP|QRS|TUV",
++		`(abc)|(def)|(ghi)|(jkl)|(mno)|(pqr)|(stu)|(vwx)|(yzA)`,
++		`(?i:ksk|abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA)`,
++		`(?m)^(?:` + nine + `)$`, `\b(?:` + nine + `):`, `.(?:` + nine + `)`,
++		`abc.*Z|def|ghi|jkl|mno|pqr|stu|vwx|yzA|abcd`,
++	} {
++		re := MustCompile(pattern)
++		if f, ok := re.plan.(*startFilter); !ok || f.paths[0][0] != 0 {
++			t.Fatalf("no shared filter for %q", pattern)
++		}
++		ref := *re
++		ref.plan = nil
++		ref.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, n := range []int{0, 1, 31, 60, 61, 62, 63, 64, 65, 127, 128, 129, re.maxBitStateLen - 1, re.maxBitStateLen, re.maxBitStateLen + 1} {
++				for _, tail := range []string{"", "azc", "\xffazcdef", "azc\nyzA\n", "abcdZabc", "KſK", "TUVvwx"} {
++					s := strings.Repeat("!", n) + tail
++					want := ref.FindAllStringSubmatchIndex(s, -1)
++					got := re.FindAllStringSubmatchIndex(s, -1)
++					if !reflect.DeepEqual(want, got) || !reflect.DeepEqual(want, re.FindAllSubmatchIndex([]byte(s), -1)) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
++						t.Fatalf("%q n=%d tail=%q longest=%t got=%v want=%v", pattern, n, tail, longest, got, want)
++					}
++				}
++			}
++		}
++	}
++}

@@ -1,7 +1,7 @@
-name: Measure mandatory classes after a prefix on native Linux runners
+name: Test compact prefix metadata and shared masks on native Linux runners
 on:
   push:
-    branches: [validate-prefix-runs]
+    branches: [validate-shared-starts]
 permissions:
   contents: read
 jobs:

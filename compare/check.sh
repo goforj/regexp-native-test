@@ -20,8 +20,12 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/rune.patch"
     git -C "$1" apply --whitespace=error "$in/narrow.patch"
     git -C "$1" apply --whitespace=error "$in/prefix.patch"
+    git -C "$1" apply --whitespace=error "$in/runs.patch"
+    if test "$2" != single; then
+        git -C "$1" apply --whitespace=error "$in/compact.patch"
+    fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/runs.patch"
+        git -C "$1" apply --whitespace=error "$in/shared.patch"
     fi
 }
 bootstrap() {
@@ -44,16 +48,12 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,compact,shared}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in single trial probe; do
         cp -a "$work/stock" "$work/$side"
-        if test "$side" = single; then
-            git -C "$work/$side" apply --whitespace=error "$in/prefix-only.patch"
-        else
-            apply_combined "$work/$side" "$side"
-        fi
+        apply_combined "$work/$side" "$side"
     done
     if test "$SUITE" = standard; then
         mv "$work/probe" "$work/candidate"
@@ -81,30 +81,31 @@ cd "$in"
 for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
-    if test "$side" = single || test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 -v -run '^TestPrefix(Probe.*|Runs)$' regexp
+    if test "$side" = trial || test "$side" = probe; then
+        "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|CompactProbeClass|SharedStartBits|StartFilter|VectorStarts)$' regexp
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
         "$GOROOT/bin/go" test -race -count=1 regexp/...
-        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^TestPrefix(Probe.*|Runs)$' regexp
+        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|CompactProbeClass|SharedStartBits|StartFilter|VectorStarts)$' regexp
     fi
     if test "$side" = probe; then
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
         if test "$TARGET" = amd64; then
-            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^TestPrefix' regexp
+            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|SharedStart)' regexp
         fi
     fi
     "$GOROOT/bin/go" test -c -o "$work/$side.cost" prefix_cost_test.go
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt > "$out/$side.cross"
+    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
 done
 (
     export GOROOT="$work/probe"
-    cp run_fuzz_test.go "$GOROOT/src/regexp/"
+    cp run_fuzz_test.go shared_fuzz_test.go "$GOROOT/src/regexp/"
     cd "$GOROOT/src/regexp"
-    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzPrefixRuns$' -fuzztime=75s .
+    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzPrefixRuns$' -fuzztime=50s .
+    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzSharedStarts$' -fuzztime=50s .
 )
 mkdir -p "$work/rust/src"
 cp Cargo.lock "$work/rust/"

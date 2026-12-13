@@ -29,6 +29,23 @@ cases=[
     ('ambiguous',r'ab(?:a|aa)*X','ab'+'a'*2048),
     ('word-boundary',r'(?m)^func [a-z]+', 'func name() {\n}\n'*4096),
 ]
+terms='author|build|cache|debug|error|field|group|header|index|join|key|load|merge|node|output|parser|query'.split('|')
+sample='the quick brown fox ran past the station and then went home. '*1024
+for n in [8,9,12,16,17]:
+    cases.append(('alternatives-'+str(n),'|'.join(terms[:n]),sample+terms[n-1]))
+cases.extend([
+    ('short-alternatives','|'.join(terms[:12]),sample[:1024]),
+    ('dense-alternatives','|'.join(terms[:12]),' '.join(terms[:12])*256),
+    ('folded-alternatives','(?i:'+'|'.join(terms[:12])+')',sample+'KEY'),
+    ('shared-bit-miss','abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA','azc'*4096),
+    ('shared-bit-hit','abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA','azc'*4096+'yzA'),
+    ('multiple-widths','KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA','世界文書'*4096+'界文字'),
+    ('query-mixed','id=[a-zA-Z_0-9]+;', 'id=ab_cd73; missing value '*2048),
+    ('query-miss','id=[a-zA-Z_0-9]+;', 'id=; no match '*2048),
+    ('long-mixed','id=[a-zA-Z_0-9]+;', 'id='+'abc123_'*1024+';'),
+    ('int-count','id=[0-9]{2,5}[0-9]', 'id=123456 '*1024),
+    ('binary-range',r'ab[\x00-\x1f]{3,}!', 'ab\x00\x01\x1f!'*512),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):

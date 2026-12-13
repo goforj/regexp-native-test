@@ -1,0 +1,167 @@
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -15,8 +15,7 @@
+ type prefixProbe struct {
+ 	literal string
+ 	pc      uint32
+-	class   [16]byte
+-	count   int
++	count   uint16
+ 	extend  bool
+ }
+ 
+@@ -67,46 +66,60 @@
+ 	if i.Op != syntax.InstRune || len(i.Rune) < 2 || i.Rune[len(i.Rune)-1] >= utf8.RuneSelf || i.MatchRune(rune(p.literal[len(p.literal)-1])) {
+ 		return
+ 	}
+-	for j := 0; j < len(i.Rune); j += 2 {
+-		for r := i.Rune[j]; r <= i.Rune[j+1]; r++ {
+-			p.class[r&15] |= 1 << (r >> 4)
+-		}
+-	}
+-	var last uint32
+-	for {
+-		x := &prog.Inst[p.pc]
++	// Store a count instead of a second program counter. Only combine
++	// adjacent instructions and leave any remainder for the verifier.
++	p.count = 1
++	last := p.pc
++	for p.count < 1<<16-1 && prog.Inst[last].Out == last+1 {
++		x := &prog.Inst[last+1]
+ 		if x.Op != syntax.InstRune || !slices.Equal(x.Rune, i.Rune) {
+ 			break
+ 		}
+-		last, p.pc = p.pc, x.Out
++		last++
+ 		p.count++
+ 	}
+-	// A greedy loop can only leave at its maximal end if the next
+-	// instruction is a disjoint literal. A terminal loop always prefers it.
+-	alt := &prog.Inst[p.pc]
++	// A greedy loop can consume the entire run if the next literal
++	// is disjoint or the loop is terminal.
++	alt := &prog.Inst[prog.Inst[last].Out]
+ 	if alt.Op == syntax.InstAlt && alt.Out == last {
+ 		next := &prog.Inst[alt.Arg]
+-		if next.Op == syntax.InstMatch || next.Op == syntax.InstRune1 && !i.MatchRune(next.Rune[0]) {
+-			p.pc, p.extend = alt.Arg, true
+-		}
+-	}
+-}
+-
+-// probeRun returns the first position after the mandatory class or its
+-// maximal greedy extension. A short run cannot satisfy the minimum count.
+-func probeRun[S string | []byte](s S, at int, p *prefixProbe) int {
++		p.extend = next.Op == syntax.InstMatch || next.Op == syntax.InstRune1 && !i.MatchRune(next.Rune[0])
++	}
++}
++
++// probeRun uses the program's existing ASCII class. A single range
++// needs only two bounds in the inner loop.
++func probeRun[S string | []byte](s S, at int, p *prefixProbe, i *syntax.Inst) int {
+ 	limit := len(s)
+ 	if !p.extend {
+-		limit = at + min(len(s)-at, p.count)
+-	}
+-	for at < limit {
+-		c := s[at]
+-		if p.class[c&15]&(1<<(c>>4)) == 0 {
+-			break
+-		}
+-		at++
++		limit = at + min(len(s)-at, int(p.count))
++	}
++	if len(i.Rune) == 2 {
++		lo, hi := byte(i.Rune[0]), byte(i.Rune[1])
++		for at < limit && s[at]-lo <= hi-lo {
++			at++
++		}
++	} else {
++		for at < limit && i.MatchRune(rune(s[at])) {
++			at++
++		}
+ 	}
+ 	return at
++}
++
++// skipProbeRun builds the vector lookup table only after a short run.
++// Short tails go straight back to literal search.
++func skipProbeRun[S string | []byte](s S, pos int, inst *syntax.Inst) int {
++	if len(s)-pos < 32 {
++		return pos
++	}
++	var class [16]byte
++	for j := 0; j < len(inst.Rune); j += 2 {
++		for r := inst.Rune[j]; r <= inst.Rune[j+1]; r++ {
++			class[r&15] |= 1 << (r >> 4)
++		}
++	}
++	return skipAtom(s, pos, &class, false)
+ }
+ 
+ // probeContext keeps the byte before a candidate visible to assertions.
+@@ -137,27 +150,33 @@
+ 		}
+ 		after := pos + len(p.literal)
+ 		next := pos + 1
++		pc := p.pc
+ 		if p.count != 0 {
+-			end := probeRun(s, after, p)
++			inst := &re.prog.Inst[pc]
++			end := probeRun(s, after, p, inst)
+ 			// Advancing the start by 1 through end-after would put
+ 			// the final prefix byte inside the class we just consumed.
+ 			next += end - after
+-			if end-after < p.count {
++			if end-after < int(p.count) {
+ 				if end == len(s) {
+ 					break
+ 				}
+ 				// Every later match needs a class byte after its prefix.
+ 				// Stop at the first such byte or at an untested tail.
+-				pos = skipAtom(s, end+1, &p.class, false) - len(p.literal)
++				pos = skipProbeRun(s, end+1, inst) - len(p.literal)
+ 				continue
+ 			}
+-			if re.prog.Inst[p.pc].Op == syntax.InstMatch {
++			pc = re.prog.Inst[pc+uint32(p.count)-1].Out
++			if p.extend {
++				pc = re.prog.Inst[pc].Arg
++			}
++			if re.prog.Inst[pc].Op == syntax.InstMatch {
+ 				return pos, end, true
+ 			}
+ 			after = end
+ 		}
+ 		credit = min(128, credit+min(delta, 128))
+-		end := probeEnd(re.prog, s, p.pc, after, &credit)
++		end := probeEnd(re.prog, s, pc, after, &credit)
+ 		if end >= 0 {
+ 			return pos, end, true
+ 		}
+diff --git a/src/regexp/probe_test.go b/src/regexp/probe_test.go
+--- a/src/regexp/probe_test.go
++++ b/src/regexp/probe_test.go
+@@ -125,3 +125,21 @@
+ 		}
+ 	}
+ }
++
++// TestCompactProbeClass covers the split ranges, byte wraparound and
++// incomplete final vectors in the on-demand class search.
++func TestCompactProbeClass(t *testing.T) {
++	for _, expr := range []string{`id=[a-zA-Z_0-9]+;`, `ab[0-9a-zA-Z_]+`, `ab[\x00-\x1f]{3,}!`, `ab[\x7f]{4}X`, `ab[\x01-\x7f]+Z`, `id=[0-9]{2,5}[0-9]`, `id=[a-cz]{4,}z`} {
++		re := MustCompile(expr)
++		ref := *re
++		ref.plan = nil
++		ref.maxBitStateLen = 0
++		for n := 0; n <= 72; n++ {
++			s := strings.Repeat("id=!ab!\xff", n) + "ab\x00\x01\x1f!ab\x7f\x7f\x7f\x7fXid=x_A23;id=123456abZ9id=abcczz"
++			want := ref.FindAllStringIndex(s, -1)
++			if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
++				t.Fatalf("%q n=%d got=%v want=%v", expr, n, re.FindAllStringIndex(s, -1), want)
++			}
++		}
++	}
++}
