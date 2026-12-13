@@ -1,0 +1,196 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -673,6 +673,11 @@
+ 	if r == nil && ncap <= 2 && (re.plan != nil || re.prefixComplete) {
+ 		var start, end int
+ 		switch p := re.plan.(type) {
++		case finalMask:
++			if !p.permits(b, s) {
++				return nil
++			}
++			goto General
+ 		case verifyLiteral:
+ 			goto General
+ 		case *gapSearch:
+diff --git a/src/regexp/finalbyte.go b/src/regexp/finalbyte.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/finalbyte.go
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// finalMask covers groups of 16 possible final ASCII bytes. A zero mask
++// means that no restriction was proved. A set bit only permits a search.
++type finalMask uint8
++
++// compileFinal requires an unconditional end-of-text assertion. A line
++// ending could match before a newline anywhere in the input.
++func compileFinal(x *syntax.Regexp) finalMask {
++	if x.Op != syntax.OpConcat || len(x.Sub) < 2 || x.Sub[len(x.Sub)-1].Op != syntax.OpEndText {
++		return 0
++	}
++	budget := 64
++	return finalASCII(x.Sub[len(x.Sub)-2], &budget)
++}
++
++// finalASCII succeeds only if every path consumes a final ASCII rune.
++// The budget bounds extra work on deeply nested or repeated subtrees.
++func finalASCII(x *syntax.Regexp, budget *int) finalMask {
++	if *budget == 0 {
++		return 0
++	}
++	*budget--
++	switch x.Op {
++	case syntax.OpLiteral:
++		if x.Flags&syntax.FoldCase != 0 || len(x.Rune) == 0 {
++			return 0
++		}
++		r := x.Rune[len(x.Rune)-1]
++		if r >= utf8.RuneSelf {
++			return 0
++		}
++		return 1 << (r >> 4)
++	case syntax.OpCharClass:
++		if len(x.Rune) == 0 || x.Rune[len(x.Rune)-1] >= utf8.RuneSelf {
++			return 0
++		}
++		var mask finalMask
++		for i := 0; i < len(x.Rune); i += 2 {
++			for block := x.Rune[i] >> 4; block <= x.Rune[i+1]>>4; block++ {
++				mask |= 1 << block
++			}
++		}
++		return mask
++	case syntax.OpCapture, syntax.OpPlus:
++		return finalASCII(x.Sub[0], budget)
++	case syntax.OpConcat:
++		return finalASCII(x.Sub[len(x.Sub)-1], budget)
++	case syntax.OpAlternate:
++		var mask finalMask
++		for _, branch := range x.Sub {
++			part := finalASCII(branch, budget)
++			if part == 0 {
++				return 0
++			}
++			mask |= part
++		}
++		return mask
++	}
++	return 0
++}
++
++// permits checks only the final byte. A multibyte rune and a malformed
++// UTF-8 sequence cannot encode a required final ASCII rune.
++func (m finalMask) permits(b []byte, s string) bool {
++	if len(b) > 0 {
++		return m&(1<<(b[len(b)-1]>>4)) != 0
++	}
++	return len(s) > 0 && m&(1<<(s[len(s)-1]>>4)) != 0
++}
+diff --git a/src/regexp/finalbyte_test.go b/src/regexp/finalbyte_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/finalbyte_test.go
+@@ -0,0 +1,77 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestFinalMask checks the proof separately from engine selection.
++func TestFinalMask(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		want finalMask
++	}{
++		{`(?:a+|b+)+$`, 1 << 6},
++		{`(?:a+|[0-9]+)+\z`, 1<<6 | 1<<3},
++		{`(?:a+|\x00)+$`, 1<<6 | 1},
++		{`((ab|xy)+)$`, 1<<6 | 1<<7},
++		{`[/-A]+$`, 1<<2 | 1<<3 | 1<<4},
++		{`(界a)+$`, 1 << 6},
++		{`[\x00-\x7f]+$`, 255},
++		{`(a+|界)+$`, 0},
++		{`(a+|b?)+$`, 0},
++		{`(?:a|b)*$`, 0},
++		{`(a|b)?$`, 0},
++		{`(a|b)$|x`, 0},
++		{`(?m)a+$`, 0},
++		{`^$`, 0},
++		{`$`, 0},
++		{`a+b+`, 0},
++		{`(?i)k+$`, 0},
++		{`\pL+$`, 0},
++		{`\x{d800}$`, 0},
++		{strings.Repeat("(", 70) + "a" + strings.Repeat(")", 70) + "$", 0},
++	} {
++		x, err := syntax.Parse(tc.expr, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := compileFinal(x.Simplify()); got != tc.want {
++			t.Errorf("%q mask %08b, want %08b", tc.expr, got, tc.want)
++		}
++	}
++}
++
++// TestFinalMatches uses an unfiltered reader to check byte and string
++// searches, including false positives that share a block with a valid byte.
++func TestFinalMatches(t *testing.T) {
++	for _, expr := range []string{
++		`(?:a+|b+)+$`, `(?:a+|[0-9]+)+\z`, `(a+|界)+$`, `(a+|b?)+$`,
++		`(?:a|b)*$`, `(a|b)?$`, `((ab|xy)+)$`, `[/-A]+$`, `(?m)a+$`, `(?i)k+$`,
++		`(?i)s+$`, `(界a)+$`, `(\x00|a+)+$`, `[\x00-\x7f]+$`, `(x|abc)$`,
++	} {
++		re := MustCompile(expr)
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			check := func(s string) {
++				want := re.FindReaderSubmatchIndex(strings.NewReader(s))
++				b := []byte(s)
++				if re.Match(b) != (want != nil) || re.MatchString(s) != (want != nil) || !slices.Equal(re.FindIndex(b), re.FindReaderIndex(strings.NewReader(s))) || !slices.Equal(re.FindStringSubmatchIndex(s), want) {
++					t.Fatalf("%q longest=%t input=%.32q want=%v", expr, longest, s, want)
++				}
++			}
++			for _, s := range []string{"", "a\n", "a\nX", "K", "ſ", "界", "界a", "\xffa", "a\xff", "a\xc3", "a\ufffd", strings.Repeat("a", 40000) + "!", strings.Repeat("a", 40000) + "b"} {
++				check(s)
++			}
++			for i := 0; i < 256; i++ {
++				check("aab" + string([]byte{byte(i)}))
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -220,6 +220,11 @@
+ 	if regexp.cond&syntax.EmptyBeginText != 0 && re.Op == syntax.OpConcat && re.Sub[len(re.Sub)-1].Op == syntax.OpEndText {
+ 		if n := maxInputLen(re); n >= 0 {
+ 			regexp.plan = inputLimit(n)
++		}
++	}
++	if regexp.plan == nil && regexp.onepass == nil {
++		if mask := compileFinal(re); mask != 0 {
++			regexp.plan = mask
+ 		}
+ 	}
+ 	if regexp.prefix != "" {

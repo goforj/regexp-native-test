@@ -31,6 +31,19 @@ cases=[
     ('greek-run',r'\p{Greek}+','Σβ'*1536,0,6144),
     ('unicode-miss',r'界(山|川)','界本'*512,-1,-1),
     ('line-miss',r'(?m)^type [A-Za-z]+ struct','var x = 0\n'*500,-1,-1),
+    ('nested-short',r'(?:a+|b+)+$','aaabb!',-1,-1),
+    ('nested-hit',r'(?:a+|b+)+$','a'*2048+'b',0,2049),
+    ('nested-same-block',r'(?:a+|b+)+$','a'*2048+'o',-1,-1),
+    ('nested-unicode',r'(?:a+|b+)+$','a'*2048+'界',-1,-1),
+    ('mixed-miss',r'(?:[A-Z]+|[0-9]+)+$','A'*4096+'!',-1,-1),
+    ('mixed-hit',r'(?:[A-Z]+|[0-9]+)+$','A'*4096+'9',0,4097),
+    ('name-bad',r'(?:[a-z]+[0-9]+)+$','ab12'*1024+'.',-1,-1),
+    ('name-good',r'(?:[a-z]+[0-9]+)+$','ab12'*1024,0,4096),
+    ('multi-last',r'(?:[a-z]+|界)+$','a'*1024+'界',0,1027),
+    ('nullable',r'(?:a+|b?)+$','a'*512+'!',513,513),
+    ('multiline',r'(?m)a+$','a'*512+'\n!',0,512),
+    ('large-fail',r'(?:a+|b+)+$','a'*1048575+'!',-1,-1),
+    ('large-match',r'(?:a+|b+)+$','a'*1048576,0,1048576),
 ]
 corpus=work/'cases'
 corpus.mkdir()

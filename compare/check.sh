@@ -33,13 +33,14 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack}.patch
+    sha256sum "$in"/{candidate,backtrack,standalone,increment}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     if test "$SUITE" = standard; then
         cp -a "$work/stock" "$work/candidate"
         git -C "$work/candidate" apply --whitespace=error "$in/candidate.patch"
         git -C "$work/candidate" apply --whitespace=error "$in/backtrack.patch"
+        git -C "$work/candidate" apply --whitespace=error "$in/increment.patch"
         cd "$in"
         for side in stock candidate; do
             export GOROOT="$work/$side"
@@ -55,13 +56,16 @@ bootstrap() {
         cp -a "$work/stock" "$work/$side"
         if test "$side" != single; then
             git -C "$work/$side" apply --whitespace=error "$in/candidate.patch"
-        fi
-        if test "$side" != trial; then
             git -C "$work/$side" apply --whitespace=error "$in/backtrack.patch"
         fi
+        if test "$side" = single; then
+            git -C "$work/$side" apply --whitespace=error "$in/standalone.patch"
+        elif test "$side" = probe; then
+            git -C "$work/$side" apply --whitespace=error "$in/increment.patch"
+        fi
     done
-    for side in stock trial; do
-        cp "$work/single/src/regexp/backtrack_exec_test.go" "$work/$side/src/regexp/"
+    for side in stock single; do
+        cp "$work/trial/src/regexp/backtrack_exec_test.go" "$work/$side/src/regexp/"
     done
 }
 bootstrap
@@ -69,13 +73,14 @@ cd "$in"
 for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
-    "$GOROOT/bin/go" test -count=1 -v -run '^TestBacktrackExecution$' regexp
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(BacktrackExecution|FinalMask|FinalMatches)$' regexp
     "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
     "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
+    "$GOROOT/bin/go" test -c -o "$work/$side.cost" endcost_test.go
     "$GOROOT/bin/go" build -o "$work/$side.bool" boolean.go
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$GOROOT/bin/go" build -o "$work/$side.once" once.go
-    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt > "$out/$side.cross"
+    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt > "$out/$side.cross"
     "$work/$side.once" > "$out/$side.once"
     cmp "$out/stock.cross" "$out/$side.cross"
     cmp "$out/stock.once" "$out/$side.once"
@@ -104,4 +109,8 @@ cargo build --release --locked --manifest-path "$work/rust/Cargo.toml"
 cp "$work/rust/target/release/benchmark" "$work/rust.bool"
 export GOMAXPROCS=1
 python3 inputs.py "$work" "$out"
-python3 short.py "$work" "$out"
+for sequence in 'stock single probe trial' 'single trial stock probe' 'trial probe single stock' 'probe stock trial single'; do
+    for side in $sequence; do
+        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >> "$out/$side.cost"
+    done
+done

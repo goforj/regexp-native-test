@@ -1,7 +1,7 @@
-name: Compare bounded regexp backtracking on native Linux runners
+name: Compare required final ASCII bytes on native Linux runners
 on:
   push:
-    branches: [validate-short-backtrack]
+    branches: [validate-final-byte]
 permissions:
   contents: read
 jobs:
