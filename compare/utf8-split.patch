@@ -1,0 +1,215 @@
+diff --git a/src/regexp/gap.go b/src/regexp/gap.go
+--- a/src/regexp/gap.go
++++ b/src/regexp/gap.go
+@@ -172,7 +172,7 @@
+ 				marker = pos + n
+ 				pos = max(pos, marker-p.before)
+ 			}
+-			pos, _ = nextStart(s, pos, p.starts)
++			pos, _ = nextStart(s, pos, &p.starts.byteFilter)
+ 			if pos < 0 {
+ 				break
+ 			}
+diff --git a/src/regexp/keywords.go b/src/regexp/keywords.go
+--- a/src/regexp/keywords.go
++++ b/src/regexp/keywords.go
+@@ -142,7 +142,7 @@
+ 	}
+ 	for pos < len(s) {
+ 		if p.starts != nil && len(s)-pos >= 64 && p.flags[s[pos]]&wordStart == 0 {
+-			pos, _ = nextStart(s, pos, p.starts)
++			pos, _ = nextStart(s, pos, &p.starts.byteFilter)
+ 			if pos < 0 {
+ 				break
+ 			}
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -13,7 +13,7 @@
+ // directList uses the instruction after the first byte when only one
+ // straight-line path can match that byte.
+ type directList struct {
+-	starts startFilter
++	starts byteFilter
+ 	next   [utf8.RuneSelf]byte
+ }
+ 
+@@ -24,17 +24,9 @@
+ // literalList groups words by first byte. A nonzero index points to
+ // the next link, the length of the remaining literal, and its bytes.
+ type literalList struct {
+-	starts startFilter
+-	first  [192]byte
++	starts byteFilter
++	first  [256]byte
+ 	words  [256]byte
+-}
+-
+-// listIndex omits the 64 continuation bytes, which can never begin a word.
+-func listIndex(c byte) byte {
+-	if c >= utf8.RuneSelf {
+-		return c - 64
+-	}
+-	return c
+ }
+ 
+ // compileList visits alternatives in the order used for leftmost-first
+@@ -108,7 +100,7 @@
+ 			if width < 3 || used+width+1 > len(list.words) {
+ 				return nil
+ 			}
+-			c := listIndex(word[0])
++			c := word[0]
+ 			if last[c] == 0 {
+ 				list.first[c] = byte(used)
+ 			} else {
+@@ -160,7 +152,7 @@
+ 		}
+ 		end := -1
+ 		// The filter admits only possible leading bytes.
+-		for j := int(list.first[listIndex(s[pos])]); j != 0; j = int(list.words[j]) {
++		for j := int(list.first[s[pos]]); j != 0; j = int(list.words[j]) {
+ 			n := int(list.words[j+1])
+ 			if n > len(s)-pos-1 || string(s[pos+1:pos+1+n]) != string(list.words[j+2:j+2+n]) {
+ 				continue
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -15,10 +15,16 @@
+ // startFilter uses a bit per path through the first three literal instructions.
+ // A nonzero intersection selects candidates for verification.
+ type startFilter struct {
+-	paths  [8][3]uint32
++	byteFilter
++	paths [8][3]uint32
++	run   *syntax.Inst // common class repeated before the fixed leading runes
++	skip  int          // maximum fixed runes after the leading run
++}
++
++// byteFilter holds just the lookup tables shared by literal lists and
++// general prefix searches. Lists do not need program counters or run data.
++type byteFilter struct {
+ 	stride int
+-	run    *syntax.Inst // common class repeated before the fixed leading runes
+-	skip   int          // maximum fixed runes after the leading run
+ 	full   [3][256]byte
+ 	low    [3][16]byte
+ }
+@@ -134,7 +140,7 @@
+ 	}
+ 	// When every path occupies at least six bytes, sample every
+ 	// second byte to avoid common UTF-8 leading bytes.
+-	result := startFilter{stride: stride, skip: skip, run: run}
++	result := startFilter{byteFilter: byteFilter{stride: stride}, skip: skip, run: run}
+ 	for j := range result.full {
+ 		i := (j+1)*stride - 1
+ 		result.full[j], result.low[j] = table[i], low[i]
+@@ -148,7 +154,7 @@
+ }
+ 
+ // nextStart rejects impossible three-byte prefixes without decoding runes.
+-func nextStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func nextStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) {
+ 	if len(s)-pos >= 64 {
+ 		var mask byte
+ 		pos, mask = vectorStart(s, pos, f)
+@@ -170,7 +176,7 @@
+ // literal occurs at or after the first hit. Count runes, not bytes,
+ // because a leading class may match a multibyte or malformed rune.
+ func earliestStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, int) {
+-	at, _ := nextStart(s, pos, f)
++	at, _ := nextStart(s, pos, &f.byteFilter)
+ 	if at < 0 {
+ 		return -1, 0
+ 	}
+@@ -242,7 +248,7 @@
+ func searchPaths[S string | []byte](s S, pos int, re *Regexp, f *startFilter) (int, int) {
+ 	for {
+ 		var mask byte
+-		pos, mask = nextStart(s, pos, f)
++		pos, mask = nextStart(s, pos, &f.byteFilter)
+ 		if pos < 0 {
+ 			return -1, 0
+ 		}
+diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -7,7 +7,7 @@
+ package regexp
+ 
+ // vectorStart leaves the entire input to the scalar search without SIMD support.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) { return pos, 0 }
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) { return pos, 0 }
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -13,7 +13,7 @@
+ 
+ // portableStart filters several starts using only the low nibbles. The full
+ // masks retain only the branches whose sampled bytes survive.
+-func portableStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func portableStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) {
+ 	var zero simd.Uint8s
+ 	w := zero.Len()
+ 	if simd.Emulated() || w > 64 {
+diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
+--- a/src/regexp/starts_simd_amd64.go
++++ b/src/regexp/starts_simd_amd64.go
+@@ -22,7 +22,7 @@
+ 
+ // vectorStart uses lane-local shuffles because each index is a nibble.
+ // The complete byte tables still decide which candidates can proceed.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) {
+ 	if !archsimd.X86.AVX2() {
+ 		return portableStart(s, pos, f)
+ 	}
+@@ -65,7 +65,7 @@
+ 
+ // narrowStart uses a single 128-bit lookup per column for string
+ // inputs. The original 32-byte path is retained for byte slices.
+-func narrowStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func narrowStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) {
+ 	a := archsimd.LoadUint8x16(f.low[0][:])
+ 	b := archsimd.LoadUint8x16(f.low[1][:])
+ 	c := archsimd.LoadUint8x16(f.low[2][:])
+diff --git a/src/regexp/starts_simd_arm64.go b/src/regexp/starts_simd_arm64.go
+--- a/src/regexp/starts_simd_arm64.go
++++ b/src/regexp/starts_simd_arm64.go
+@@ -13,7 +13,7 @@
+ 
+ // vectorStart filters several starts using only the low nibbles. The full
+ // masks retain only the branches whose sampled bytes survive.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) {
+ 	var zero simd.Uint8s
+ 	w := zero.Len()
+ 	if simd.Emulated() || w != 16 {
+diff --git a/src/regexp/starts_simd_generic.go b/src/regexp/starts_simd_generic.go
+--- a/src/regexp/starts_simd_generic.go
++++ b/src/regexp/starts_simd_generic.go
+@@ -7,6 +7,6 @@
+ package regexp
+ 
+ // vectorStart keeps the portable version on other targets.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *byteFilter) (int, byte) {
+ 	return portableStart(s, pos, f)
+ }
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -40,8 +40,8 @@
+ 					break
+ 				}
+ 			}
+-			got, bits := nextStart(s, pos, filter)
+-			at, b := nextStart([]byte(s), pos, filter)
++			got, bits := nextStart(s, pos, &filter.byteFilter)
++			at, b := nextStart([]byte(s), pos, &filter.byteFilter)
+ 			if got != want || at != want || bits != mask || b != mask {
+ 				t.Fatalf("%q at %d in %q: string=(%d,%x) bytes=(%d,%x) want=(%d,%x)", tc.expr, pos, s, got, bits, at, b, want, mask)
+ 			}

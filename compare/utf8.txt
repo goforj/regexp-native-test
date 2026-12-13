@@ -1,0 +1,9 @@
+KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA
+界|界文字|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+界文字|界|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|ZΣx
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|a�b
+a界|éx|ZΣx|😄|😃z|abc|def|ghi|jkl|mno|pqr|stu
+(界文)|((abc)界)|éx|ßy|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|界(?i:x)
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|(?i:x)界

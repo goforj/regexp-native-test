@@ -10,6 +10,8 @@ import (
 // the cost of compiling ordinary patterns and allocating a Regexp.
 func BenchmarkPrefixCost(b *testing.B) {
 	for _, tc := range []struct{ name, pattern string }{
+		{"Mixed", "KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA"},
+		{"Cities", "東京|香港|京都|上海|重庆|大阪|台北|深圳|北京|名古屋|広島"},
 		{"Asset", "GET /assets/index.html"},
 		{"Literal", `GET /assets/index\.html`},
 		{"Eight", `author|build|cache|debug|error|field|group|header`},

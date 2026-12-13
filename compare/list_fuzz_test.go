@@ -123,3 +123,42 @@ func FuzzFoldedList(f *testing.F) {
 		}
 	})
 }
+
+// FuzzUTF8List forces a common prefix, a competing longer match and
+// arbitrary input bytes at both possible match boundaries.
+func FuzzUTF8List(f *testing.F) {
+	for _, s := range []string{"", "é", "\x80", "👋", "世界", "\xff\xe7\x95", "Kſ"} {
+		f.Add(s, s, false)
+		f.Add(s, s, true)
+	}
+	f.Fuzz(func(t *testing.T, word, raw string, longest bool) {
+		if len(word) > 64 || len(raw) > 512 {
+			t.Skip()
+		}
+		var b strings.Builder
+		b.WriteRune('界')
+		for _, r := range word {
+			if r != '�' {
+				b.WriteRune(r)
+			}
+		}
+		first := b.String()
+		second := first + "😃"
+		if len(raw)%2 == 1 {
+			first, second = second, first
+		}
+		expr := QuoteMeta(first) + "|" + QuoteMeta(second) + "|éx|abc|def|ghi|jkl|mno|pqr|stu|vx界|界末"
+		re := MustCompile(expr)
+		if _, ok := re.plan.(*literalList); !ok {
+			t.Fatalf("missing UTF-8 list for %q: %T", expr, re.plan)
+		}
+		re.longest = longest
+		ref := *re
+		ref.maxBitStateLen, ref.plan = 0, nil
+		s := raw + "\xe7\x95" + first + raw + second + "\xfféx界末" + raw
+		want := ref.FindAllStringIndex(s, -1)
+		if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) {
+			t.Fatalf("%q on %q, longest=%t want %v", expr, s, longest, want)
+		}
+	})
+}

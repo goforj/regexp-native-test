@@ -1,0 +1,152 @@
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -25,8 +25,16 @@
+ // the next link, the length of the remaining literal, and its bytes.
+ type literalList struct {
+ 	starts startFilter
+-	first  [utf8.RuneSelf]byte
++	first  [192]byte
+ 	words  [256]byte
++}
++
++// listIndex omits the 64 continuation bytes, which can never begin a word.
++func listIndex(c byte) byte {
++	if c >= utf8.RuneSelf {
++		return c - 64
++	}
++	return c
+ }
+ 
+ // compileList visits alternatives in the order used for leftmost-first
+@@ -38,7 +46,8 @@
+ 	}
+ 	var list literalList
+ 	list.starts.stride = 1
+-	var last, next [utf8.RuneSelf]byte
++	var last [len(list.first)]byte
++	var next [utf8.RuneSelf]byte
+ 	direct, folded, exact := true, false, false
+ 	var word [254]byte
+ 	type pending struct{ pc, width byte }
+@@ -62,10 +71,20 @@
+ 			stack[depth] = pending{byte(i.Arg), byte(width)}
+ 			depth++
+ 		case syntax.InstRune1, syntax.InstRune:
+-			if len(i.Rune) != 1 || i.Rune[0] >= utf8.RuneSelf || width == len(word) {
+-				return nil
+-			}
+-			c := byte(i.Rune[0])
++			if len(i.Rune) != 1 || width == len(word) {
++				return nil
++			}
++			r := i.Rune[0]
++			if r >= utf8.RuneSelf {
++				// RuneError also matches malformed input, which has no single encoding.
++				if i.Op != syntax.InstRune1 || folded || r == utf8.RuneError || utf8.RuneLen(r) > len(word)-width {
++					return nil
++				}
++				direct, exact = false, true
++				width += utf8.EncodeRune(word[width:], r)
++				continue
++			}
++			c := byte(r)
+ 			if i.Op == syntax.InstRune {
+ 				if syntax.Flags(i.Arg)&syntax.FoldCase == 0 || c|32 < 'a' || c|32 > 'z' {
+ 					return nil
+@@ -89,7 +108,7 @@
+ 			if width < 3 || used+width+1 > len(list.words) {
+ 				return nil
+ 			}
+-			c := word[0]
++			c := listIndex(word[0])
+ 			if last[c] == 0 {
+ 				list.first[c] = byte(used)
+ 			} else {
+@@ -140,8 +159,8 @@
+ 			return -1, 0
+ 		}
+ 		end := -1
+-		// The full first-byte table excludes non-ASCII bytes.
+-		for j := int(list.first[s[pos]]); j != 0; j = int(list.words[j]) {
++		// The filter admits only possible leading bytes.
++		for j := int(list.first[listIndex(s[pos])]); j != 0; j = int(list.words[j]) {
+ 			n := int(list.words[j+1])
+ 			if n > len(s)-pos-1 || string(s[pos+1:pos+1+n]) != string(list.words[j+2:j+2+n]) {
+ 				continue
+diff --git a/src/regexp/list_test.go b/src/regexp/list_test.go
+--- a/src/regexp/list_test.go
++++ b/src/regexp/list_test.go
+@@ -46,7 +46,7 @@
+ 			}
+ 		}
+ 	}
+-	for _, expr := range []string{nine + "|ZA", nine + "|Zy.", nine + "|Zyz$", nine + "|ZΣx", "(?i:abc)|" + nine, nine + "|(?i:Zyz)", nine + "|Zy*", nine + "|Z" + strings.Repeat("x", 218)} {
++	for _, expr := range []string{nine + "|ZA", nine + "|Zy.", nine + "|Zyz$", nine + "|Z�x", "(?i:abc)|" + nine, nine + "|(?i:Zyz)", nine + "|Zy*", nine + "|Z" + strings.Repeat("x", 218)} {
+ 		re := MustCompile(expr)
+ 		switch re.plan.(type) {
+ 		case *directList, *literalList, *foldedList:
+diff --git a/src/regexp/utf8_list_test.go b/src/regexp/utf8_list_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/utf8_list_test.go
+@@ -0,0 +1,59 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestUTF8List checks prefix priority, byte offsets, malformed input and
++// collisions between words with the same leading byte.
++func TestUTF8List(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	for _, expr := range []string{
++		"KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA",
++		"界|界文字" + rest, "界文字|界" + rest, "界文|abc|界文字" + rest,
++		"a界|éx|ZΣx|😄|😃z|\u0080x|\U0010ffff" + rest,
++		"(界文)|((abc)界)|éx|ßy" + rest,
++		"ab(?:界|😄z)|界文字" + rest,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*literalList); !ok {
++			t.Fatalf("missing UTF-8 list for %q: %T", expr, re.plan)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, n := range []int{0, 1, 15, 16, 31, 32, 62, 63, 64, 65, 127, 128, 129, 513} {
++				for _, tail := range []string{"", "\xe7\x95", "\xf0\x9f\xff😄", "界文字界文", "abc界ab界ab😄z", "😃z😄ßyéx", "\x80\xff\u0080x\U0010ffff", "KſK世界文書界文字", "ZΣxa界def\xffghi", "\xc3\xffxéx"} {
++					s := strings.Repeat("!", n) + tail
++					want := ref.FindAllStringIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
++						t.Fatalf("%q longest=%t n=%d tail=%q want %v", expr, longest, n, tail, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestUTF8ListLimits keeps malformed encodings, case folding and oversized
++// expansions out of exact byte comparison.
++func TestUTF8ListLimits(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	for _, expr := range []string{"�xy", "a�b", "(?i:Σxy)", "(?i:x)界", "界(?i:x)", "界(?i:Σ)", "é", strings.Repeat("😄", 64), strings.Repeat("界", 74)} {
++		re := MustCompile(expr + rest)
++		switch re.plan.(type) {
++		case *directList, *literalList, *foldedList:
++			t.Fatalf("unexpected exact plan for %q", expr)
++		}
++		if expr == "�xy" && !re.MatchString("\xffxy") {
++			t.Fatal("lost malformed input match")
++		}
++	}
++}

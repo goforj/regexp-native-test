@@ -88,6 +88,27 @@ cases.extend([
     ('capture-empty','(?:()|a)*b','aaab baab '*512),
     ('capture-overlap','((a?)*)*b','aaaaX'*128+'b'),
 ])
+mixed='KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA'
+cities='東京|香港|京都|上海|重庆|大阪|台北|深圳|北京|名古屋|広島'
+icons='😃a|😄b|😅c|😆a|😇b|😀c|😎a|🙃b|🙈c|🌍a|🌙b'
+tail='|abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA'
+cases.extend([
+    ('utf8-ascii',mixed,'read this short excerpt from a book. '*32768),
+    ('utf8-miss',mixed,'文書資料，語言文字。'*8192),
+    ('utf8-rare',mixed,'文書資料，語言文字。'*8192+'界文字'),
+    ('utf8-dense',mixed,'KſKghi界文字jkl'*2048),
+    ('utf8-short',mixed,'世界文書界文字'),
+    ('utf8-prefix','界|界文字'+tail,'世界文字'*4096),
+    ('utf8-long','界文字|界'+tail,'世界文字'*4096),
+    ('utf8-two','éx|ßy'+tail,'ézüssáçéy ßz '*4096+'ßy'),
+    ('utf8-inner','ab界|éx'+tail,'ab思ab草abc abb '*4096),
+    ('utf8-cities',cities,'京都大阪 東京 香港，大阪と東京 '*2048),
+    ('utf8-cities-miss',cities,'東北都市'*8192),
+    ('utf8-four',icons,'🌊🙉🙈c😏😆a🌍a💡 '*2048),
+    ('utf8-fold','(?i:Σxy)'+tail,'σXY Σxy '*2048),
+    ('utf8-replacement','a�b'+tail,'axb a�b '*1024),
+    ('utf8-too-large','界'*75+tail,'界'*64+'yzA'),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):
