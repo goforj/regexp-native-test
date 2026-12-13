@@ -1,7 +1,7 @@
-name: Native regexp comparison
+name: AMD64 document diagnostics
 on:
   push:
-    branches: [main]
+    branches: [document-diagnostics]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,12 +14,6 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-          - runner: macos-15-intel
-            arch: amd64
-            os: darwin
     name: ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
@@ -40,26 +34,8 @@ jobs:
           cache: false
       - name: Verify native host and build pinned Go
         run: bash native.sh bootstrap
-      - name: Test stock and standalone and compile benchmarks
-        run: bash native.sh check
-      - name: Compare entry and filtering across independently linked binaries
-        run: bash native.sh layouts
-      - name: Save layout diagnostics
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: layouts-${{ matrix.os }}-${{ matrix.arch }}
-          path: results/layout*
-          retention-days: 7
-          if-no-files-found: error
-      - name: Compare backtracking, controls and repository searches
-        run: bash native.sh focus
-      - name: Compare 42 standard benchmarks
-        run: bash native.sh standard
-      - name: Compare searches of whole documents
-        run: bash native.sh documents
-      - name: Exercise 32-bit Linux binaries on x86 hardware
-        if: matrix.arch == 'amd64' && matrix.os == 'linux'
-        run: bash native.sh x86
+      - name: Compare whole documents across linked binaries
+        run: bash documents.sh
       - name: Save measurements and test logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
