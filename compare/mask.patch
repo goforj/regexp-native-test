@@ -1,0 +1,45 @@
+diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
+--- a/src/regexp/starts_simd_amd64.go
++++ b/src/regexp/starts_simd_amd64.go
+@@ -7,6 +7,7 @@
+ package regexp
+ 
+ import (
++	"math/bits"
+ 	"simd/archsimd"
+ 	"unicode/utf8"
+ )
+@@ -46,10 +47,12 @@
+ 		third := c.LookupModOrZeroGrouped(z.And(low).BitsToInt8())
+ 		hits := first.And(second).And(third)
+ 		if !hits.IsZero() {
+-			var mask [32]byte
+-			hits.Store(mask[:])
+-			for k, bits := range mask {
+-				if bits == 0 || !utf8.RuneStart(s[pos+k]) {
++			// Visit nonzero lanes in input order, including lanes whose
++			// only surviving branch occupies a low bit.
++			lanes := ^hits.Equal(archsimd.Uint8x32{}).ToBits()
++			for ; lanes != 0; lanes &= lanes - 1 {
++				k := bits.TrailingZeros32(lanes)
++				if !utf8.RuneStart(s[pos+k]) {
+ 					continue
+ 				}
+ 				at := pos + k + step - 1
+@@ -87,10 +90,12 @@
+ 		third := c.LookupModOrZero(z.And(low).BitsToInt8())
+ 		hits := first.And(second).And(third)
+ 		if !hits.IsZero() {
+-			var mask [16]byte
+-			hits.Store(mask[:])
+-			for k, bits := range mask {
+-				if bits == 0 || !utf8.RuneStart(s[pos+k]) {
++			// Visit nonzero lanes in input order, including lanes whose
++			// only surviving branch occupies a low bit.
++			lanes := ^hits.Equal(archsimd.Uint8x16{}).ToBits()
++			for ; lanes != 0; lanes &= lanes - 1 {
++				k := bits.TrailingZeros16(lanes)
++				if !utf8.RuneStart(s[pos+k]) {
+ 					continue
+ 				}
+ 				at := pos + k + step - 1

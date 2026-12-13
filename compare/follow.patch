@@ -1,0 +1,557 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -122,13 +122,17 @@
+ 	return true
+ }
+ 
+-// push pushes (pc, pos, arg) onto the job stack if it should be
+-// visited.
+-func (b *bitState) push(re *Regexp, pc uint32, pos int, arg bool) {
+-	// Only check shouldVisit when arg is false.
+-	// When arg is true, we are continuing a previous visit.
+-	if re.prog.Inst[pc].Op != syntax.InstFail && (arg || b.shouldVisit(pc, pos)) {
+-		b.jobs = append(b.jobs, job{pc: pc, arg: arg, pos: pos})
++// resume saves the second arm of an alternation or a capture restore.
++// The interpreter has already visited this instruction. The saved
++// position for a capture may be a previous value, including -1.
++func (b *bitState) resume(pc uint32, pos int) {
++	b.jobs = append(b.jobs, job{pc: pc, arg: true, pos: pos})
++}
++
++// push saves a new state only if it can still lead to a match.
++func (b *bitState) push(re *Regexp, pc uint32, pos int) {
++	if re.prog.Inst[pc].Op != syntax.InstFail && b.shouldVisit(pc, pos) {
++		b.jobs = append(b.jobs, job{pc: pc, pos: pos})
+ 	}
+ }
+ 
+@@ -191,21 +195,15 @@
+ 		case syntax.InstFail:
+ 			panic("unexpected InstFail")
+ 		case syntax.InstAlt:
+-			// Cannot just
+-			//   b.push(inst.Out, pos, false)
+-			//   b.push(inst.Arg, pos, false)
+-			// If during the processing of inst.Out, we encounter
+-			// inst.Arg via another path, we want to process it then.
+-			// Pushing it here will inhibit that. Instead, re-push
+-			// inst with arg==true as a reminder to push inst.Arg out
+-			// later.
++			// Defer the second arm without marking it visited. The
++			// first arm may reach it first, at higher priority.
+ 			if arg {
+ 				// Finished inst.Out; try inst.Arg.
+ 				arg = false
+ 				pc = inst.Arg
+ 				break
+ 			}
+-			b.push(re, pc, pos, true)
++			b.resume(pc, pos)
+ 			pc = inst.Out
+ 
+ 		case syntax.InstAltMatch:
+@@ -213,12 +211,12 @@
+ 			switch re.prog.Inst[inst.Out].Op {
+ 			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+ 				// inst.Arg is the match.
+-				b.push(re, inst.Arg, pos, false)
++				b.push(re, inst.Arg, pos)
+ 				pc = inst.Arg
+ 				pos = b.end
+ 			default:
+ 				// inst.Out is the match - non-greedy
+-				b.push(re, inst.Out, b.end, false)
++				b.push(re, inst.Out, b.end)
+ 				pc = inst.Out
+ 			}
+ 
+@@ -255,16 +253,17 @@
+ 			pc = inst.Out
+ 
+ 		case syntax.InstCapture:
++			// Only a requested slot can have a pending restore.
++			if inst.Arg >= uint32(len(b.cap)) {
++				pc = inst.Out
++				break
++			}
+ 			if arg {
+-				// Finished inst.Out; restore the old value.
+ 				b.cap[inst.Arg] = pos
+ 				goto Next
+ 			}
+-			if inst.Arg < uint32(len(b.cap)) {
+-				// Restore this slot if the continuation fails.
+-				b.push(re, pc, b.cap[inst.Arg], true)
+-				b.cap[inst.Arg] = pos
+-			}
++			b.resume(pc, b.cap[inst.Arg])
++			b.cap[inst.Arg] = pos
+ 			pc = inst.Out
+ 
+ 		case syntax.InstEmptyWidth:
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -717,6 +717,24 @@
+ 				pos = start
+ 				goto General
+ 			}
++		case *directList:
++			if b != nil {
++				start, end = searchDirectList(b, pos, re.prog, p)
++			} else {
++				start, end = searchDirectList(s, pos, re.prog, p)
++			}
++		case *foldedList:
++			if b != nil {
++				start, end = searchFoldedList(b, pos, re.longest, p)
++			} else {
++				start, end = searchFoldedList(s, pos, re.longest, p)
++			}
++		case *literalList:
++			if b != nil {
++				start, end = searchList(b, pos, re.longest, p)
++			} else {
++				start, end = searchList(s, pos, re.longest, p)
++			}
+ 		case *startFilter:
+ 			if p.paths[0][0] == 0 {
+ 				goto General
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/list.go
+@@ -0,0 +1,260 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode"
++	"unicode/utf8"
++)
++
++// directList uses the instruction after the first byte when only one
++// straight-line path can match that byte.
++type directList struct {
++	starts startFilter
++	next   [utf8.RuneSelf]byte
++}
++
++// foldedList holds lowercase ASCII words. Their matches can have a
++// different width when a fold cycle includes a non-ASCII rune.
++type foldedList literalList
++
++// literalList groups words by first byte. A nonzero index points to
++// the next link, the length of the remaining literal, and its bytes.
++type literalList struct {
++	starts startFilter
++	first  [utf8.RuneSelf]byte
++	words  [256]byte
++}
++
++// compileList visits alternatives in the order used for leftmost-first
++// matching. Factoring can hide a branch in the middle of a literal.
++// Bound both the program walk and the expanded words before using the plan.
++func compileList(p *syntax.Prog) any {
++	if len(p.Inst) > 256 {
++		return nil
++	}
++	var list literalList
++	list.starts.stride = 1
++	var last, next [utf8.RuneSelf]byte
++	direct, folded, exact := true, false, false
++	var word [254]byte
++	type pending struct{ pc, width byte }
++	var stack [64]pending
++	depth, width, used := 0, 0, 1
++	mask := byte(1)
++	pc := uint32(p.Start)
++	for steps := 0; steps < 512; steps++ {
++		i := &p.Inst[pc]
++		pc = i.Out
++		switch i.Op {
++		case syntax.InstNop, syntax.InstCapture:
++			direct = false
++		case syntax.InstAlt:
++			if width != 0 {
++				direct = false
++			}
++			if depth == len(stack) {
++				return nil
++			}
++			stack[depth] = pending{byte(i.Arg), byte(width)}
++			depth++
++		case syntax.InstRune1, syntax.InstRune:
++			if len(i.Rune) != 1 || i.Rune[0] >= utf8.RuneSelf || width == len(word) {
++				return nil
++			}
++			c := byte(i.Rune[0])
++			if i.Op == syntax.InstRune {
++				if syntax.Flags(i.Arg)&syntax.FoldCase == 0 || c|32 < 'a' || c|32 > 'z' {
++					return nil
++				}
++				folded = true
++				c |= 32
++			} else if 'a' <= c|32 && c|32 <= 'z' {
++				exact = true
++			}
++			// A folded list must treat every letter alike. Digits and
++			// punctuation have no case and can use either representation.
++			if exact && folded {
++				return nil
++			}
++			if width == 0 {
++				next[c] = byte(i.Out)
++			}
++			word[width] = c
++			width++
++		case syntax.InstMatch:
++			if width < 3 || used+width+1 > len(list.words) {
++				return nil
++			}
++			c := word[0]
++			if last[c] == 0 {
++				list.first[c] = byte(used)
++			} else {
++				direct = false
++				list.words[last[c]] = byte(used)
++			}
++			last[c] = byte(used)
++			list.words[used+1] = byte(width - 1)
++			copy(list.words[used+2:], word[1:width])
++			used += width + 1
++			// Sharing a bit only admits extra candidates. The ordered
++			// comparison below still decides which word matched.
++			if folded {
++				list.addFoldedStart(word[:3], 0, mask)
++			} else {
++				for k, b := range word[:3] {
++					list.starts.full[k][b] |= mask
++					list.starts.low[k][b&15] |= mask
++				}
++			}
++			mask = mask<<1 | mask>>7
++			if depth == 0 {
++				if folded {
++					result := foldedList(list)
++					return &result
++				}
++				if direct {
++					return &directList{starts: list.starts, next: next}
++				}
++				result := list
++				return &result
++			}
++			depth--
++			pc, width = uint32(stack[depth].pc), int(stack[depth].width)
++		default:
++			return nil
++		}
++	}
++	return nil
++}
++
++// searchList verifies only words with the candidate's initial byte.
++// The first complete word wins unless longest mode requires all of them.
++func searchList[S string | []byte](s S, pos int, longest bool, list *literalList) (int, int) {
++	for {
++		pos, _ = nextStart(s, pos, &list.starts)
++		if pos < 0 {
++			return -1, 0
++		}
++		end := -1
++		// The full first-byte table excludes non-ASCII bytes.
++		for j := int(list.first[s[pos]]); j != 0; j = int(list.words[j]) {
++			n := int(list.words[j+1])
++			if n > len(s)-pos-1 || string(s[pos+1:pos+1+n]) != string(list.words[j+2:j+2+n]) {
++				continue
++			}
++			end = max(end, pos+1+n)
++			if !longest {
++				break
++			}
++		}
++		if end >= 0 {
++			return pos, end
++		}
++		pos++
++	}
++}
++
++// searchDirectList verifies the entire remainder of the only possible word.
++// A failed check leaves even the next byte eligible for an overlapping hit.
++func searchDirectList[S string | []byte](s S, pos int, p *syntax.Prog, list *directList) (int, int) {
++	for {
++		pos, _ = nextStart(s, pos, &list.starts)
++		if pos < 0 {
++			return -1, 0
++		}
++		// The full first-byte table excludes non-ASCII bytes.
++		i := &p.Inst[list.next[s[pos]]]
++		at := pos + 1
++		for at < len(s) && i.Op == syntax.InstRune1 && s[at] == byte(i.Rune[0]) {
++			i = &p.Inst[i.Out]
++			at++
++		}
++		if i.Op == syntax.InstMatch {
++			return pos, at
++		}
++		pos++
++	}
++}
++
++// addFoldedStart includes all byte offsets of the first three folded
++// runes. A multibyte spelling can shift a later rune to another column.
++func (list *literalList) addFoldedStart(word []byte, col int, mask byte) {
++	first := rune(word[0])
++	for r := first; ; {
++		var buf [utf8.UTFMax]byte
++		width := utf8.EncodeRune(buf[:], r)
++		for k, b := range buf[:min(width, 3-col)] {
++			list.starts.full[col+k][b] |= mask
++			list.starts.low[col+k][b&15] |= mask
++		}
++		if col+width < 3 {
++			list.addFoldedStart(word[1:], col+width, mask)
++		}
++		r = unicode.SimpleFold(r)
++		if r == first {
++			return
++		}
++	}
++}
++
++// foldedByte returns the canonical ASCII byte for an input rune.
++// A non-ASCII cycle without an ASCII member cannot match this list.
++func foldedByte[S string | []byte](s S, at int) (byte, int) {
++	c := s[at]
++	if c < utf8.RuneSelf {
++		if 'A' <= c && c <= 'Z' {
++			c += 'a' - 'A'
++		}
++		return c, 1
++	}
++	r, w := utf8.DecodeRuneInString(string(s[at : at+min(utf8.UTFMax, len(s)-at)]))
++	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
++		if f < utf8.RuneSelf {
++			return byte(f) | 32, w
++		}
++	}
++	return utf8.RuneSelf, w
++}
++
++// searchFoldedList checks every surviving word against folded input
++// runes. Keep byte offsets even when the matched spelling is longer.
++func searchFoldedList[S string | []byte](s S, pos int, longest bool, list *foldedList) (int, int) {
++	for {
++		pos, _ = nextStart(s, pos, &list.starts)
++		if pos < 0 {
++			return -1, 0
++		}
++		c, width := foldedByte(s, pos)
++		if c >= utf8.RuneSelf {
++			pos += width
++			continue
++		}
++		end := -1
++	next:
++		for j := int(list.first[c]); j != 0; j = int(list.words[j]) {
++			at := pos + width
++			for _, want := range list.words[j+2 : j+2+int(list.words[j+1])] {
++				if at >= len(s) {
++					continue next
++				}
++				got, w := foldedByte(s, at)
++				if got != want {
++					continue next
++				}
++				at += w
++			}
++			end = max(end, at)
++			if !longest {
++				break
++			}
++		}
++		if end >= 0 {
++			return pos, end
++		}
++		pos += width
++	}
++}
+diff --git a/src/regexp/list_test.go b/src/regexp/list_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/list_test.go
+@@ -0,0 +1,150 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestLiteralList checks false starts assembled from two different words,
++// overlapping matches, and the final byte of both scalar and vector tails.
++func TestLiteralList(t *testing.T) {
++	const nine = `abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA`
++	const words = `author|build|cache|debug|error|field|group|header|index|join|key|load`
++	const hard = `ABCD|CDEF|EFGH|GHIJ|IJKL|KLMN|MNOP|OPQR|QRST|STUV|UVWX|WXYZ`
++	re := MustCompile(nine)
++	list, ok := re.plan.(*directList)
++	if !ok {
++		t.Fatal("no list")
++	}
++	if pos, _ := nextStart("azc", 0, &list.starts); pos != 0 || re.MatchString("azc") {
++		t.Fatal("expected a rejected collision")
++	}
++	for _, expr := range []string{nine, nine + "|apple", nine + "|(Zyz)", words, words + "|merge|node|output|parser|query", hard, nine + `|B\x00C`, nine + `|B` + strings.Repeat("!", 217)} {
++		re := MustCompile(expr)
++		switch re.plan.(type) {
++		case *directList, *literalList:
++		default:
++			t.Fatalf("no literal list for %s", expr)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, n := range []int{0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 2048} {
++				for _, tail := range []string{"", "ab", "azcyzA", "abcd", "andindex", "author", "autho", "xxquery", "WXYZ", "ab\xff世界abc", "B\x00C", "B" + strings.Repeat("!", 217)} {
++					s := strings.Repeat("!", n) + tail
++					want := ref.FindAllStringIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.MatchReader(strings.NewReader(s)) != (len(want) > 0) {
++						t.Fatalf("expr=%s n=%d tail=%q want %v", expr, n, tail, want)
++					}
++				}
++			}
++		}
++	}
++	for _, expr := range []string{nine + "|ZA", nine + "|Zy.", nine + "|Zyz$", nine + "|ZΣx", "(?i:abc)|" + nine, nine + "|(?i:Zyz)", nine + "|Zy*", nine + "|Z" + strings.Repeat("x", 218)} {
++		re := MustCompile(expr)
++		switch re.plan.(type) {
++		case *directList, *literalList, *foldedList:
++			t.Fatalf("unexpected list for %s with %d instructions", expr, len(re.prog.Inst))
++		}
++	}
++}
++
++// TestOrderedList checks both orders of a prefix pair, alternatives that the
++// parser factors together, and a matching arm after an earlier failure.
++func TestOrderedList(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	const keywords = "break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var"
++	for _, expr := range []string{
++		"abc|abcdef" + rest, "abcdef|abc" + rest,
++		"abc" + rest + "|abcdef", "abcdef" + rest + "|abc",
++		"abcd|abcefg" + rest, "abcd|abef|abcdxy" + rest,
++		"(abc)" + rest + "|(abcdef)", "abcde|bcx|cxj" + rest, keywords,
++	} {
++		re := MustCompile(expr)
++		switch re.plan.(type) {
++		case *directList, *literalList:
++		default:
++			t.Fatalf("missing list for %q", expr)
++		}
++		ref := *re
++		ref.maxBitStateLen, ref.plan = 0, nil
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, s := range []string{"", "abc", "ab", "abefabcdxy", "abcefg", "abcxj", "abcd", "zzabcdefabc", "continuecaseconst", "structure return", "\xffabcdefぇ\x80abc", strings.Repeat("ab!", 709) + "abcdef"} {
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) || re.MatchString(s) != (len(want) > 0) {
++					t.Fatalf("%q longest=%t on %.20q, want %v", expr, longest, s, want)
++				}
++			}
++		}
++	}
++}
++
++// TestListLimits makes a small program expand beyond the packed word table.
++// Optional loops and very deep choices must stay on the ordinary path.
++func TestListLimits(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	for _, expr := range []string{
++		"abc(?:de|fg){6}" + rest,
++		"abc(?:xy)*" + rest,
++		"abc(?:xy)?" + strings.Repeat("x", 125) + rest,
++		"abc" + strings.Repeat("(?:x|)", 68) + rest,
++	} {
++		re := MustCompile(expr)
++		switch re.plan.(type) {
++		case *directList, *literalList, *foldedList:
++			t.Fatalf("unexpected list for %s", expr)
++		}
++	}
++}
++
++// TestListDispatch checks that repeated initials and internal choices
++// cannot use the single instruction pointer of a straight-line list.
++func TestListDispatch(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	for _, expr := range []string{"abc" + rest, "abcde|bcx|cxj" + rest} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*directList); !ok {
++			t.Fatalf("missing direct plan for %q", expr)
++		}
++	}
++	for _, expr := range []string{"abc" + rest + "|apple", "abc|abcdef" + rest, "(abc)" + rest} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*literalList); !ok {
++			t.Fatalf("missing ordered plan for %q", expr)
++		}
++	}
++}
++
++// TestFoldedList checks variable-width fold cycles in every sampled
++// column and in the tail, plus invalid encodings near vector boundaries.
++func TestFoldedList(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yza|bcd"
++	const keywords = "break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var"
++	for _, body := range []string{"key|ask|ark|sky|skid|mask|aks|aKsX|kss|sss|kks|!k!" + rest, "(key)|keys" + rest, "keys|key" + rest, "123|k12|!@#" + rest, keywords} {
++		re := MustCompile("(?i:" + body + ")")
++		if _, ok := re.plan.(*foldedList); !ok {
++			t.Fatalf("missing folded plan for %q", body)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, n := range []int{0, 1, 14, 15, 16, 31, 32, 63, 64, 65, 127, 1024} {
++				for _, tail := range []string{"", "123", "k12!@#", "KEysKeyſ", "aſKAKſXarK", "maſK", "ſKy", "Kſſ", "ſſſ", "KKſ", "\xffſKi\xc5", "\xe2\x84\xffKEY", "ÄſTUSſx", "Key", "ſTRUCT breaK", "ſelectCONtinue", "sK", "\xc5\x80tuÅEY"} {
++					s := strings.Repeat("!", n) + tail
++					want := ref.FindAllStringIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || re.MatchString(s) != (len(want) > 0) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
++						t.Fatalf("%q longest=%t at %d on %q, want %v", body, longest, n, tail, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1476,6 +1476,13 @@
+ 		re.plan = f
+ 		return
+ 	}
++	// The ordinary three-byte filter assigns one bit per path.
++	if original.Op == syntax.OpAlternate && len(original.Sub) > 8 && re.minInputLen >= 3 {
++		if list := compileList(p); list != nil {
++			re.plan = list
++			return
++		}
++	}
+ 	op := p.Inst[p.Start].Op
+ 	if re.minInputLen >= 3 && (op == syntax.InstAlt || op == syntax.InstCapture || op == syntax.InstRuneAny || op == syntax.InstRuneAnyNotNL || op == syntax.InstEmptyWidth || (op == syntax.InstRune && len(p.Inst[p.Start].Rune) == 1)) {
+ 		if starts := compileStarts(p); starts != nil {

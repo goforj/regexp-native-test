@@ -1,0 +1,166 @@
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -112,6 +112,7 @@
+ 			}
+ 			mask = mask<<1 | mask>>7
+ 			if depth == 0 {
++				list.starts.setHigh()
+ 				if folded {
+ 					result := foldedList(list)
+ 					return &result
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -20,6 +20,7 @@
+ 	run    *syntax.Inst // common class repeated before the fixed leading runes
+ 	skip   int          // maximum fixed runes after the leading run
+ 	full   [3][256]byte
++	high   [16]byte
+ 	low    [3][16]byte
+ }
+ 
+@@ -144,7 +145,16 @@
+ 	if direct && skip == 0 && linearPaths(p, &branches) {
+ 		result.paths = branches
+ 	}
++	result.setHigh()
+ 	return &result
++}
++
++// setHigh derives a necessary condition from the complete first column.
++// A shared bit can admit extra starts, which the full tables check.
++func (f *startFilter) setHigh() {
++	for i, mask := range &f.full[0] {
++		f.high[i>>4] |= mask
++	}
+ }
+ 
+ // nextStart rejects impossible three-byte prefixes without decoding runes.
+diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
+--- a/src/regexp/starts_simd_amd64.go
++++ b/src/regexp/starts_simd_amd64.go
+@@ -33,6 +33,7 @@
+ 	a := duplicateStartTable(&f.low[0])
+ 	b := duplicateStartTable(&f.low[1])
+ 	c := duplicateStartTable(&f.low[2])
++	hi := duplicateStartTable(&f.high)
+ 	low := archsimd.BroadcastUint8x32(15)
+ 	step := f.stride
+ 	for pos <= len(s)-32-5 {
+@@ -42,7 +43,9 @@
+ 		y := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+ 		i += step
+ 		z := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+-		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8())
++		// Mask after shifting to discard bits from adjacent bytes.
++		upper := x.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(low)
++		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8()).And(hi.LookupModOrZeroGrouped(upper.BitsToInt8()))
+ 		second := b.LookupModOrZeroGrouped(y.And(low).BitsToInt8())
+ 		third := c.LookupModOrZeroGrouped(z.And(low).BitsToInt8())
+ 		hits := first.And(second).And(third)
+@@ -72,6 +75,7 @@
+ 	a := archsimd.LoadUint8x16(f.low[0][:])
+ 	b := archsimd.LoadUint8x16(f.low[1][:])
+ 	c := archsimd.LoadUint8x16(f.low[2][:])
++	hi := archsimd.LoadUint8x16(f.high[:])
+ 	low := archsimd.BroadcastUint8x16(15)
+ 	step := f.stride
+ 	var buf [16]byte
+@@ -85,7 +89,9 @@
+ 		i += step
+ 		copy(buf[:], s[i:i+16])
+ 		z := archsimd.LoadUint8x16(buf[:])
+-		first := a.LookupModOrZero(x.And(low).BitsToInt8())
++		// Mask after shifting to discard bits from adjacent bytes.
++		upper := x.AsUint16x8().ShiftAllRight(4).AsUint8x16().And(low)
++		first := a.LookupModOrZero(x.And(low).BitsToInt8()).And(hi.LookupModOrZero(upper.BitsToInt8()))
+ 		second := b.LookupModOrZero(y.And(low).BitsToInt8())
+ 		third := c.LookupModOrZero(z.And(low).BitsToInt8())
+ 		hits := first.And(second).And(third)
+diff --git a/src/regexp/starts_simd_arm64.go b/src/regexp/starts_simd_arm64.go
+--- a/src/regexp/starts_simd_arm64.go
++++ b/src/regexp/starts_simd_arm64.go
+@@ -11,7 +11,7 @@
+ 	"unicode/utf8"
+ )
+ 
+-// vectorStart filters several starts using only the low nibbles. The full
++// vectorStart checks both nibbles of the first sampled byte. The full
+ // masks retain only the branches whose sampled bytes survive.
+ func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
+ 	var zero simd.Uint8s
+@@ -22,6 +22,7 @@
+ 	a, _ := simd.LoadUint8sPart(f.low[0][:])
+ 	b, _ := simd.LoadUint8sPart(f.low[1][:])
+ 	c, _ := simd.LoadUint8sPart(f.low[2][:])
++	hi, _ := simd.LoadUint8sPart(f.high[:])
+ 	low := simd.BroadcastUint8s(15)
+ 	step := f.stride
+ 	// Form all three columns from a single load. A lookup beyond the
+@@ -32,8 +33,12 @@
+ 	for pos <= len(s)-w-5 {
+ 		start := pos + step - 1
+ 		copy(buf[:w], s[start:start+w])
+-		x := simd.LoadUint8s(buf[:]).And(low)
+-		bits := a.LookupOrZero(x).And(b.LookupOrZero(x).LookupOrZero(one)).And(c.LookupOrZero(x).LookupOrZero(two))
++		v := simd.LoadUint8s(buf[:])
++		x := v.And(low)
++		// Mask after shifting to discard bits from adjacent bytes.
++		upper := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
++		first := a.LookupOrZero(x).And(hi.LookupOrZero(upper))
++		bits := first.And(b.LookupOrZero(x).LookupOrZero(one)).And(c.LookupOrZero(x).LookupOrZero(two))
+ 		hits := bits.NotEqual(zero)
+ 		if !hits.Any() {
+ 			pos += w - 2*step
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -48,7 +48,7 @@
+ 		}
+ 		for _, hit := range tc.hits {
+ 			for n := 0; n <= 160; n++ {
+-				for _, pad := range []string{"!", "\x80", "qrs", "\xff\xc2"} {
++				for _, pad := range []string{"!", "\x80", "qrs", "Abc", "aBC", "QRS", "\xff\xc2"} {
+ 					s := strings.Repeat(pad, n) + hit + strings.Repeat("!", 80)
+ 					check(s, 0)
+ 					check(s[:len(s)-80], 0)
+@@ -69,3 +69,38 @@
+ 		}
+ 	}
+ }
++
++// TestVectorLaneOrder exercises all eight path bits in every lane. A
++// low-nibble collision and a bad final byte must not hide a later hit.
++func TestVectorLaneOrder(t *testing.T) {
++	for _, stride := range []int{1, 2} {
++		for bit := range 8 {
++			f := startFilter{stride: stride}
++			want := byte(1 << bit)
++			for j, c := range []byte("Abc") {
++				f.full[j][c], f.low[j][c&15] = want, want
++			}
++			f.setHigh()
++			for lane := range 64 {
++				s := []byte(strings.Repeat("!", 128))
++				for pos := lane; pos >= 0; pos -= 3 * stride {
++					for j, c := range []byte("Abc") {
++						s[pos+(j+1)*stride-1] = c
++					}
++					if pos < lane {
++						if (lane-pos)%(6*stride) == 0 {
++							s[pos+stride-1] = 'a'
++						} else {
++							s[pos+3*stride-1] = 's'
++						}
++					}
++				}
++				i, m := nextStart(s, 0, &f)
++				k, n := nextStart(string(s), 0, &f)
++				if i != lane || k != lane || m != want || n != want {
++					t.Fatalf("stride %d lane %d mask %x: bytes=(%d,%x) string=(%d,%x)", stride, lane, want, i, m, k, n)
++				}
++			}
++		}
++	}
++}
