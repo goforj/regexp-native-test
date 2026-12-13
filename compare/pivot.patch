@@ -1,0 +1,54 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -28,21 +28,22 @@
+ 	}
+ 	end := len(s) - len(lit) + 1
+ 	near := false
++	offset := 0
+ 	for pos := 0; pos < end; {
+ 		var delta int
+ 		switch v := any(s).(type) {
+ 		case string:
+-			delta = strings.IndexByte(v[pos:end], lit[0])
++			delta = strings.IndexByte(v[pos+offset:end+offset], lit[offset])
+ 		case []byte:
+-			delta = bytes.IndexByte(v[pos:end], lit[0])
++			delta = bytes.IndexByte(v[pos+offset:end+offset], lit[offset])
+ 		}
+ 		if delta < 0 {
+ 			return -1
+ 		}
+ 		pos += delta
+-		// Most isolated occurrences fail on the next byte. Avoid a
+-		// full comparison until both leading bytes are present.
+-		if s[pos+1] == lit[1] && string(s[pos:pos+len(lit)]) == lit {
++		// Most isolated occurrences fail on another byte. Avoid a
++		// full comparison when a cheap second check suffices.
++		if s[pos+1] == lit[1] && s[pos] == lit[0] && string(s[pos:pos+len(lit)]) == lit {
+ 			return pos
+ 		}
+ 		pos++
+@@ -52,6 +53,14 @@
+ 		}
+ 		if !near || pos == end {
+ 			near = true
++			continue
++		}
++
++		// A frequent leading byte may hide a rare final byte.
++		// The offset moves the search window, not its candidate starts.
++		if offset == 0 && lit[0] != lit[len(lit)-1] {
++			offset = len(lit) - 1
++			near = false
+ 			continue
+ 		}
+ 
+@@ -68,6 +77,7 @@
+ 			return pos + delta
+ 		}
+ 		pos = next
++		offset = 0
+ 	}
+ 	return -1
+ }

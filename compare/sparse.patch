@@ -1,0 +1,101 @@
+diff --git a/src/regexp/density_test.go b/src/regexp/density_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/density_test.go
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestFactoredPrefix compares both branch orders with ordinary matching,
++// including invalid bytes and inputs that exhaust the verification budget.
++func TestFactoredPrefix(t *testing.T) {
++	for _, expr := range []string{`cat|cow`, `c(?:ow|at)`, `Sherlock|Street`, `a(?:bd|cc)`, `x(?:β.|a+z)`, `c(?:a.*z|ow)`} {
++		re := MustCompile(expr)
++		p, ok := re.plan.(*prefixProbe)
++		if !ok || len(p.literal) != 1 {
++			t.Fatalf("missing probe for %s", expr)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, s := range []string{"", "cowcat", "aabdacc", "\xffccatStreetSherlock", "xβ\xffxaaz", "cazcow", strings.Repeat("c", 512) + "cow", "ca" + strings.Repeat("b", 1024) + "cow", strings.Repeat("S", 65536) + "Street"} {
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) {
++					t.Fatalf("%s longest=%t on %.16q, want %v", expr, longest, s, want)
++				}
++			}
++		}
++	}
++	for _, expr := range []string{`x.`, `x`, `x[ab]`, `x(?:ab|)`, `x(?:ab|[0-9])`, `x(?:[0-9]|ab)`} {
++		if p := compileProbe(MustCompile(expr)); p != nil {
++			t.Fatalf("unexpected probe for %s", expr)
++		}
++	}
++}
++
++// TestLiteralDensity checks that a change of search byte or block never
++// drops an overlapping start, including the last possible position.
++func TestLiteralDensity(t *testing.T) {
++	for _, lit := range []string{"ab", "abc", "aba", "aaaa", "aabbb", "\xffb\x00", "界世", "abccccccccd"} {
++		for _, gap := range []int{0, 1, 31, 62, 63, 64, 65, 127, 128, 129} {
++			for _, size := range []int{126, 127, 128, 129, 2047, 2048, 2049, 4100} {
++				unit := lit[:len(lit)-1] + strings.Repeat("!", gap)
++				text := strings.Repeat(unit, size/len(unit)+1)[:size]
++				for _, s := range []string{text, text + lit, text + strings.Repeat(lit[len(lit)-1:], 129) + lit} {
++					want := strings.Index(s, lit)
++					if indexLiteral(s, lit) != want || indexLiteral([]byte(s), lit) != want {
++						t.Fatalf("literal %q gap %d size %d, want %d", lit, gap, len(s), want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -40,11 +40,13 @@
+ 			return -1
+ 		}
+ 		pos += delta
+-		if string(s[pos:pos+len(lit)]) == lit {
++		// Most isolated occurrences fail on the next byte. Avoid a
++		// full comparison until both leading bytes are present.
++		if s[pos+1] == lit[1] && string(s[pos:pos+len(lit)]) == lit {
+ 			return pos
+ 		}
+ 		pos++
+-		if delta >= 128 {
++		if delta >= 64 {
+ 			near = false
+ 			continue
+ 		}
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -47,7 +47,14 @@
+ 	}
+ Done:
+ 	if n < 2 {
+-		return nil
++		// A factored alternative such as cat|cow leaves just c in
++		// the prefix. Only try a single byte when each arm starts
++		// with another exact rune. Exclude empty arms.
++		branch := &re.prog.Inst[pc]
++		if n == 0 || len(re.prefix) != 1 || branch.Op != syntax.InstAlt ||
++			re.prog.Inst[branch.Out].Op != syntax.InstRune1 || re.prog.Inst[branch.Arg].Op != syntax.InstRune1 {
++			return nil
++		}
+ 	}
+ 	p := &prefixProbe{pc: pc}
+ 	if len(re.prefix) >= n {

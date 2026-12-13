@@ -1,0 +1,15 @@
+Sherlock|Street
+cat|cow
+a(?:bd|cc)
+x(?:β.|a+z)
+c(?:a.*z|ow)
+a(?:b|cde)
+a(?:bX|c[Xx])$
+x(?:[0-9]|ab)
+x(?:ab|[0-9])
+(a)(?:ba|cc)
+c(?:at|ow)\b
+a(?:a|b*)
+abcabc
+ZQZQZQZQZQ
+zqj
