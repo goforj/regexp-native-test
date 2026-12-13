@@ -1,7 +1,7 @@
-name: Check bounded prefix verification on native Linux runners
+name: Measure mandatory classes after a prefix on native Linux runners
 on:
   push:
-    branches: [validate-prefix-check]
+    branches: [validate-prefix-runs]
 permissions:
   contents: read
 jobs:
