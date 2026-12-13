@@ -1,0 +1,290 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+index b8e30b21..d0568126 100644
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -194,6 +194,7 @@ func (m *machine) match(i input, pos int) bool {
+ 	} else {
+ 		flag = i.context(pos)
+ 	}
++	search := m.re.searchRune >= 0 && i.canCheckPrefix()
+ 	for {
+ 		if len(runq.dense) == 0 {
+ 			if startCond&syntax.EmptyBeginText != 0 && pos != 0 {
+@@ -204,15 +205,42 @@ func (m *machine) match(i input, pos int) bool {
+ 				// Have match; finished exploring alternatives.
+ 				break
+ 			}
+-			if len(m.re.prefix) > 0 && r1 != m.re.prefixRune && i.canCheckPrefix() {
+-				// Match requires literal prefix; fast search for it.
+-				advance := i.index(m.re, pos)
+-				if advance < 0 {
+-					break
++			if search {
++				if m.re.classPC != 0 {
++					var end int
++					pos, end = m.re.classRun(i, pos)
++					if pos < 0 {
++						break
++					}
++					// All starts in the run reach the same separator. Queue
++					// the suffix from the earliest start before considering
++					// a new match immediately after the separator.
++					if len(m.matchcap) <= 2 {
++						if len(m.matchcap) != 0 {
++							m.matchcap[0] = pos
++						}
++						pos = end + 1
++						r, width = i.step(pos)
++						r1, width1 = i.step(pos + width)
++						flag = newLazyFlag(m.re.searchRune, r)
++						m.add(runq, m.p.Inst[m.re.separatorPC].Out, pos, m.matchcap, &flag, nil)
++					} else {
++						// Let the NFA record captures on both sides of the
++						// run by consuming it as one iteration of the loop.
++						r, _ = i.step(end - 1)
++						width = end - pos
++						r1, width1 = m.re.searchRune, 1
++					}
++				} else if r1 != m.re.searchRune {
++					// Match requires a literal prefix.
++					advance := i.index(m.re, pos)
++					if advance < 0 {
++						break
++					}
++					pos += advance
++					r, width = i.step(pos)
++					r1, width1 = i.step(pos + width)
+ 				}
+-				pos += advance
+-				r, width = i.step(pos)
+-				r1, width1 = i.step(pos + width)
+ 			}
+ 		}
+ 		if !m.matched {
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+index 0bddb0a7..0982b1f9 100644
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -85,12 +85,14 @@ type Regexp struct {
+ 	subexpNames    []string
+ 	prefix         string         // required prefix in unanchored matches
+ 	prefixBytes    []byte         // prefix, as a []byte
+-	prefixRune     rune           // first rune in prefix
++	searchRune     rune           // first rune of prefix, class separator, or endOfText if neither
+ 	prefixEnd      uint32         // pc for last rune in prefix
+ 	mpool          int            // pool for machines
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	separatorPC    uint8          // literal instruction after the initial class, or zero
++	classPC        uint8          // instruction for that class, or zero
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -182,6 +184,7 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 	}
+ 	regexp := &Regexp{
+ 		expr:        expr,
++		searchRune:  endOfText,
+ 		prog:        prog,
+ 		onepass:     compileOnePass(prog),
+ 		numSubexp:   maxCap,
+@@ -193,6 +196,12 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 	}
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
++		if regexp.prefix == "" {
++			regexp.classPC, regexp.separatorPC = initialClass(prog)
++			if regexp.classPC != 0 {
++				regexp.searchRune = prog.Inst[regexp.separatorPC].Rune[0]
++			}
++		}
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+@@ -201,7 +210,7 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 		// TODO(rsc): Remove this allocation by adding
+ 		// IndexString to package bytes.
+ 		regexp.prefixBytes = []byte(regexp.prefix)
+-		regexp.prefixRune, _ = utf8.DecodeRuneInString(regexp.prefix)
++		regexp.searchRune, _ = utf8.DecodeRuneInString(regexp.prefix)
+ 	}
+ 
+ 	n := len(prog.Inst)
+@@ -214,6 +223,77 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 	return regexp, nil
+ }
+ 
++// initialClass recognizes a leading ASCII class repeated one or more times
++// followed by a literal ASCII byte outside the class, as in [a-z]+@.
++// Captures do not affect which input positions can start a match.
++func initialClass(p *syntax.Prog) (uint8, uint8) {
++	pc := uint32(p.Start)
++	for p.Inst[pc].Op == syntax.InstCapture {
++		pc = p.Inst[pc].Out
++	}
++	c := &p.Inst[pc]
++	if c.Op != syntax.InstRune || len(c.Rune) < 2 || c.Rune[len(c.Rune)-1] >= utf8.RuneSelf {
++		return 0, 0
++	}
++	alt := &p.Inst[c.Out]
++	if alt.Op != syntax.InstAlt {
++		return 0, 0
++	}
++	var next uint32
++	switch pc {
++	case alt.Out:
++		next = alt.Arg
++	case alt.Arg:
++		next = alt.Out
++	default:
++		return 0, 0
++	}
++	for p.Inst[next].Op == syntax.InstCapture {
++		next = p.Inst[next].Out
++	}
++	// Keep both instruction indices in the padding of Regexp on 32-bit systems.
++	if pc > 255 || next > 255 {
++		return 0, 0
++	}
++	sep := &p.Inst[next]
++	if sep.Op != syntax.InstRune1 || sep.Rune[0] >= utf8.RuneSelf || c.MatchRune(sep.Rune[0]) {
++		return 0, 0
++	}
++	return uint8(pc), uint8(next)
++}
++
++// classRun returns the first run followed by the separator, or a negative
++// start if none exists. ASCII bytes cannot occur inside a UTF-8 sequence.
++// Each search skips the separator from the preceding search.
++func (re *Regexp) classRun(i input, pos int) (start, end int) {
++	class := &re.prog.Inst[re.classPC]
++	for {
++		n := -1
++		switch in := i.(type) {
++		case *inputString:
++			n = strings.IndexByte(in.str[pos:], byte(re.searchRune))
++		case *inputBytes:
++			n = bytes.IndexByte(in.str[pos:], byte(re.searchRune))
++		}
++		if n < 0 {
++			return -1, 0
++		}
++		end = pos + n
++		start = end
++		for start > pos {
++			r, _ := i.step(start - 1)
++			if !class.MatchRune(r) {
++				break
++			}
++			start--
++		}
++		if start < end {
++			return start, end
++		}
++		pos = end + 1
++	}
++}
++
+ // Pools of *machine for use during (*Regexp).find,
+ // split up by the size of the execution queues.
+ // matchPool[i] machines have queue size matchSize[i].
+diff --git a/src/regexp/class_test.go b/src/regexp/class_test.go
+new file mode 100644
+index 00000000..f9528c3c
+--- /dev/null
++++ b/src/regexp/class_test.go
+@@ -0,0 +1,93 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestInitialClass checks which programs guarantee a disjoint separator.
++func TestInitialClass(t *testing.T) {
++	for _, tt := range []struct {
++		expr string
++		sep  int
++	}{
++		{`[a-z]+@`, '@'}, {`(\w+?)(://)`, ':'}, {`[ab]+\x00`, 0},
++		{`(?:[a-z]+@)?`, -1}, {`a+@`, -1}, {`[a-z]+z`, -1},
++		{`[a-z]@?`, -1}, {`[a-z](xx|yy)`, -1}, {`[a-z]+(?i:x)`, -1},
++		{`[a-z]+界`, -1}, {`[a-z界]+@`, -1}, {`[a-z]+\b@`, -1},
++		{`[ab]+`, -1}, {`[a-z]+(@|:)`, -1}, {`([a-z])+@`, -1},
++		{strings.Repeat("(", 256) + "[ab]+" + strings.Repeat(")", 256) + "@", -1},
++	} {
++		re := MustCompile(tt.expr)
++		if (re.classPC != 0) != (tt.sep >= 0) || tt.sep >= 0 && int(re.searchRune) != tt.sep {
++			t.Errorf("%q got pc %d, separator %d, want %d", tt.expr, re.classPC, re.searchRune, tt.sep)
++		}
++	}
++}
++
++// TestClassRun forces the NFA so short examples exercise captures on both sides of a run.
++func TestClassRun(t *testing.T) {
++	for _, tt := range []struct{ expr, text string }{
++		{`(([ab]+)(@))(x|xx)`, "@@!aab@xxab@x"},
++		{`([ab]+?)@(?:(x)\b|xx)`, "\xffab@!界aaa@xx"},
++		{`[0-9]+\x00(.*)$`, "!\x00\x00123\x00\xff"},
++		{`[a-z]+@\B`, "ab@!xyz@abc"},
++		{`(\w+)://([^ ]+)`, "東京https://a https://b"},
++		{`[ab]+@.*Z`, "aa@aaa@!"},
++		{`[ab]+@`, "abc@@@"},
++		{`[ab]+@(x|ab@x)`, "ab@ab@x"},
++		{`[ab]+@$`, "aa@abb@"},
++		{`[ab]+@\b`, "ab@!a@z"},
++		{`[ab]+@(x|xx)`, "ab@xxab@x"},
++		{`[ab]+@(.*)Z`, "a@a@Z"},
++		{`[ab]+@x`, "b@ab@x"},
++	} {
++		re := MustCompile(tt.expr)
++		if re.classPC == 0 {
++			t.Fatalf("missed %q", tt.expr)
++		}
++		re.maxBitStateLen = 0
++		stock := *re
++		stock.classPC = 0
++		stock.searchRune = endOfText
++		for _, longest := range []bool{false, true} {
++			re.longest, stock.longest = longest, longest
++			if got, want := re.FindAllStringIndex(tt.text, -1), stock.FindAllStringIndex(tt.text, -1); !reflect.DeepEqual(got, want) {
++				t.Errorf("%q on %q longest=%t got %v, want %v", tt.expr, tt.text, longest, got, want)
++			}
++			want := stock.FindAllStringSubmatchIndex(tt.text, -1)
++			if got := re.FindAllStringSubmatchIndex(tt.text, -1); !reflect.DeepEqual(got, want) {
++				t.Errorf("%q on %q longest=%t got %v, want %v", tt.expr, tt.text, longest, got, want)
++			}
++			if got := re.FindAllSubmatchIndex([]byte(tt.text), -1); !reflect.DeepEqual(got, want) {
++				t.Errorf("%q on bytes %q longest=%t got %v, want %v", tt.expr, tt.text, longest, got, want)
++			}
++		}
++	}
++}
++
++// BenchmarkClassRun exercises both selective and frequent separators in the NFA.
++func BenchmarkClassRun(b *testing.B) {
++	re := MustCompile(`[a-z]+@[a-z]+\.[a-z]+`)
++	for _, tt := range []struct{ name, block string }{
++		{"Sparse", strings.Repeat("word ", 256) + "user@example.org "},
++		{"Dense", "a@b@c@"},
++		{"NoSeparator", "word "},
++		{"NoClass", "@@ "},
++		{"Hits", "a@b.c "},
++	} {
++		b.Run(tt.name, func(b *testing.B) {
++			text := strings.Repeat(tt.block, (1<<20)/len(tt.block))
++			b.SetBytes(int64(len(text)))
++			for b.Loop() {
++				for range re.AllStringIndex(text) {
++				}
++			}
++		})
++	}
++}
