@@ -1,7 +1,7 @@
-name: Compare direct keyword dispatch and shared filter bits on native Linux runners
+name: Compare ordered keyword alternatives on native Linux runners
 on:
   push:
-    branches: [validate-literal-list]
+    branches: [validate-ordered-list]
 permissions:
   contents: read
 jobs:

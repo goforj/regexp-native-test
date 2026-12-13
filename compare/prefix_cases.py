@@ -60,6 +60,20 @@ cases.extend([
     ('same-first','|'.join('prefix'+x for x in terms),sample+'prefixload'),
     ('last-partial','|'.join(terms),sample+'quer'),
 ])
+rest='|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd'
+dup='|'.join(terms)+'|address'
+cases.extend([
+    ('duplicate-1MiB',dup,(sample*17)[:1048576]+'address'),
+    ('duplicate-miss',dup,sample),
+    ('duplicate-dense',dup,'address author '*1024),
+    ('duplicate-partial',dup,'addresX authoX '*1024),
+    ('short-first','abc|abcdef'+rest,'abcdef-'*2048),
+    ('long-first','abcdef|abc'+rest,'abcdef-'*2048),
+    ('separated','abcdef'+rest+'|abc','abcdef-abcX'*1024),
+    ('factored','abcd|abcefg'+rest,'abcefg-abcd-abcX'*1024),
+    ('keywords','break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var','const continue return func case struct '*512),
+    ('over-capacity','abc(?:de|fg){6}'+rest,'abcde'*2048),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):

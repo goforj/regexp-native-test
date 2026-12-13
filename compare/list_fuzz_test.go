@@ -43,3 +43,46 @@ func FuzzLiteralList(f *testing.F) {
 		}
 	})
 }
+
+// FuzzOrderedList uses shared prefixes and both match orders. The longer
+// word may start a new match inside the suffix that the short word skips.
+func FuzzOrderedList(f *testing.F) {
+	for _, s := range []string{"abc", "def", "abcdef", "abcabc", "!", "\x00", "\xff"} {
+		for order := byte(0); order < 4; order++ {
+			f.Add(s, s, order)
+		}
+	}
+	f.Fuzz(func(t *testing.T, suffix, input string, order byte) {
+		if len(suffix) > 120 || len(input) > 256 {
+			t.Skip()
+		}
+		const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
+		tail := []byte(suffix + "z")
+		for i := range tail {
+			tail[i] &= 127
+		}
+		long := "abc" + string(tail)
+		a, b := "(abc)", "("+QuoteMeta(long)+")"
+		if order&1 != 0 {
+			a, b = b, a
+		}
+		expr := a + "|" + b + rest
+		if order&2 != 0 {
+			expr = a + rest + "|" + b
+		}
+		re := MustCompile(expr)
+		if _, ok := re.plan.(*literalList); !ok {
+			t.Fatalf("missing list for %q", expr)
+		}
+		ref := *re
+		ref.plan, ref.maxBitStateLen = nil, 0
+		s := input + long[:len(long)-1] + "\xff" + long + input + "abc"
+		for _, longest := range []bool{false, true} {
+			re.longest, ref.longest = longest, longest
+			want := ref.FindAllStringIndex(s, -1)
+			if !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) || re.MatchString(s) != (len(want) > 0) {
+				t.Fatalf("%q on %q longest=%t, want %v", expr, s, longest, want)
+			}
+		}
+	})
+}
