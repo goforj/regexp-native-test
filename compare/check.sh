@@ -41,7 +41,7 @@ bootstrap
 for side in stock single marked both; do
     export GOROOT="$work/$side"
     echo "testing $side"
-    "$GOROOT/bin/go" test -count=1 -v -run '^TestOnePass(Execution|ReadAhead)$' regexp
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(OnePassExecution|OnePassReadAhead|LiteralWidth)$' regexp
     "$GOROOT/bin/go" build -o "$work/$side.cross" once.go
     "$work/$side.cross" > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"

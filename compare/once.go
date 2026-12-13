@@ -24,9 +24,10 @@ func (c *counter) ReadRune() (rune, int, error) {
 // main checks expressions with optional groups and empty-width assertions
 // under both ordinary and longest mode, including a few general controls.
 func main() {
-	patterns := []string{`^abc`, `^界`, `^abc$`, `^a\b.$`, `^a\B.$`, `^界\b.$`, `^\x{FFFD}.$`, `^\x{D800}x$`, `^a\x{D800}$`, `^.`, `^.$`, `(?s)^.$`, `^.*$`, `(?s)^.*$`, `^[\s\S]*$`, `^$`, `^\b.*$`, `^\B.*$`, `^[a-c]*$`, `^a((b))c$`, `^a(?:(b)|(c))c$`, `^(a)(b)(c)$`, `^(a)(b)(c)(d)$`, `^(a)(b)(c)(d)(e)(f)(g)(h)(i)$`, `^(a)(b)(c)(?:(d)|(e))$`, `^.bc(d|e)*$`, `^a(?:b?|c+)$`, `(?i)^k[ſS]*$`, `^(?P<lead>[a-z]+)-(?P<num>\d+)$`, `^\pL+$`, `^\s*$`, `^\w+\s+\w+$`, `^a(?:bc)+$`, `^(?:a(?:b|c))*$`, `a+b+`, `abc`}
+	patterns := []string{`^abc`, `^界`, `^abc$`, `^a\b.$`, `^a\B.$`, `^界\b.$`, `^\x{FFFD}.$`, `^\x{D800}x$`, `^a\x{D800}$`, `^.`, `^.$`, `(?s)^.$`, `^.*$`, `(?s)^.*$`, `^[\s\S]*$`, `^$`, `^\b.*$`, `^\B.*$`, `^[a-c]*$`, `^a((b))c$`, `^a(?:(b)|(c))c$`, `^(a)(b)(c)$`, `^(a)(b)(c)(d)$`, `^(a)(b)(c)(d)(e)(f)(g)(h)(i)$`, `^(a)(b)(c)(?:(d)|(e))$`, `^.bc(d|e)*$`, `^a(?:b?|c+)$`, `(?i)^k[ſS]*$`, `^(?P<lead>[a-z]+)-(?P<num>\d+)$`, `^\pL+$`, `^\s*$`, `^\w+\s+\w+$`, `^a(?:bc)+$`, `^(?:a(?:b|c))*$`, `a+b+`, `abc`,
+		`^a\x{DFFF}$`, `^ab\x{D800}cd$`, `^\x{D800}\x{DFFF}xy$`, `\x{D800}`, `ab\x{DFFF}cd`, `(\x{D800})x`, `\x{D800}x`, `x\x{DFFF}`, `^\x{D800}x`, `\x{D800}x$`, `\x{FFFD}x`, `^\x{D7FF}x$`, `^\x{E000}x$`}
 	parts := []string{"a", "b", "c", "d", "e", "k", "K", "K", "ſ", "\x80", "\xc3", "\xf0\x9f", "\xff", "\xef\xbf\xbd", "\n", " ", "abc", "abcd", "界", "🙂", "\u0300", "\x00", "123", "-"}
-	fixed := []string{"", "abc", "abcX", "abc\n", "abcd", "abcde", "abcdefghi", "abcdee", "ac", "acc", "a.", "a界", "界x", "\xffx", "\ufffdx", "kſs", "abc-123", "Hello World", "\x00", "\n", "\x80", "abc🙂界zz", strings.Repeat("abcd", 200)}
+	fixed := []string{"", "abc", "abcX", "abc\n", "abcd", "abcde", "abcdefghi", "abcdee", "ac", "acc", "a.", "a界", "界x", "\xffx", "\ufffdx", "kſs", "abc-123", "Hello World", "\x00", "\n", "\x80", "abc🙂界zz", strings.Repeat("abcd", 200), "\ufffd", "a\ufffd", "ab\ufffdcd", "\ufffd\ufffdxy", "\xed\xa0\x80x", "x\ufffd", "\ud7ffx", "\ue000x"}
 	for i, expr := range patterns {
 		for mode := range 2 {
 			re := regexp.MustCompile(expr)
@@ -34,6 +35,8 @@ func main() {
 				re.Longest()
 			}
 			h := sha256.New()
+			prefix, complete := re.LiteralPrefix()
+			fmt.Fprintln(h, prefix, complete)
 			rng := rand.New(rand.NewPCG(513, uint64(i)))
 			for n := range 512 {
 				var s string

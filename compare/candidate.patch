@@ -991,7 +991,7 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
  }
  
  // clear frees all threads on the thread queue.
-@@ -524,14 +658,162 @@
+@@ -524,14 +658,164 @@
  		dstCap = arrayNoInts[:0:0]
  	}
  
@@ -1014,6 +1014,8 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
 +	if r == nil && ncap <= 2 && (re.plan != nil || re.prefixComplete) {
 +		var start, end int
 +		switch p := re.plan.(type) {
++		case verifyLiteral:
++			goto General
 +		case *gapSearch:
 +			var done bool
 +			if b != nil {
@@ -2724,6 +2726,51 @@ new file mode 100644
 +	}
 +	return pos + n
 +}
+diff --git a/src/regexp/literal_width_test.go b/src/regexp/literal_width_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_width_test.go
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestLiteralWidth compares lossy prefixes with the original program.
++// The one-pass engine and general machine historically treat these prefixes
++// differently. Neither shortcut should override its selected engine.
++func TestLiteralWidth(t *testing.T) {
++	for _, expr := range []string{
++		`^\x{D800}x$`, `^a\x{DFFF}$`, `^ab\x{D800}cd$`, `^\x{D800}\x{DFFF}xy$`,
++		`\x{D800}`, `ab\x{DFFF}cd`, `(\x{D800})x`, `\x{D800}x`,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(inputLimit); ok {
++			t.Fatalf("invalid input limit for %q", expr)
++		}
++		if re.onepass == nil && re.prefixComplete {
++			if _, ok := re.plan.(verifyLiteral); !ok {
++				t.Fatalf("unchecked prefix %q", expr)
++			}
++		}
++		ref := *re
++		ref.plan = nil
++		ref.prefixComplete = false
++		for _, s := range []string{"\ufffd", "\ufffdx", "a\ufffd", "ab\ufffdcd", "\ufffd\ufffdxy", "\xffx", "\xed\xa0\x80x", strings.Repeat("q", 100000) + "ab\ufffdcd"} {
++			want := ref.FindStringIndex(s)
++			if a, b := re.FindStringIndex(s), re.FindIndex([]byte(s)); !slices.Equal(a, want) || !slices.Equal(b, want) || re.MatchString(s) != ref.MatchString(s) {
++				t.Fatalf("%q on %.20q got %v and %v want %v", expr, s, a, b, want)
++			}
++		}
++	}
++}
 diff --git a/src/regexp/padding_test.go b/src/regexp/padding_test.go
 new file mode 100644
 --- /dev/null
@@ -2943,11 +2990,16 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	re = re.Simplify()
  	prog, err := syntax.Compile(re)
  	if err != nil {
-@@ -194,8 +194,28 @@
+@@ -194,8 +194,33 @@
  	if regexp.onepass == nil {
  		regexp.prefix, regexp.prefixComplete = prog.Prefix()
  		regexp.maxBitStateLen = maxBitStateLen(prog)
-+		if groups := compileGroups(original); groups != nil {
++		if regexp.prefixComplete && strings.ContainsRune(regexp.prefix, utf8.RuneError) {
++			// Prefix stops before a literal RuneError, but an escaped
++			// surrogate is encoded as RuneError by the prefix builder.
++			// Preserve LiteralPrefix and let the program check the rune.
++			regexp.plan = verifyLiteral{}
++		} else if groups := compileGroups(original); groups != nil {
 +			regexp.plan = groups
 +		} else if line := compileLine(original); line != nil {
 +			regexp.plan = line
@@ -2972,7 +3024,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	}
  	if regexp.prefix != "" {
  		// TODO(rsc): Remove this allocation by adding
-@@ -209,7 +229,7 @@
+@@ -209,7 +234,7 @@
  	for matchSize[i] != 0 && matchSize[i] < n {
  		i++
  	}
@@ -2981,7 +3033,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  
  	return regexp, nil
  }
-@@ -744,7 +764,7 @@
+@@ -744,7 +769,7 @@
  
  // matches yields the location of successive matches in the input text.
  // The input text is b if non-nil, otherwise s.
@@ -2990,7 +3042,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	return func(yield func([]int) bool) {
  		if max == 0 {
  			return
-@@ -754,6 +774,10 @@
+@@ -754,6 +779,10 @@
  			end = len(s)
  		} else {
  			end = len(b)
@@ -3001,7 +3053,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  		}
  		var matches []int
  		for pos, prevMatchEnd := 0, -1; pos <= end; {
-@@ -789,7 +813,12 @@
+@@ -789,7 +818,12 @@
  			prevMatchEnd = matches[1]
  
  			if accept {
@@ -3015,7 +3067,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  					return
  				}
  				if max > 0 {
-@@ -925,7 +954,7 @@
+@@ -925,7 +959,7 @@
  // all returns at most n matches for re in b.
  func (re *Regexp) all(b []byte, n int) iter.Seq[[]byte] {
  	return func(yield func([]byte) bool) {
@@ -3024,7 +3076,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(b[m[0]:m[1]:m[1]]) {
  				break
  			}
-@@ -936,7 +965,7 @@
+@@ -936,7 +970,7 @@
  // allString returns at most n matches for re in s.
  func (re *Regexp) allString(s string, n int) iter.Seq[string] {
  	return func(yield func(string) bool) {
@@ -3033,7 +3085,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(s[m[0]:m[1]]) {
  				break
  			}
-@@ -947,7 +976,7 @@
+@@ -947,7 +981,7 @@
  // allIndex returns the locations of at most n matches for re in b.
  func (re *Regexp) allIndex(b []byte, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -3042,7 +3094,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield([]int{m[0], m[1]}) {
  				break
  			}
-@@ -958,7 +987,7 @@
+@@ -958,7 +992,7 @@
  // allStringIndex returns the locations of at most n matches for re in s.
  func (re *Regexp) allStringIndex(s string, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -3051,7 +3103,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield([]int{m[0], m[1]}) {
  				break
  			}
-@@ -970,7 +999,7 @@
+@@ -970,7 +1004,7 @@
  // including submatch locations.
  func (re *Regexp) allSubmatch(b []byte, n int) iter.Seq[[][]byte] {
  	return func(yield func([][]byte) bool) {
@@ -3060,7 +3112,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			sub := make([][]byte, len(m)/2)
  			for i := range sub {
  				if m[2*i] >= 0 {
-@@ -988,7 +1017,7 @@
+@@ -988,7 +1022,7 @@
  // including submatch locations.
  func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
  	return func(yield func([]string) bool) {
@@ -3069,7 +3121,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			sub := make([]string, len(m)/2)
  			for i := range sub {
  				if m[2*i] >= 0 {
-@@ -1006,7 +1035,7 @@
+@@ -1006,7 +1040,7 @@
  // including submatch locations.
  func (re *Regexp) allSubmatchIndex(b []byte, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -3078,7 +3130,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(slices.Clone(m)) {
  				break
  			}
-@@ -1018,7 +1047,7 @@
+@@ -1018,7 +1052,7 @@
  // including submatch locations.
  func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
  	return func(yield func([]int) bool) {
@@ -3087,7 +3139,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  			if !yield(slices.Clone(m)) {
  				break
  			}
-@@ -1380,3 +1409,109 @@
+@@ -1380,3 +1414,120 @@
  	*re = *newRE
  	return nil
  }
@@ -3149,6 +3201,9 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 +	}
 +}
 +
++// verifyLiteral disables exact byte matching for a lossy prefix.
++type verifyLiteral struct{}
++
 +// inputLimit bounds the size of a match anchored to both ends of the input.
 +type inputLimit int
 +
@@ -3168,10 +3223,18 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 +	case syntax.OpLiteral:
 +		n := 0
 +		for _, r := range x.Rune {
++			w := utf8.RuneLen(r)
++			if w < 0 {
++				// A surrogate has no UTF-8 width. A negative width must
++				// never shorten the upper bound for adjacent literals.
++				return -1
++			}
 +			if x.Flags&syntax.FoldCase != 0 {
-+				n += utf8.UTFMax
-+			} else {
-+				n += utf8.RuneLen(r)
++				w = utf8.UTFMax
++			}
++			n += w
++			if n < 0 {
++				return -1
 +			}
 +		}
 +		return n
