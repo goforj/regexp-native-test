@@ -34,42 +34,26 @@ bootstrap() {
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
     (cd "$work/stock/src" && ./make.bash)
-    cp -a "$work/stock" "$work/trial"
-    export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
-    git -C "$TRIAL" apply --check "$in/integrated.patch"
-    git -C "$TRIAL" apply "$in/integrated.patch"
-    git -C "$TRIAL" diff --check
-    cp -a "$work/stock" "$work/probe"
-    git -C "$work/probe" apply --whitespace=error "$in/candidate.patch"
-    fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
-    rustc -vV
+    cd "$in"
+    python3 install_once.py "$work"
 }
 bootstrap
-cd "$in"
-(
-    export GOROOT="$work/probe"
-    "$GOROOT/bin/go" test -count=1 regexp/... go/build
-    "$GOROOT/bin/go" vet regexp/...
-    "$GOROOT/bin/go" test -race -count=1 regexp/...
-    GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
-    "$GOROOT/bin/go" test -count=1 -run '^TestGap(Search|Fallback)$' -v regexp
-)
-bash build.sh
-fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
-for side in stock trial probe; do
+for side in stock single marked both; do
     export GOROOT="$work/$side"
-    "$GOROOT/bin/go" test -c -o "$work/$side.cost" gap_test.go
-    "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" gaps.txt > "$out/$side.cross"
+    echo "testing $side"
+    "$GOROOT/bin/go" test -count=1 -v -run '^TestOnePass(Execution|ReadAhead)$' regexp
+    "$GOROOT/bin/go" build -o "$work/$side.cross" once.go
+    "$work/$side.cross" > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
+    "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
+    "$GOROOT/bin/go" test -c -o "$work/$side.once" once_test.go
+    wc -c "$work/$side.regexp" "$work/$side.cross"
+    if test "$side" = single || test "$side" = both; then
+        "$GOROOT/bin/go" test -count=1 regexp/... go/build
+        "$GOROOT/bin/go" vet regexp/...
+        "$GOROOT/bin/go" test -race -count=1 regexp/...
+        GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
+    fi
 done
 export GOMAXPROCS=1
-for suite in corpus leipzig gaps; do
-    mkdir "$out/$suite"
-    python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
-done
-for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
-    for side in $sequence; do
-        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"
-    done
-done
+python3 once.py "$work" "$out"
