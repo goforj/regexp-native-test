@@ -28,8 +28,9 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/branch-compact.patch"
     git -C "$1" apply --whitespace=error "$in/range.patch"
     git -C "$1" apply --whitespace=error "$in/blocks.patch"
+    git -C "$1" apply --whitespace=error "$in/window.patch"
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/window.patch"
+        git -C "$1" apply --whitespace=error "$in/priority.patch"
     fi
 }
 bootstrap() {
@@ -52,7 +53,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window}.patch "$in"/gap_fuzz_test.go "$in"/{gaps.py,gaps.txt,scan.go,scan.rs,Cargo.lock}
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority}.patch "$in"/gap_fuzz_test.go "$in"/{gaps.py,gaps.txt,scan.go,scan.rs,Cargo.lock}
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in trial probe; do
@@ -83,6 +84,7 @@ done
 cp gap_fuzz_test.go "$GOROOT/src/regexp/"
 "$GOROOT/bin/go" test -count=1 regexp/...
 "$GOROOT/bin/go" vet regexp/...
+"$GOROOT/bin/go" test -race -count=1 -run '^TestGap' regexp
 "$GOROOT/bin/go" test -count=1 -v -run '^TestGap' regexp
 (cd "$GOROOT/src/regexp" && "$GOROOT/bin/go" test -count=1 -run '^$' -parallel=2 -fuzz '^FuzzGapWindow$' -fuzztime=45s .)
 export GOMAXPROCS=1

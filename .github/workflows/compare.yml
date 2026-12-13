@@ -1,7 +1,7 @@
-name: Compare bounded regexp searches across Go and Rust
+name: Check ordered regexp endpoints against Go and Rust
 on:
   push:
-    branches: [validate-gap-window]
+    branches: [validate-gap-priority]
 permissions:
   contents: read
 jobs:
