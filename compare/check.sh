@@ -38,10 +38,10 @@ bootstrap() {
     export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
     git -C "$TRIAL" apply --check "$in/integrated.patch"
     git -C "$TRIAL" apply "$in/integrated.patch"
+    git -C "$TRIAL" apply --whitespace=error "$in/groups.patch"
     git -C "$TRIAL" diff --check
     cp -a "$work/stock" "$work/probe"
-    git -C "$work/probe" apply --whitespace=error "$in/integrated.patch"
-    git -C "$work/probe" apply --whitespace=error "$in/groups.patch"
+    git -C "$work/probe" apply --whitespace=error "$in/standalone.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
@@ -54,15 +54,23 @@ cd "$in"
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
-    GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
+    "$GOROOT/bin/go" test -count=1 -run '^TestGroup' -gcflags=regexp=-d=checkptr=2 regexp
+    GOARCH=386 "$GOROOT/bin/go" test -c -o "$work/regexp.386" regexp
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
 for side in stock trial probe; do
     export GOROOT="$work/$side"
+    "$GOROOT/bin/go" test -c -o "$work/$side.cost" group_cost_test.go
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$work/$side.cross" groups.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
 done
 export GOMAXPROCS=1
 python3 groups.py "$work" "$work/rebar" "$out"
+
+for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+    for side in $sequence; do
+        "$work/$side.cost" -test.run='^TestSize$' -test.v -test.bench=. -test.benchtime=80ms -test.benchmem >> "$out/$side.cost"
+    done
+done

@@ -1,7 +1,7 @@
-name: Compare repeated group searches on Linux
+name: Compare standalone repeated group searches on Linux
 on:
   push:
-    branches: [validate-groups]
+    branches: [validate-standalone-groups]
 permissions:
   contents: read
 jobs:
