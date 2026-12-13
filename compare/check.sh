@@ -24,11 +24,13 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/follow.patch"
     git -C "$1" apply --whitespace=error "$in/delay.patch"
     git -C "$1" apply --whitespace=error "$in/reuse.patch"
+    git -C "$1" apply --whitespace=error "$in/native.patch"
+    git -C "$1" apply --whitespace=error "$in/branch-compact.patch"
     if test "$2" = probe || { test "$SUITE" = standard && test "$2" = trial; }; then
-        git -C "$1" apply --whitespace=error "$in/native.patch"
+        git -C "$1" apply --whitespace=error "$in/range.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/branch-compact.patch"
+        git -C "$1" apply --whitespace=error "$in/blocks.patch"
     fi
 }
 bootstrap() {
@@ -51,7 +53,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact}.patch
+    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks}.patch "$in"/{list_fuzz,range_fuzz,block_guard}_test.go
     sha256sum "$work/stock/src/regexp/backtrack.go"
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe
@@ -83,6 +85,11 @@ bootstrap() {
             "$work/$side.regexp" -test.run='^$' -test.bench='^BenchmarkMatch$/^Hard1$/^32K$' -test.benchtime=2s -test.cpuprofile="$work/$side.prof" > "$out/$side.profile"
             "$GOROOT/bin/go" tool pprof -top "$work/$side.regexp" "$work/$side.prof" >> "$out/$side.profile"
             "$GOROOT/bin/go" tool nm -size "$work/$side.regexp" | grep ' T regexp\.' > "$out/$side.symbols"
+        done
+        for side in stock single trial candidate; do
+            "$work/$side.test" -test.run='^$' -test.bench='^BenchmarkEndings$/^TinyHit$' -test.benchtime=3s -test.cpuprofile="$work/$side.tiny.prof" > "$out/$side.tiny"
+            "$GOROOT/bin/go" tool pprof -top "$work/$side.test" "$work/$side.tiny.prof" >> "$out/$side.tiny"
+            "$GOROOT/bin/go" tool objdump -s '^regexp\.\(\*Regexp\)\.find$' "$work/$side.test" > "$out/$side.find"
         done
         python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
         exit 0

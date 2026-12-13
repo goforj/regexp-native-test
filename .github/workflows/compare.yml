@@ -1,7 +1,7 @@
-name: Check the Go distribution and document scans for native regexp filtering on native Linux runners
+name: Test regexp block filtering across the Go distribution and document searches
 on:
   push:
-    branches: [validate-native-panel]
+    branches: [validate-blocks-panel]
 permissions:
   contents: read
 jobs:
