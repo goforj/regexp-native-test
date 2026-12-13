@@ -44,7 +44,8 @@ bootstrap() {
     (cd "$work/stock/src" && ./make.bash)
     if test "$SUITE" = standard; then
         cp -a "$work/stock" "$work/candidate"
-        git -C "$work/candidate" apply --whitespace=error "$in/candidate.patch"
+        sha256sum "$in/onepass.patch"
+        git -C "$work/candidate" apply --whitespace=error "$in/onepass.patch"
         cd "$in"
         for side in stock candidate; do
             export GOROOT="$work/$side"

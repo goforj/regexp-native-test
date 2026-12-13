@@ -1,7 +1,7 @@
-name: Run corrected regexp comparisons and distribution tests
+name: Check the standalone one-pass patch against the full benchmark panel
 on:
   push:
-    branches: [validate-corrected-panel]
+    branches: [validate-standalone-panel]
 permissions:
   contents: read
 jobs:
@@ -13,27 +13,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: package
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: package
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
             suite: standard
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
             suite: standard
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: combined
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: standalone
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
