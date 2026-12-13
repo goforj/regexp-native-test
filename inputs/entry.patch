@@ -1,0 +1,41 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+index 7c37c66a..b7bd26e5 100644
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -134,18 +134,28 @@ func (b *bitState) push(re *Regexp, pc uint32, pos int, arg bool) {
+ 	}
+ }
+ 
++// pop returns the next pending job, if any.
++func (b *bitState) pop() (pc uint32, pos int, arg, ok bool) {
++	if len(b.jobs) == 0 {
++		return 0, 0, false, false
++	}
++	last := len(b.jobs) - 1
++	j := b.jobs[last]
++	b.jobs = b.jobs[:last]
++	return j.pc, j.pos, j.arg, true
++}
++
+ // tryBacktrack runs a backtracking search starting at pos.
+ func (re *Regexp) tryBacktrack(b *bitState, i input, pc uint32, pos int) bool {
+ 	longest := re.longest
+ 
+-	b.push(re, pc, pos, false)
+-	for len(b.jobs) > 0 {
+-		l := len(b.jobs) - 1
+-		// Pop job off the stack.
+-		pc := b.jobs[l].pc
+-		pos := b.jobs[l].pos
+-		arg := b.jobs[l].arg
+-		b.jobs = b.jobs[:l]
++	// Enter the first instruction directly. Only alternatives and capture
++	// restoration need a pending job on the stack.
++	if re.prog.Inst[pc].Op == syntax.InstFail || !b.shouldVisit(pc, pos) {
++		return false
++	}
++	arg := false
++	for ok := true; ok; pc, pos, arg, ok = b.pop() {
+ 
+ 		// Optimization: rather than push and pop,
+ 		// code that is going to Push and continue

@@ -16,7 +16,14 @@ fetch() {
 }
 bootstrap() {
     uname -sm
-    lscpu | grep -E 'Architecture:|^CPU\(s\):|Model name:|Vendor ID:|Hypervisor vendor:'
+    if test "$SYSTEM" = darwin; then
+        test "$(uname -s)" = Darwin
+        sysctl machdep.cpu.brand_string
+        test "$(sysctl -n machdep.cpu.vendor)" = GenuineIntel
+    else
+        test "$(uname -s)" = Linux
+        lscpu | grep -E 'Architecture:|^CPU\(s\):|Model name:|Vendor ID:|Hypervisor vendor:'
+    fi
     echo "runner=$RUNNER_ARCH target=$TARGET commit=$GITHUB_SHA"
     case "$TARGET:$RUNNER_ARCH:$(uname -m)" in
         amd64:X64:x86_64|arm64:ARM64:aarch64) ;;
@@ -31,6 +38,7 @@ bootstrap() {
     cp -a "$work/stock" "$work/standalone"
     git -C "$work/stock" apply "$in/benchmark.patch"
     git -C "$work/standalone" apply "$in/starts.patch"
+    git -C "$work/standalone" apply "$in/entry.patch"
     for p in stock standalone; do git -C "$work/$p" diff --check; done
 }
 build() (
@@ -82,7 +90,36 @@ check() {
     build stock
     build standalone
 }
+layouts() (
+    for name in stock standalone; do
+        export GOROOT="$work/$name"
+        cd "$GOROOT"
+        cmp "$work/stock/src/regexp/exec_test.go" src/regexp/exec_test.go
+        if test "$name" = stock; then
+            other=entry
+            git apply "$in/entry.patch"
+        else
+            other=filter
+            git apply -R "$in/entry.patch"
+        fi
+        "$GOROOT/bin/go" test -count=1 regexp
+        "$GOROOT/bin/go" run "$in/main.go" >"$out/$other.digest"
+        cmp "$in/stock.digest" "$out/$other.digest"
+        "$GOROOT/bin/go" test -c -o "$work/$other.regexp" regexp
+        if test "$name" = stock; then
+            git apply -R "$in/entry.patch"
+        else
+            git apply "$in/entry.patch"
+        fi
+        for seed in 11 29 47; do
+            "$GOROOT/bin/go" test -c -ldflags="-randlayout=$seed" -o "$work/$name.$seed" regexp
+        done
+    done
+    cd "$repo"
+    python3 layouts.py "$work" "$out"
+)
 case "$1" in
+    layouts) layouts ;;
     bootstrap) bootstrap ;;
     check) check ;;
     focus|standard|documents) python3 measure.py "$1" "$work" "$out" ;;
