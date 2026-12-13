@@ -1,7 +1,7 @@
-name: Test native substring search after false starts
+name: Test bounded substring search windows
 on:
   push:
-    branches: [validate-bytealg]
+    branches: [validate-blocks]
 permissions:
   contents: read
 jobs:

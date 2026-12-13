@@ -1,6 +1,6 @@
 --- a/src/regexp/exact_test.go
 +++ b/src/regexp/exact_test.go
-@@ -105,3 +105,25 @@
+@@ -105,3 +105,40 @@
  		}
  	}
  }
@@ -26,6 +26,21 @@
 +		}
 +	}
 +}
++
++// TestLiteralBlockEdges checks matches that span successive probe boundaries.
++func TestLiteralBlockEdges(t *testing.T) {
++	for _, lit := range []string{"ab", "abc", "abcde", "ab界", "a\xffb", "a" + strings.Repeat("b", 30)} {
++		for _, n := range []int{1024, 2049, 3074} {
++			for delta := -len(lit); delta <= len(lit); delta++ {
++				s := strings.Repeat("a", n+delta) + lit + "a" + lit
++				want := strings.Index(s, lit)
++				if indexLiteral(s, lit) != want || indexLiteral([]byte(s), lit) != want {
++					t.Fatalf("missed %q at %d", lit, want)
++				}
++			}
++		}
++	}
++}
 --- a/src/regexp/exec.go
 +++ b/src/regexp/exec.go
 @@ -727,7 +727,7 @@
@@ -39,7 +54,7 @@
  				} else {
 --- a/src/regexp/literal.go
 +++ b/src/regexp/literal.go
-@@ -6,14 +6,17 @@
+@@ -6,45 +6,56 @@
  
  import (
  	"bytes"
@@ -49,47 +64,87 @@
  
 -// indexLiteral uses a second byte to filter repeated false starts on a
 -// short literal. A rare first byte needs only the ordinary byte search.
-+// indexLiteral switches to the native substring search when the first
-+// byte produces repeated false starts. This avoids searching one byte
-+// at a time when the initial byte is common but the literal is rare.
++// indexLiteral switches to the native substring search on frequent false
++// starts. Probe again after each block so that a dense prefix cannot force
++// the slower scan over a long suffix with no occurrences of the first byte.
  func indexLiteral[S string | []byte](s S, lit string) int {
- 	pos := 0
+-	pos := 0
 -	if len(lit) >= 2 && len(lit) <= 64 && len(s) >= 128 {
-+	dense := false
-+	if len(lit) >= 2 && len(lit) <= bytealg.MaxLen && len(s) >= 128 {
- 		end := len(s) - len(lit) + 1
- 		for range 2 {
- 			var delta int
-@@ -32,16 +35,25 @@
- 			}
- 			pos++
+-		end := len(s) - len(lit) + 1
+-		for range 2 {
+-			var delta int
+-			switch v := any(s).(type) {
+-			case string:
+-				delta = strings.IndexByte(v[pos:end], lit[0])
+-			case []byte:
+-				delta = bytes.IndexByte(v[pos:end], lit[0])
+-			}
+-			if delta < 0 {
+-				return -1
+-			}
+-			pos += delta
+-			if string(s[pos:pos+len(lit)]) == lit {
+-				return pos
+-			}
+-			pos++
++	if len(lit) < 2 || len(lit) > bytealg.MaxLen || len(s) < 128 {
++		switch v := any(s).(type) {
++		case string:
++			return strings.Index(v, lit)
++		case []byte:
++			return bytes.Index(v, []byte(lit))
  		}
 -		if pos <= 128 {
 -			pos += pairStart(s[pos:], lit)
-+		if pos == end {
-+			return -1
++	}
++	end := len(s) - len(lit) + 1
++	for pos := 0; pos < end; {
++		var delta int
++		switch v := any(s).(type) {
++		case string:
++			delta = strings.IndexByte(v[pos:end], lit[0])
++		case []byte:
++			delta = bytes.IndexByte(v[pos:end], lit[0])
  		}
-+		dense = pos <= 128
++		if delta < 0 {
++			return -1
++		}
++		pos += delta
++		if string(s[pos:pos+len(lit)]) == lit {
++			return pos
++		}
++		pos++
++		if delta >= 64 || pos == end {
++			continue
++		}
++
++		// Limit the number of starts, keeping the entire last candidate.
++		next := pos + min(end-pos, 1024)
++		block := s[pos : next+(len(lit)-1)]
++		switch v := any(block).(type) {
++		case string:
++			delta = bytealg.IndexString(v, lit)
++		case []byte:
++			delta = bytealg.Index(v, []byte(lit))
++		}
++		if delta >= 0 {
++			return pos + delta
++		}
++		pos = next
  	}
- 	var n int
- 	switch v := any(s).(type) {
- 	case string:
+-	var n int
+-	switch v := any(s).(type) {
+-	case string:
 -		n = strings.Index(v[pos:], lit)
-+		if dense {
-+			n = bytealg.IndexString(v[pos:], lit)
-+		} else {
-+			n = strings.Index(v[pos:], lit)
-+		}
- 	case []byte:
+-	case []byte:
 -		n = bytes.Index(v[pos:], []byte(lit))
-+		if dense {
-+			n = bytealg.Index(v[pos:], []byte(lit))
-+		} else {
-+			n = bytes.Index(v[pos:], []byte(lit))
-+		}
- 	}
- 	if n < 0 {
- 		return -1
+-	}
+-	if n < 0 {
+-		return -1
+-	}
+-	return pos + n
++	return -1
+ }
 --- a/src/regexp/starts_scalar.go
 +++ b/src/regexp/starts_scalar.go
 @@ -11,6 +11,3 @@
