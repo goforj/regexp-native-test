@@ -1,7 +1,7 @@
-name: Check line and word searches on native Linux runners
+name: Check literal pairs on native Linux runners
 on:
   push:
-    branches: [validate-line-search]
+    branches: [validate-literal-pairs]
 permissions:
   contents: read
 jobs:

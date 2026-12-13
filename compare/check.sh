@@ -42,6 +42,8 @@ bootstrap() {
     cp -a "$work/stock" "$work/probe"
     git -C "$work/probe" apply --whitespace=error "$in/candidate.patch"
     git -C "$work/probe" apply --whitespace=error "$in/line.patch"
+    git -C "$work/trial" apply --whitespace=error "$in/line.patch"
+    git -C "$work/probe" apply --whitespace=error "$in/pairs.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
@@ -49,7 +51,7 @@ bootstrap
 cd "$in"
 (
     export GOROOT="$work/probe"
-    "$GOROOT/bin/go" test -count=1 -v -run '^Test(WholeWord|SearchPlans|LineSearch)$' regexp
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(Literal.*|WholeWord|SearchPlans|LineSearch)$' regexp
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
@@ -60,11 +62,20 @@ fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
 for side in stock trial probe; do
     export GOROOT="$work/$side"
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" words.txt lines.txt > "$out/$side.cross"
+    "$GOROOT/bin/go" test -c -o "$work/$side.literal" probe_test.go
+    "$work/$side.cross" words.txt lines.txt pairs.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
 done
 export GOMAXPROCS=1
-for suite in source words lines runtime; do
+"$GOROOT/bin/go" tool objdump -s 'regexp.vectorLiteral' "$work/probe.literal" > "$out/loop.txt"
+export BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
+for suite in literals source runtime; do
     mkdir "$out/$suite"
     python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
+done
+
+for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+    for side in $sequence; do
+        "$work/$side.literal" -test.run='^$' -test.bench=. -test.benchtime=80ms -test.benchmem >>"$out/$side.literal"
+    done
 done
