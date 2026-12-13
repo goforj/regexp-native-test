@@ -31,6 +31,8 @@ apply_combined() {
         git -C "$1" apply --whitespace=error "$in/blocks.patch"
         cp "$in/block_guard_test.go" "$1/src/regexp/"
     fi
+    git -C "$1" apply --whitespace=error "$in/window.patch"
+    git -C "$1" apply --whitespace=error "$in/priority.patch"
     if test "$2" = probe; then
         git -C "$1" apply --whitespace=error "$in/vex.patch"
     fi
@@ -55,7 +57,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    shasum -a 256 "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,vex}.patch "$in/block_guard_test.go"
+    shasum -a 256 "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority,vex}.patch "$in/block_guard_test.go"
     shasum -a 256 "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in single trial probe; do

@@ -1,7 +1,7 @@
-name: Compare MOVD and VMOVD on amd64
+name: Isolate the regexp scanner startup cost on amd64
 on:
   push:
-    branches: [validate-start-vex]
+    branches: [validate-intel-moves]
 permissions:
   contents: read
 jobs:
@@ -9,22 +9,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: package
-          - runner: macos-15-intel
-            arch: amd64
-            os: darwin
-            suite: package
-    name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
-    runs-on: ${{ matrix.runner }}
+        slot: [1, 2, 3]
+    name: amd64 ${{ matrix.slot }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      SUITE: ${{ matrix.suite }}
-      SYSTEM: ${{ matrix.os }}
-      TARGET: ${{ matrix.arch }}
+      SYSTEM: linux
+      TARGET: amd64
       GOWORK: 'off'
       GOMAXPROCS: '4'
       GOCACHE: /tmp/gocache
@@ -37,13 +28,17 @@ jobs:
         with:
           go-version: '1.27.0'
           cache: false
+      - name: Measure all three instruction sequences
+        id: moves
+        run: bash compare/moves.sh
       - name: Test and compare on pinned Go sources
+        if: steps.moves.outputs.pinned == 'true'
         run: bash compare/vex.sh
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ matrix.suite }}-${{ matrix.os }}-${{ matrix.arch }}
+          name: moves-${{ matrix.slot }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
