@@ -1,7 +1,7 @@
-name: Compare literal search density
+name: Measure regexp candidate mask storage
 on:
   push:
-    branches: [validate-literal]
+    branches: [validate-masks]
 permissions:
   contents: read
 jobs:

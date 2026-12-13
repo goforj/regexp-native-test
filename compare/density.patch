@@ -1,43 +1,143 @@
---- a/src/regexp/literal.go
-+++ b/src/regexp/literal.go
-@@ -15,8 +15,8 @@
- 	pos := 0
- 	if len(lit) >= 2 && len(lit) <= 64 && len(s) >= 128 {
- 		end := len(s) - len(lit) + 1
-+		var delta int
- 		for range 2 {
--			var delta int
- 			switch v := any(s).(type) {
- 			case string:
- 				delta = strings.IndexByte(v[pos:end], lit[0])
-@@ -32,7 +32,9 @@
- 			}
- 			pos++
- 		}
--		if pos <= 128 {
-+		// Closely spaced false starts favor Index's dense search.
-+		// Measure the gap independently of any leading non-matches.
-+		if delta >= 8 && pos <= 128 {
- 			pos += pairStart(s[pos:], lit)
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -18,14 +18,14 @@
+ 	stride int
+ 	loop   bool // repeated consuming instructions can keep many NFA threads active
+ 	skip   int  // maximum number of runes preceding the literal
+-	full   [3][256]byte
+-	low    [3][64]byte
++	low    [3][16]byte
++	high   [3][16]byte
+ }
+ 
+ // compileStarts bounds both the number of alternatives and the work spent
+ // looking through captures and assertions before the first literal.
+ func compileStarts(p *syntax.Prog) *startFilter {
+-	var table [6][256]byte
++	var low, high [6][16]byte
+ 	stride := 2
+ 	mask, budget := byte(1), 64
+ 	var skip int
+@@ -95,8 +95,9 @@
+ 					if !ok {
+ 						continue
+ 					}
+-					for k := 0; k < width && start+k < len(table); k++ {
+-						table[start+k][enc[k]] |= mask
++					for k := 0; k < width && start+k < len(low); k++ {
++						low[start+k][enc[k]&15] |= mask
++						high[start+k][enc[k]>>4] |= mask
+ 					}
+ 					if start+width < len(next) {
+ 						next[start+width] = true
+@@ -124,11 +125,10 @@
+ 	// When every path occupies at least six bytes, sample every
+ 	// second byte to avoid common UTF-8 leading bytes.
+ 	result := startFilter{stride: stride, skip: skip}
+-	for j := range result.full {
+-		result.full[j] = table[(j+1)*stride-1]
+-		for c, b := range result.full[j] {
+-			result.low[j][c&15] |= b
+-		}
++	for j := range result.low {
++		i := (j+1)*stride - 1
++		result.low[j] = low[i]
++		result.high[j] = high[i]
+ 	}
+ 	// The walk visits the lower-priority arm first, so descending
+ 	// mask bits give the original leftmost-first branch order.
+@@ -146,6 +146,14 @@
+ 	return &result
+ }
+ 
++// candidates intersects the low and high nibbles independently. A fold
++// cycle can mix nibbles from different bytes, so the caller must still
++// verify every surviving path against the original rune instructions.
++func (f *startFilter) candidates(a, b, c byte) byte {
++	return f.low[0][a&15] & f.low[1][b&15] & f.low[2][c&15] &
++		f.high[0][a>>4] & f.high[1][b>>4] & f.high[2][c>>4]
++}
++
+ // nextStart rejects impossible three-byte prefixes without decoding runes.
+ func nextStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int {
+ 	if len(s)-pos >= 64 {
+@@ -153,7 +161,7 @@
+ 	}
+ 	for ; pos <= len(s)-3*f.stride; pos++ {
+ 		i := pos + f.stride - 1
+-		if f.full[0][s[i]]&f.full[1][s[i+f.stride]]&f.full[2][s[i+2*f.stride]] != 0 && utf8.RuneStart(s[pos]) {
++		if f.candidates(s[i], s[i+f.stride], s[i+2*f.stride]) != 0 && utf8.RuneStart(s[pos]) {
+ 			return pos
  		}
  	}
---- a/src/regexp/exact_test.go
-+++ b/src/regexp/exact_test.go
-@@ -105,3 +105,18 @@
+@@ -230,7 +238,7 @@
+ 			return -1, 0
+ 		}
+ 		k := pos + f.stride - 1
+-		mask := f.full[0][s[k]] & f.full[1][s[k+f.stride]] & f.full[2][s[k+2*f.stride]]
++		mask := f.candidates(s[k], s[k+f.stride], s[k+2*f.stride])
+ 		end := -1
+ 	next:
+ 		for mask != 0 {
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -11,17 +11,17 @@
+ 	"unicode/utf8"
+ )
+ 
+-// vectorStart filters several starts using only the low nibbles. The full
+-// masks exclude false positives before the NFA resumes at a rune boundary.
++// vectorStart filters several starts using only the low nibbles. The high
++// nibbles can reject more candidates before rune verification.
+ func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int {
+ 	var zero simd.Uint8s
+ 	w := zero.Len()
+-	if simd.Emulated() || w > len(f.low[0]) {
++	if simd.Emulated() || w > 64 {
+ 		return pos
+ 	}
+-	a := simd.LoadUint8s(f.low[0][:])
+-	b := simd.LoadUint8s(f.low[1][:])
+-	c := simd.LoadUint8s(f.low[2][:])
++	a, _ := simd.LoadUint8sPart(f.low[0][:])
++	b, _ := simd.LoadUint8sPart(f.low[1][:])
++	c, _ := simd.LoadUint8sPart(f.low[2][:])
+ 	low := simd.BroadcastUint8s(15)
+ 	step := f.stride
+ 	var buf [68]byte
+@@ -39,7 +39,7 @@
+ 		}
+ 		pos += hits.TrailingZeros()
+ 		i := pos + step - 1
+-		if f.full[0][s[i]]&f.full[1][s[i+step]]&f.full[2][s[i+2*step]] != 0 && utf8.RuneStart(s[pos]) {
++		if f.candidates(s[i], s[i+step], s[i+2*step]) != 0 && utf8.RuneStart(s[pos]) {
+ 			break
+ 		}
+ 		pos++
+--- a/src/regexp/starts_test.go
++++ b/src/regexp/starts_test.go
+@@ -64,3 +64,25 @@
  		}
  	}
  }
 +
-+// TestLiteralProbeDensity exercises both sides of the dense-search cutoff
-+// with a match immediately after the second false start and at the end.
-+func TestLiteralProbeDensity(t *testing.T) {
-+	for _, gap := range []int{0, 1, 4, 5, 6, 7, 8, 121, 122, 123, 124, 125} {
-+		prefix := "abd" + strings.Repeat("z", gap) + "abd"
-+		for _, tail := range []string{"abc" + strings.Repeat("abd", 64), strings.Repeat("abd", 64) + "abc", strings.Repeat("abd", 64)} {
-+			s := prefix + tail
-+			want := strings.Index(s, "abc")
-+			if indexLiteral(s, "abc") != want || indexLiteral([]byte(s), "abc") != want {
-+				t.Fatalf("wrong literal index at gap %d, want %d", gap, want)
++// TestStartNibbleCollisions ensures a false positive cannot mask a later
++// match, even when a Unicode fold cycle changes the length in bytes.
++func TestStartNibbleCollisions(t *testing.T) {
++	for _, expr := range []string{"(?i:kss)", "(?i:Kss|kxy|ſsk)", "(?i:ſsK)\\b", ".{0,2}(?i:kss)", "(?i:Шерлок|парк)"} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*startFilter); !ok {
++			t.Fatalf("no start filter for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, prefix := range []string{"Bss", "bss", "Kcc", "K\xffS", "Kſx", "ſss", "Шерлока"} {
++			for n := range 72 {
++				s := strings.Repeat(prefix, n) + " Kſſ kss ſsK парк"
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
++					t.Fatalf("mismatch for %q on %q", expr, s)
++				}
 +			}
 +		}
 +	}

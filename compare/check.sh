@@ -45,18 +45,24 @@ bootstrap() {
 }
 bootstrap
 cd "$in"
-export BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
+export TEXT="$work/rebar/benchmarks/haystacks"
 for side in stock trial probe; do
     export GOROOT="$work/$side"
-    "$GOROOT/bin/go" test -c -o "$work/$side.test" probe_test.go
+    "$GOROOT/bin/go" test -c -o "$work/$side.test" construction_test.go masks_test.go
     if test "$side" = probe; then
+        cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
         "$GOROOT/bin/go" test -count=1 regexp/...
+        "$GOROOT/bin/go" test -count=1 -run '^Test(StartNibbleCollisions|StartFilter|BranchEquivalence)$' -v regexp
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     fi
 done
 export GOMAXPROCS=1
 for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
     for side in $sequence; do
-        "$work/$side.test" -test.bench=. -test.benchtime=80ms -test.benchmem >> "$out/$side.txt"
+        "$work/$side.test" -test.bench='Benchmark(Masks|Reject)/(Fold|Alternatives|Russian|English|Chinese|Collision|Frequent|Boundary|Early|Short)' -test.benchtime=100ms -test.benchmem >> "$out/$side.txt"
     done
+done
+for side in stock trial probe; do
+    grep '^matches ' "$out/$side.txt" > "$out/$side.counts"
+    cmp "$out/stock.counts" "$out/$side.counts"
 done
