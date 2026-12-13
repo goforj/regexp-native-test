@@ -1,7 +1,7 @@
-name: Test allocation-free branch plans on native Linux runners
+name: Test sparse and clustered literal searches on native Linux runners
 on:
   push:
-    branches: [validate-prefix-branch]
+    branches: [validate-literal-burst]
 permissions:
   contents: read
 jobs:

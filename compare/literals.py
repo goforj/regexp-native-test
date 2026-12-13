@@ -50,6 +50,14 @@ add('loop-equal-lazy','a+?ab','aaaaac-aab '*2048)
 add('loop-late','a+b+','a'*65536+'b')
 add('loop-miss','a+b+','a'*65536)
 add('loop-alternate','a(?:b.*?z|c)','ab'+'!'*50000+'ac')
+for gap in [0,31,62,63,64,125,126,127,128,129]:
+    add('double-'+str(gap),'abc',('a!a'+'!'*gap+'a!!'+'!'*2500)*64+'abc')
+add('late-dense','abc','!'*131072+'abd'*40960+'abc')
+add('early-burst','abc',('a!a!'+'!'*16384)*32+'abc')
+add('wide-period','abc',('ab'+'!'*150)*1024+'abc')
+add('half-miss','abcd',('abce'*1024+'!'*4096)*24)
+add('punctuation','::end',(':tag: :xyz: ::enX '*256+'!'*4096)*12+'::end')
+add('partial-utf8','界文字',('界文書'*512+'!'*1000)*32+'界文字')
 names=['stock','single','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:
@@ -87,7 +95,7 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
     if len(sys.argv)>4:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for i,c in enumerate(cases):
-            target=checks[i][0] in ('sherlock/no-match-uncommon','sherlock/name-alt1','folly/literal-never-match-rare')
+            target=checks[i][0] in ('sherlock/no-match-uncommon','sherlock/name-alt1','folly/literal-never-match-rare','leipzig/twain','sherlock/the-lower','generated/interleaved','generated/late-dense','generated/early-burst')
             for j in range(15 if target else 5):
                 a=(i+j)%5
                 for e in names[a:]+names[:a]:

@@ -1,0 +1,29 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -27,7 +27,7 @@
+ 		}
+ 	}
+ 	end := len(s) - len(lit) + 1
+-	near := false
++	near := 0
+ 	for pos := 0; pos < end; {
+ 		var delta int
+ 		switch v := any(s).(type) {
+@@ -47,11 +47,13 @@
+ 		}
+ 		pos++
+ 		if delta >= 128 {
+-			near = false
++			near = 0
+ 			continue
+ 		}
+-		if !near || pos == end {
+-			near = true
++		// Wait for three close misses before scanning a block. Keep
++		// the count saturated until a wide gap ends the cluster.
++		if near < 2 || pos == end {
++			near++
+ 			continue
+ 		}
+ 

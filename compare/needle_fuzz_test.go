@@ -1,66 +1,50 @@
 package regexp
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 )
 
-// FuzzBranchLoop exercises coincident and distinct exits of a repetition
-// before checking both byte offsets and submatches against the NFA.
-func FuzzBranchLoop(f *testing.F) {
-	for _, seed := range []string{"", "aab", "ab", "xabβ", "\xffa", "aaaab", strings.Repeat("a", 260)} {
-		for i := byte(0); i < 8; i++ {
-			f.Add(i, seed)
-		}
+// FuzzLiteralDensity targets both short probes and bounded block transitions.
+func FuzzLiteralDensity(f *testing.F) {
+	for _, lit := range []string{"a", "abc", "aaab", "aba", "x\xff", "界語", strings.Repeat("x", 33)} {
+		f.Add(lit, "abd", uint8(0))
+		f.Add(lit, "abc", uint8(63))
 	}
-	f.Fuzz(func(t *testing.T, n byte, text string) {
-		if len(text) > 512 {
+	f.Fuzz(func(t *testing.T, lit, text string, gap uint8) {
+		if len(text) > 256 || len(lit) > 128 {
 			t.Skip()
 		}
-		tests := [...]string{"a+b+", "a+ab", "a+?b+", "a+?ab", "a(?:bc|β)", "x(?:βa|γb)", "(a)(?:β|bc)", "a(?:b(.*?)z|c)"}
-		re := MustCompile(tests[int(n)%len(tests)])
-		if _, ok := re.plan.(prefixBranch); !ok {
-			t.Fatalf("missing branch for %s", re)
-		}
-		ref := *re
-		ref.plan, ref.maxBitStateLen = nil, 0
-		s := "axβ" + text + "aβabcaabxγb"
-		want := ref.FindAllStringIndex(s, -1)
-		if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
-			t.Fatalf("%s on %q, want %v", re, s, want)
+		s := strings.Repeat(text+strings.Repeat("!", int(gap)), 17)
+		for _, input := range []string{s, s + lit} {
+			want := strings.Index(input, lit)
+			if indexLiteral(input, lit) != want || indexLiteral([]byte(input), lit) != want {
+				t.Fatalf("%q gap=%d unit=%q, want %d", lit, gap, text, want)
+			}
 		}
 	})
 }
 
-// FuzzFactoredPrefix compares the bounded probe with the unfiltered NFA
-// when branches have different lengths, priority or nullable suffixes.
-func FuzzFactoredPrefix(f *testing.F) {
-	for _, tail := range []string{"", "a", ".*z", "(a?)*", "(?:b|bc)", "a*?", "a$", "(?i:K)"} {
-		f.Add(tail, "xaxbc", true)
-		f.Add(tail, "xaxbc\xff", false)
+// FuzzLiteralClusters changes how many failed starts precede a match
+// and whether the next interval leaves the substring search block.
+func FuzzLiteralClusters(f *testing.F) {
+	for _, lit := range []string{"ab", "aab", "zzzz", "abababa", "zqj", "\x00z", "\xffa!", "界文字", "12345678901"} {
+		for _, gap := range []byte{0, 63, 127, 128, 255} {
+			f.Add(lit, gap, byte(3), uint16(2047))
+		}
 	}
-	f.Fuzz(func(t *testing.T, tail, input string, reverse bool) {
-		if len(tail) > 60 || len(input) > 192 {
+	f.Fuzz(func(t *testing.T, lit string, gap, count byte, width uint16) {
+		if len(lit) < 2 || len(lit) > 40 {
 			t.Skip()
 		}
-		a, b := "a(?:"+tail+")", "bc"
-		if reverse {
-			a, b = b, a
-		}
-		re, err := Compile("x(?:" + a + "|" + b + ")")
-		if err != nil {
-			t.Skip()
-		}
-		if _, ok := re.plan.(prefixBranch); !ok {
-			t.Skip()
-		}
-		ref := *re
-		ref.plan, ref.maxBitStateLen = nil, 0
-		s := "xa" + input + strings.Repeat("x", 80) + "xbc"
-		want := ref.FindAllStringIndex(s, -1)
-		if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
-			t.Fatalf("%s on %q, want %v", re, s, want)
+		unit := lit[:len(lit)-1] + string([]byte{lit[len(lit)-1] ^ 1}) + strings.Repeat("!", int(gap))
+		block := strings.Repeat(unit, 1+int(count)%8) + strings.Repeat("!", int(width)%4097)
+		s := block + block + lit[:1] + lit
+		for _, text := range []string{block, s, s[1:], s[:len(s)-1]} {
+			want := strings.Index(text, lit)
+			if indexLiteral(text, lit) != want || indexLiteral([]byte(text), lit) != want {
+				t.Fatalf("literal %q gap=%d count=%d width=%d size=%d, want %d", lit, gap, count, width, len(text), want)
+			}
 		}
 	})
 }

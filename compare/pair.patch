@@ -1,0 +1,55 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -40,7 +40,9 @@
+ 			return -1
+ 		}
+ 		pos += delta
+-		if string(s[pos:pos+len(lit)]) == lit {
++		// Isolated occurrences often fail at the next byte. Avoid
++		// comparing the entire literal in that case.
++		if s[pos+1] == lit[1] && string(s[pos:pos+len(lit)]) == lit {
+ 			return pos
+ 		}
+ 		pos++
+diff --git a/src/regexp/literal_cluster_test.go b/src/regexp/literal_cluster_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_cluster_test.go
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++)
++
++// TestLiteralClusters puts the only complete match on either side of
++// a block boundary after isolated, clustered and overlapping starts.
++func TestLiteralClusters(t *testing.T) {
++	for _, lit := range []string{"ab", "aba", "aaaab", "zqj", "ZQZQZQZQZQ", "a\x00b", "\xff\x80z", "界世", "ab123456789"} {
++		for _, gap := range []int{0, 1, 63, 64, 126, 127, 128, 129, 2048} {
++			for _, hit := range []int{0, 1, 2, 3, 125, 126, 127, 128, 129, 2046, 2047, 2048, 2049, 4095, 4096, 4097} {
++				for _, fail := range []string{lit[:1] + "!", lit[:len(lit)-1] + "!"} {
++					unit := fail + strings.Repeat("!", gap)
++					before := strings.Repeat(unit, 3) + strings.Repeat("!", hit)
++					for _, s := range []string{before, before + lit, before + lit[0:1] + lit, lit + before} {
++						want := strings.Index(s, lit)
++						if got := indexLiteral(s, lit); got != want {
++							t.Fatalf("string %q gap=%d hit=%d got %d want %d", lit, gap, hit, got, want)
++						}
++						raw := []byte(s)
++						if got := indexLiteral(raw, lit); got != bytes.Index(raw, []byte(lit)) || got != want {
++							t.Fatalf("bytes %q gap=%d hit=%d got %d want %d", lit, gap, hit, got, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
