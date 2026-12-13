@@ -13,7 +13,7 @@
  	before  []backwardClass
  }
  
-@@ -29,10 +30,15 @@
+@@ -29,10 +30,23 @@
  	}
  	var before [4]backwardClass
  	n := 0
@@ -25,12 +25,20 @@
 +		case syntax.OpCharClass:
 +			if j == len(expr.Sub)-1 && n > 0 && before[n-1].max > 1 && smallClass(x.Rune) {
 +				inst := &syntax.Inst{Op: syntax.InstRune, Rune: x.Rune}
-+				return &infixFilter{class: newAtom(inst), before: append([]backwardClass(nil), before[:n]...)}
++				f := &infixFilter{class: newAtom(inst), before: append([]backwardClass(nil), before[:n]...)}
++				if len(expr.Sub) == 2 {
++					var p literalRuns
++					if p.addClass(&p.left[0], expr.Sub[0], 1) && p.left[0].min > 0 && p.addClass(&p.right[0], x, 2) {
++						plan := p
++						f.runs = &plan
++					}
++				}
++				return f
 +			}
  		case syntax.OpLiteral:
  			if n == 0 || x.Flags&syntax.FoldCase != 0 {
  				return nil
-@@ -70,25 +76,50 @@
+@@ -70,25 +84,50 @@
  	return nil
  }
  
@@ -89,7 +97,7 @@
  		c := &f.before[j]
 --- a/src/regexp/search_test.go
 +++ b/src/regexp/search_test.go
-@@ -85,3 +85,38 @@
+@@ -85,3 +85,82 @@
  		}
  	}
  }
@@ -127,4 +135,103 @@
 +			t.Errorf("unexpected class for %q", expr)
 +		}
 +	}
++}
++
++// TestClassRunChoices exhausts short inputs with overlapping classes
++// to check greedy extension and the earliest permissible start.
++func TestClassRunChoices(t *testing.T) {
++	for _, tc := range []struct {
++		expr   string
++		direct bool
++	}{
++		{`[a-z]{1,3}[bx]`, true},
++		{`[ab]{2,4}[bz]`, true},
++		{`[ab]{3}[xy]`, true},
++		{`[ab]{1,5}[a-zA-Z0-9]`, false},
++		{`[ab]{3,6}[b\x00]`, true},
++		{`[xy]{0,4}[ab]`, false},
++		{`[ab]{2,4}?[az]`, false},
++		{`[az]{2,4}[a界]`, false},
++	} {
++		expr := tc.expr
++		re := MustCompile(expr)
++		f, ok := re.plan.(*infixFilter)
++		direct := ok && f.class != nil && f.runs != nil
++		if direct != tc.direct {
++			t.Fatalf("direct search for %q: %v, want %v", expr, direct, tc.direct)
++		}
++		ref := *re
++		ref.plan = nil
++		for v := range 1 << 14 {
++			var buf [7]byte
++			for i := range buf {
++				buf[i] = "abzx"[(v>>(2*i))&3]
++			}
++			s := string(buf[:])
++			if v%11 == 0 {
++				s = "\xff" + strings.Repeat("!", 67) + s + "界a\x00"
++			}
++			re.longest = v%2 == 0
++			ref.longest = re.longest
++			want := ref.FindAllStringIndex(s, -1)
++			if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
++				t.Fatalf("%q on %q, want %v", expr, s, want)
++			}
++		}
++	}
++}
+--- a/src/regexp/segments.go
++++ b/src/regexp/segments.go
+@@ -136,6 +136,10 @@
+ // keep overlapping occurrences eligible. If repeated checks cost more than
+ // the prefix searched, hand the original input to the general matcher.
+ func searchLiteralRuns[S string | []byte](s S, pos int, f *infixFilter) (int, int, bool) {
++	if f.class != nil {
++		start, end := searchClassRun(s, pos, f)
++		return start, end, true
++	}
+ 	p, lit := f.runs, f.literal
+ 	work := 0
+ search:
+@@ -201,3 +205,41 @@
+ 	}
+ 	return -1, 0, true
+ }
++
++// searchClassRun checks a greedy bounded ASCII class followed by another
++// ASCII class. Each failed backward scan stops at a byte excluded from
++// the run. The next failure must encounter a later excluded byte, so the
++// reverse scans are disjoint. On success, extend only the leftmost start.
++func searchClassRun[S string | []byte](s S, pos int, f *infixFilter) (int, int) {
++	p := f.runs
++	c := p.left[0]
++	for len(s)-pos > c.min {
++		at := pos + c.min
++		for at < len(s) && p.flags[s[at]]&2 == 0 {
++			at++
++			if len(s)-at >= 32 {
++				at = skipAtom(s, at, &f.class.ascii, false)
++			}
++		}
++		if at == len(s) {
++			break
++		}
++		start := at
++		for start > pos && at-start < c.max && p.flags[s[start-1]]&1 != 0 {
++			start--
++		}
++		if at-start < c.min {
++			pos = start
++			continue
++		}
++		end := at + 1
++		for at-start < c.max && at+1 < len(s) && p.flags[s[at]]&1 != 0 {
++			at++
++			if p.flags[s[at]]&2 != 0 {
++				end = at + 1
++			}
++		}
++		return start, end
++	}
++	return -1, 0
 +}

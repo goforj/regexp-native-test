@@ -49,7 +49,7 @@ git -C "$work/probe" apply --whitespace=error "$in/class.patch"
 (
     export GOROOT="$work/probe"
     "$GOROOT/bin/go" test -count=1 regexp/...
-    "$GOROOT/bin/go" test -count=1 -run '^TestInfixClass$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(InfixClass|ClassRunChoices)$' -v regexp
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     "$GOROOT/bin/go" build -o "$work/probe.warm" scan.go
 )

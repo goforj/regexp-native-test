@@ -1,7 +1,7 @@
-name: Compare required character class searches
+name: Check bounded ASCII class runs
 on:
   push:
-    branches: [validate-class]
+    branches: [validate-class-runs]
 permissions:
   contents: read
 jobs:
