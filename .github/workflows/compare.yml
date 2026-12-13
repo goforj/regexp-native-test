@@ -1,7 +1,7 @@
-name: Compare shared markers and ordered gap searches
+name: Run corrected regexp comparisons and distribution tests
 on:
   push:
-    branches: [validate-markers]
+    branches: [validate-corrected-panel]
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,14 @@ jobs:
             arch: arm64
             os: linux
             suite: standard
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: combined
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: standalone
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

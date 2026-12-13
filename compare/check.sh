@@ -33,6 +33,14 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
+    if test "$SUITE" = combined || test "$SUITE" = standalone; then
+        patch=candidate.patch
+        if test "$SUITE" = standalone; then patch=onepass.patch; fi
+        sha256sum "$in/$patch"
+        git -C "$work/stock" apply --whitespace=error "$in/$patch"
+        (cd "$work/stock/src" && bash all.bash)
+        exit 0
+    fi
     (cd "$work/stock/src" && ./make.bash)
     if test "$SUITE" = standard; then
         cp -a "$work/stock" "$work/candidate"
@@ -67,7 +75,7 @@ cd "$in"
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
-    "$GOROOT/bin/go" test -count=1 -run '^Test(GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(OnePassExecution|OnePassReadAhead|LiteralWidth|GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
@@ -77,6 +85,9 @@ for side in stock trial probe; do
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$work/$side.cross" patterns.txt extra.txt gaps.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
+    "$GOROOT/bin/go" build -o "$work/$side.once" once.go
+    "$work/$side.once" > "$out/$side.once"
+    cmp "$out/stock.once" "$out/$side.once"
 done
 export GOMAXPROCS=1 CORPUS="$doc/input-text.txt" BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
 python3 measure.py
