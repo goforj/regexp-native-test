@@ -1,0 +1,234 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -222,7 +222,13 @@
+ 
+ 		case syntax.InstRune:
+ 			r, width := i.step(pos)
+-			if !inst.MatchRune(r) {
++			// A single range needs neither the range search nor
++			// the case-folding logic for singleton literals.
++			if len(inst.Rune) == 2 {
++				if r < inst.Rune[0] || r > inst.Rune[1] {
++					goto Next
++				}
++			} else if !inst.MatchRune(r) {
+ 				goto Next
+ 			}
+ 			pos += width
+diff --git a/src/regexp/compile_test.go b/src/regexp/compile_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/compile_test.go
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"slices"
++	"testing"
++)
++
++// TestCompileCaptures checks that Simplify cannot change the numbered slots.
++func TestCompileCaptures(t *testing.T) {
++	for _, tt := range []struct {
++		pattern string
++		names   []string
++	}{
++		{"", []string{""}},
++		{"abc", []string{""}},
++		{"(界)", []string{"", ""}},
++		{"[ab]+", []string{""}},
++		{"a(b){0}", []string{"", ""}},
++		{"(?P<x>a)(b)(?P<x>c){0}", []string{"", "x", "", "x"}},
++		{"(?P<gone>a){0}(?P<kept>b)", []string{"", "gone", "kept"}},
++	} {
++		re := MustCompile(tt.pattern)
++		if re.NumSubexp() != len(tt.names)-1 || !slices.Equal(re.SubexpNames(), tt.names) {
++			t.Errorf("%q got %d subexpressions and names %q, want %q", tt.pattern, re.NumSubexp(), re.SubexpNames(), tt.names)
++		}
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -654,11 +654,6 @@
+ 	}
+ }
+ 
+-// doMatch reports whether either r, b or s match the regexp.
+-func (re *Regexp) doMatch(r io.RuneReader, b []byte, s string) bool {
+-	return re.find(r, b, s, 0, 0, nil) != nil
+-}
+-
+ // find finds the leftmost match in the input, appends the position
+ // of its subexpressions to dstCap and returns dstCap.
+ //
+diff --git a/src/regexp/quote_test.go b/src/regexp/quote_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/quote_test.go
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestQuoteMetaBytes covers the entire lookup table, including malformed UTF-8.
++func TestQuoteMetaBytes(t *testing.T) {
++	for n := 0; n <= 255; n++ {
++		s := string([]byte{byte(n)})
++		want := s
++		if strings.IndexByte(`\.+*?()|[]{}^$`, byte(n)) >= 0 {
++			want = "\\" + s
++		}
++		if got := QuoteMeta(s); got != want {
++			t.Fatalf("byte %02x yielded %q, want %q", n, got, want)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -167,8 +167,10 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	maxCap := re.MaxCap()
++	// CapNames includes an entry for the whole match and for
++	// every capture, even those removed by Simplify.
+ 	capNames := re.CapNames()
++	maxCap := len(capNames) - 1
+ 
+ 	original := re
+ 	re = re.Simplify()
+@@ -267,8 +269,8 @@
+ // Pools of *machine for use during (*Regexp).find,
+ // split up by the size of the execution queues.
+ // matchPool[i] machines have queue size matchSize[i].
+-// On a 64-bit system each queue entry is 16 bytes,
+-// so matchPool[0] has 16*2*128 = 4kB queues, etc.
++// Each queue reserves a visit mark and a thread pointer per
++// instruction, or 12 bytes per instruction on a 64-bit system.
+ // The final matchPool is a catch-all for very large queues.
+ var (
+ 	matchSize = [...]int{128, 512, 2048, 16384, 0}
+@@ -547,19 +549,19 @@
+ // MatchReader reports whether the text returned by the [io.RuneReader]
+ // contains any match of the regular expression re.
+ func (re *Regexp) MatchReader(r io.RuneReader) bool {
+-	return re.doMatch(r, nil, "")
++	return re.find(r, nil, "", 0, 0, nil) != nil
+ }
+ 
+ // MatchString reports whether the string s
+ // contains any match of the regular expression re.
+ func (re *Regexp) MatchString(s string) bool {
+-	return re.doMatch(nil, nil, s)
++	return len(s) >= re.minInputLen && re.find(nil, nil, s, 0, 0, nil) != nil
+ }
+ 
+ // Match reports whether the byte slice b
+ // contains any match of the regular expression re.
+ func (re *Regexp) Match(b []byte) bool {
+-	return re.doMatch(nil, b, "")
++	return len(b) >= re.minInputLen && re.find(nil, b, "", 0, 0, nil) != nil
+ }
+ 
+ // MatchReader reports whether the text returned by the [io.RuneReader]
+@@ -731,17 +733,18 @@
+ 	})
+ }
+ 
+-// Bitmap used by func special to check whether a character needs to be escaped.
+-var specialBytes [16]byte
++// specialBytes covers all byte values so QuoteMeta can test a byte
++// without a separate ASCII check.
++var specialBytes [256]bool
+ 
+ // special reports whether byte b needs to be escaped by QuoteMeta.
+ func special(b byte) bool {
+-	return b < utf8.RuneSelf && specialBytes[b%16]&(1<<(b/16)) != 0
++	return specialBytes[b]
+ }
+ 
+ func init() {
+ 	for _, b := range []byte(`\.+*?()|[]{}^$`) {
+-		specialBytes[b%16] |= 1 << (b / 16)
++		specialBytes[b] = true
+ 	}
+ }
+ 
+diff --git a/src/regexp/rune_test.go b/src/regexp/rune_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/rune_test.go
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"testing"
++)
++
++// TestBacktrackRange compares interval endpoints, gaps and invalid UTF-8 with the NFA.
++func TestBacktrackRange(t *testing.T) {
++	for _, pat := range []string{`([a-z]+)`, `([α-ω]+)`, `([\x00-\x7f]+)`, `([\x{fffc}-\x{fffe}]+)`, `([a-bd-z]+)`, `((?i:k)+)`, `.bc(d|e)*$`, `.bc(?:d|e)*$`} {
++		re := MustCompile(pat)
++		re.plan = nil
++		re.window = byteWindow{}
++		ref := *re
++		ref.maxBitStateLen = 0
++		for _, s := range []string{"", "a", "αω", "`abcxyz{", "\x00!\x7f\x80\xff界KKk", "abcddddddeeeededd", "abcdddx"} {
++			want := ref.FindAllStringSubmatchIndex(s, -1)
++			if re.MatchString(s) != (len(want) != 0) || re.Match([]byte(s)) != (len(want) != 0) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), want) {
++				t.Fatalf("%q on %q disagrees with NFA", pat, s)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/syntax/compile.go b/src/regexp/syntax/compile.go
+--- a/src/regexp/syntax/compile.go
++++ b/src/regexp/syntax/compile.go
+@@ -70,15 +70,25 @@
+ // The regexp should have been simplified already (returned from re.Simplify).
+ func Compile(re *Regexp) (*Prog, error) {
+ 	var c compiler
+-	c.init()
++	c.init(re)
+ 	f := c.compile(re)
+ 	f.out.patch(c.p, c.inst(InstMatch).i)
+ 	c.p.Start = int(f.i)
+ 	return c.p, nil
+ }
+ 
+-func (c *compiler) init() {
+-	c.p = new(Prog)
++func (c *compiler) init(re *Regexp) {
++	// Every program needs InstFail and InstMatch. A literal adds
++	// one instruction per rune. Start other compound expressions
++	// with room for the first few instructions.
++	n := 2
++	switch re.Op {
++	case OpLiteral:
++		n += len(re.Rune)
++	case OpConcat, OpCapture:
++		n = 4
++	}
++	c.p = &Prog{Inst: make([]Inst, 0, n)}
+ 	c.p.NumCap = 2 // implicit ( and ) for whole match $0
+ 	c.inst(InstFail)
+ }

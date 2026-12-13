@@ -1,0 +1,83 @@
+diff --git a/src/regexp/compile_test.go b/src/regexp/compile_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/compile_test.go
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"slices"
++	"testing"
++)
++
++// TestCompileCaptures checks that Simplify cannot change the numbered slots.
++func TestCompileCaptures(t *testing.T) {
++	for _, tt := range []struct {
++		pattern string
++		names   []string
++	}{
++		{"", []string{""}},
++		{"abc", []string{""}},
++		{"(界)", []string{"", ""}},
++		{"[ab]+", []string{""}},
++		{"a(b){0}", []string{"", ""}},
++		{"(?P<x>a)(b)(?P<x>c){0}", []string{"", "x", "", "x"}},
++		{"(?P<gone>a){0}(?P<kept>b)", []string{"", "gone", "kept"}},
++	} {
++		re := MustCompile(tt.pattern)
++		if re.NumSubexp() != len(tt.names)-1 || !slices.Equal(re.SubexpNames(), tt.names) {
++			t.Errorf("%q got %d subexpressions and names %q, want %q", tt.pattern, re.NumSubexp(), re.SubexpNames(), tt.names)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -168,8 +168,10 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	maxCap := re.MaxCap()
++	// CapNames includes an entry for the whole match and for
++	// every capture, even those removed by Simplify.
+ 	capNames := re.CapNames()
++	maxCap := len(capNames) - 1
+ 
+ 	re = re.Simplify()
+ 	prog, err := syntax.Compile(re)
+diff --git a/src/regexp/syntax/compile.go b/src/regexp/syntax/compile.go
+--- a/src/regexp/syntax/compile.go
++++ b/src/regexp/syntax/compile.go
+@@ -70,15 +70,25 @@
+ // The regexp should have been simplified already (returned from re.Simplify).
+ func Compile(re *Regexp) (*Prog, error) {
+ 	var c compiler
+-	c.init()
++	c.init(re)
+ 	f := c.compile(re)
+ 	f.out.patch(c.p, c.inst(InstMatch).i)
+ 	c.p.Start = int(f.i)
+ 	return c.p, nil
+ }
+ 
+-func (c *compiler) init() {
+-	c.p = new(Prog)
++func (c *compiler) init(re *Regexp) {
++	// Every program needs InstFail and InstMatch. A literal adds
++	// one instruction per rune. Start other compound expressions
++	// with room for the first few instructions.
++	n := 2
++	switch re.Op {
++	case OpLiteral:
++		n += len(re.Rune)
++	case OpConcat, OpCapture:
++		n = 4
++	}
++	c.p = &Prog{Inst: make([]Inst, 0, n)}
+ 	c.p.NumCap = 2 // implicit ( and ) for whole match $0
+ 	c.inst(InstFail)
+ }

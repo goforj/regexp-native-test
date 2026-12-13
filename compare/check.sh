@@ -68,6 +68,13 @@ bootstrap() {
         exit 0
     fi
     (cd "$work/stock/src" && ./make.bash)
+    if test "$SUITE" = timings; then
+        cd "$in"
+        sha256sum short.patch compile-small.patch quote-small.patch timings.sh gap_test.go
+        sha256sum "$work/stock/src/regexp/syntax/compile.go"
+        source ./timings.sh
+        exit 0
+    fi
     if test "$SUITE" = controls; then
         cd "$in"
         source ./controls.sh

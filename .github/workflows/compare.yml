@@ -1,7 +1,7 @@
-name: Compare regexp queue changes with stock Go and Rust
+name: Compare regexp compilation, matching and quoting
 on:
   push:
-    branches: [validate-search-documents]
+    branches: [validate-search-compilation]
 permissions:
   contents: read
 jobs:
@@ -13,11 +13,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: panel
+            suite: timings
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: panel
+            suite: timings
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
