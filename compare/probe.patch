@@ -6,10 +6,10 @@ diff --git a/src/regexp/exact_test.go b/src/regexp/exact_test.go
  	}
  }
 +
-+// TestLiteralProbeShift compares every mismatch position, including
++// TestLiteralProbeShift checks mismatches after the leading byte, including
 +// offsets inside a multibyte rune and a different byte near the end.
 +func TestLiteralProbeShift(t *testing.T) {
-+	for _, lit := range []string{"abc", "aba", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "Шерлок Холмс", "夏洛克·福尔摩斯", "a\xffz"} {
++	for _, lit := range []string{"abc", "aba", "aaaaaaaaaaaa", "aabbccddeeff", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "Шерлок Холмс", "夏洛克·福尔摩斯", "a\xffz"} {
 +		for i := 1; i < len(lit); i++ {
 +			miss := []byte(lit)
 +			miss[i] ^= 1
@@ -42,85 +42,81 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
 diff --git a/src/regexp/literal.go b/src/regexp/literal.go
 --- a/src/regexp/literal.go
 +++ b/src/regexp/literal.go
-@@ -10,9 +10,9 @@
+@@ -8,12 +8,16 @@
+ 	"bytes"
+ 	"internal/bytealg"
  	"strings"
++	"unicode/utf8"
  )
  
--// indexLiteral switches to the native substring search on frequent false
--// starts. Probe again after each block so that a dense prefix cannot force
--// the slower scan over a long suffix with no occurrences of the first byte.
-+// indexLiteral probes a different byte when the leading byte gives
-+// frequent false starts. All possible matches contain the chosen byte
-+// at the same offset, even when the literal contains multibyte runes.
+ // indexLiteral switches to the native substring search on frequent false
+ // starts. Probe again after each block so that a dense prefix cannot force
+ // the slower scan over a long suffix with no occurrences of the first byte.
  func indexLiteral[S string | []byte](s S, lit string) int {
++	if len(lit) > 11 && len(lit) <= 32 && len(s) >= 128 {
++		return indexLongLiteral(s, lit)
++	}
  	if len(lit) < 2 || len(lit) > bytealg.MaxLen || len(s) < 128 {
  		switch v := any(s).(type) {
-@@ -23,14 +23,14 @@
- 		}
- 	}
- 	end := len(s) - len(lit) + 1
--	near := false
-+	probe, misses := 0, 0
- 	for pos := 0; pos < end; {
- 		var delta int
- 		switch v := any(s).(type) {
  		case string:
--			delta = strings.IndexByte(v[pos:end], lit[0])
-+			delta = strings.IndexByte(v[pos+probe:end+probe], lit[probe])
- 		case []byte:
--			delta = bytes.IndexByte(v[pos:end], lit[0])
-+			delta = bytes.IndexByte(v[pos+probe:end+probe], lit[probe])
- 		}
- 		if delta < 0 {
- 			return -1
-@@ -41,12 +41,36 @@
- 		}
- 		pos++
- 		if delta >= 128 {
--			near = false
-+			misses = 0
- 			continue
- 		}
--		if !near || pos == end {
--			near = true
-+		misses++
-+		if misses == 2 {
-+			// Try the last mismatching byte. This also avoids searching
-+			// for the same common lead byte in a long repeated prefix.
-+			for j := len(lit) - 1; j > 0; j-- {
-+				if lit[j] != s[pos-1+j] {
-+					probe = j
-+					break
-+				}
-+			}
- 			continue
-+		}
-+		if misses < 4 || pos == end {
-+			continue
-+		}
-+		if len(lit) > 11 {
-+			var i int
-+			switch v := any(s).(type) {
-+			case string:
-+				i = strings.Index(v[pos:], lit)
-+			case []byte:
-+				i = bytes.Index(v[pos:], []byte(lit))
-+			}
-+			if i < 0 {
-+				return -1
-+			}
-+			return pos + i
- 		}
- 
- 		// Limit the number of starts, keeping the entire last candidate.
-@@ -62,6 +86,7 @@
- 			return pos + delta
- 		}
- 		pos = next
-+		probe, misses = 0, 0
+@@ -65,3 +69,57 @@
  	}
  	return -1
  }
++
++// indexLongLiteral uses a continuation byte to distinguish runes with
++// the same UTF-8 lead byte. For a repetitive prefix, the first different
++// byte can rule out an entire run without comparing the prefix each time.
++func indexLongLiteral[S string | []byte](s S, lit string) int {
++	pos, offset := 0, 0
++	if lit[0] >= utf8.RuneSelf {
++		offset = 1
++	} else if lit[0] == lit[1] {
++		for offset < len(lit) && lit[offset] == lit[0] {
++			offset++
++		}
++	}
++	if offset > 0 && offset < len(lit) {
++		end := len(s) - len(lit) + 1
++		misses := 0
++		for pos < end {
++			var n int
++			switch v := any(s).(type) {
++			case string:
++				n = strings.IndexByte(v[pos+offset:end+offset], lit[offset])
++			case []byte:
++				n = bytes.IndexByte(v[pos+offset:end+offset], lit[offset])
++			}
++			if n < 0 {
++				return -1
++			}
++			pos += n
++			if string(s[pos:pos+len(lit)]) == lit {
++				return pos
++			}
++			pos++
++			if n >= 128 {
++				misses = 0
++			} else {
++				misses++
++				if misses == 2 {
++					break
++				}
++			}
++		}
++	}
++	var n int
++	switch v := any(s).(type) {
++	case string:
++		n = strings.Index(v[pos:], lit)
++	case []byte:
++		n = bytes.Index(v[pos:], []byte(lit))
++	}
++	if n < 0 {
++		return -1
++	}
++	return pos + n
++}
 diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
 --- a/src/regexp/starts_simd.go
 +++ b/src/regexp/starts_simd.go

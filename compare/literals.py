@@ -22,6 +22,10 @@ add('first-common','abc','abb'*36000+'abc')
 add('both-common','aaa','aab'*36000+'aaa')
 add('mixed-utf8','文件编号','文档内容是什么？'*20000+'文件编号')
 add('switch','abc',('abd'*2+'c'*250+'abcd'+'a'*30)*200)
+add('long-equal','a'*16,'a'*65536)
+add('frequent-continuation','Шерлок Холмс','Ш'*90000+'Шерлок Холмс')
+add('rare-leading','Шерлок Холмс','è'*90000+'Шерлок Холмс')
+add('repeated-first','aabbbbbbbbbbbb','b'*90000+'aabbbbbbbbbbbb')
 names=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:

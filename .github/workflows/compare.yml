@@ -1,7 +1,7 @@
-name: Compare adaptive literal probes on Linux
+name: Compare long literal searches on Linux
 on:
   push:
-    branches: [validate-probe]
+    branches: [validate-literal-byte]
 permissions:
   contents: read
 jobs:
