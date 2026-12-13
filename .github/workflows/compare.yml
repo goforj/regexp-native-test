@@ -1,7 +1,7 @@
-name: Verify combined search improvements against stock and Rust
+name: Check regexp capture padding during iteration
 on:
   push:
-    branches: [validate-integrated]
+    branches: [validate-padding]
 permissions:
   contents: read
 jobs:
@@ -18,10 +18,6 @@ jobs:
             arch: arm64
             os: linux
             suite: package
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: distribution
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
