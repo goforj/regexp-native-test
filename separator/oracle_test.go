@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"reflect"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
@@ -37,19 +38,17 @@ func TestClassOracle(t *testing.T) {
 				}
 				// POSIX parses +? as an optional repetition and allows an empty run.
 				if mode == 2 && strings.Contains(pre, "+?") {
-					if re.classPC != 0 {
+					if class, _ := initialClass(re.prog); class != nil {
 						t.Fatalf("optional run optimized %q", expr)
 					}
 					continue
 				}
-				if re.classPC == 0 {
+				if class, _ := initialClass(re.prog); class == nil {
 					t.Fatalf("pattern missed %q mode %d", expr, mode)
 				}
 				programs++
 				re.maxBitStateLen = 0
-				off := *re
-				off.classPC = 0
-				off.searchRune = endOfText
+				off := withoutClass(re)
 				for j := 0; j < 256; j++ {
 					var text strings.Builder
 					text.WriteByte(byte(j))
@@ -84,4 +83,14 @@ func TestClassOracle(t *testing.T) {
 		}
 	}
 	t.Logf("%d programs and modes, %d comparisons", programs, cases)
+}
+
+// withoutClass adds a no-op before the pattern to force ordinary NFA matching.
+func withoutClass(re *Regexp) *Regexp {
+	off := *re
+	prog := *re.prog
+	prog.Inst = append(prog.Inst[:len(prog.Inst):len(prog.Inst)], syntax.Inst{Op: syntax.InstNop, Out: uint32(prog.Start)})
+	prog.Start = len(prog.Inst) - 1
+	off.prog = &prog
+	return &off
 }

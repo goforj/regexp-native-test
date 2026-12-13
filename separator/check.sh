@@ -50,7 +50,8 @@ build() (
     go test -count=1 regexp/...
     if [ "$side" = trial ]; then
         cp oracle_test.go "$GOROOT/src/regexp/interior_oracle_test.go"
-        go test -v -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle)$' regexp
+        cp exhaustive_test.go "$GOROOT/src/regexp/interior_exhaustive_test.go"
+        go test -v -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle|SeparatorExhaustive)$' regexp
         go vet regexp/...
         go test -race -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle)$' regexp
         if [ "$TARGET:$SYSTEM" = amd64:linux ]; then
