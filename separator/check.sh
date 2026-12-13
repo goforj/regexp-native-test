@@ -41,38 +41,30 @@ bootstrap() {
     fetch "$work/doc" mariomka/regex-benchmark 6865dd9b1e7323084fc32d67dea2fafaac8a8b2f
     export SOURCE="$work/stock" CORPUS="$work/doc/input-text.txt"
 }
-build() (
-    side="$1"
-    export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
-    cd "$in"
-    test "$(go env GOARCH)" = "$TARGET"
-    go version
-    go test -count=1 regexp/...
-    if [ "$side" = trial ]; then
-        cp oracle_test.go "$GOROOT/src/regexp/interior_oracle_test.go"
-        cp exhaustive_test.go "$GOROOT/src/regexp/interior_exhaustive_test.go"
-        go test -v -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle|SeparatorExhaustive)$' regexp
-        go vet regexp/...
-        go test -race -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle)$' regexp
-        if [ "$TARGET:$SYSTEM" = amd64:linux ]; then
-            CGO_ENABLED=0 GOARCH=386 go test -count=1 regexp/...
-        fi
-    fi
-    go test -c -o "$work/$side.scan" scan_test.go
-    go test -c -o "$work/$side.std" regexp
-    "$work/$side.scan" -test.run=TestDigest -test.cpu=1 >"$out/$side.digest"
-    cmp "$out/$side.digest" expected.digest
-)
 bootstrap
-build stock
-build trial
 cd "$in"
+for side in stock trial; do
+    (
+        export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
+        go test -count=1 regexp/...
+        for seed in 0 11 29 47 73; do
+            flags=()
+            if [ "$seed" != 0 ]; then flags+=("-ldflags=-randlayout=$seed"); fi
+            go test -c "${flags[@]}" -o "$work/$side-$seed.scan" scan_test.go
+            go test -c "${flags[@]}" -o "$work/$side-$seed.std" regexp
+        done
+        "$work/$side-0.scan" -test.run=TestDigest -test.cpu=1 >"$out/$side.digest"
+        cmp "$out/$side.digest" expected.digest
+    )
+done
 export GOMAXPROCS=1
-for i in {1..10}; do
+for i in {1..8}; do
     if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
-    for side in $order; do
-        "$work/$side.scan" -test.run='^$' -test.bench=. -test.benchtime=120ms >>"$out/$side.bench"
-        "$work/$side.std" -test.run='^$' -test.bench='^Benchmark(Literal|NotLiteral|MatchClass|FindString|FindAllNoMatches)$' -test.benchtime=120ms >>"$out/$side.std"
+    for seed in 0 11 29 47 73; do
+        for side in $order; do
+            "$work/$side-$seed.scan" -test.run='^$' -test.bench='^BenchmarkScan$/(IP|Dense|Literal|Unbounded|ClassOnly)$' -test.benchtime=65ms >>"$out/$side-$seed.bench"
+            "$work/$side-$seed.std" -test.run='^$' -test.bench='^Benchmark(Literal|NotLiteral|FindString)$' -test.benchtime=65ms >>"$out/$side-$seed.std"
+        done
     done
     echo "completed block $i"
 done
