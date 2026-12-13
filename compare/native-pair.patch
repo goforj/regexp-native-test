@@ -1,0 +1,568 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -830,9 +830,9 @@
+ 			remaining := len(s) + len(b) - pos
+ 			if len(re.prefix) >= 2 && remaining >= 128 && (len(re.prefix) <= 11 || probeLong(re.prefix) || useLiteralFilter(remaining, re.prefix)) {
+ 				if b != nil {
+-					start = indexLiteral(b[pos:], re.prefix)
++					start = indexComplete(b[pos:], re.prefix)
+ 				} else {
+-					start = indexLiteral(s[pos:], re.prefix)
++					start = indexComplete(s[pos:], re.prefix)
+ 				}
+ 			} else if b != nil {
+ 				start = bytes.Index(b[pos:], re.prefixBytes)
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -17,27 +17,30 @@
+ 	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && !probeLong(lit) && literalSIMD()
+ }
+ 
+-// indexLiteral filters candidate starts using two exact bytes. Keep
+-// short inputs and long needles on the ordinary substring search.
+-func indexLiteral[S string | []byte](s S, lit string) int {
++// indexComplete limits pair filtering to whole expressions. Prefix
++// probes already pay for suffix verification at every candidate.
++func indexComplete[S string | []byte](s S, lit string) int {
++	if len(lit) > 0 && len(s) >= len(lit) && string(s[:len(lit)]) == lit {
++		return 0
++	}
+ 	if useLiteralFilter(len(s), lit) {
+ 		at, done := filterLiteral(s, lit)
+ 		if done {
+ 			return at
+ 		}
+-		i := indexLiteralFallback(s[at:], lit)
++		i := indexLiteral(s[at:], lit)
+ 		if i < 0 {
+ 			return -1
+ 		}
+ 		return at + i
+ 	}
+-	return indexLiteralFallback(s, lit)
++	return indexLiteral(s, lit)
+ }
+ 
+-// indexLiteralFallback switches to the native substring search on frequent false
++// indexLiteral switches to the native substring search on frequent false
+ // starts. Probe again after each block so that a dense prefix cannot force
+ // the slower scan over a long suffix with no occurrences of the first byte.
+-func indexLiteralFallback[S string | []byte](s S, lit string) int {
++func indexLiteral[S string | []byte](s S, lit string) int {
+ 	if len(lit) > 11 && len(s) >= 128 && probeLong(lit) {
+ 		return indexLongLiteral(s, lit)
+ 	}
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -2,35 +2,55 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build goexperiment.simdstable && (amd64 || arm64)
++//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
+ 
+ package regexp
+ 
+ import (
+ 	"bytes"
+-	"unsafe"
++	"strings"
+ )
+ 
+-// filterLiteral returns a match, or the earliest start still to examine.
+-// Only the read-only search below can see the string's backing bytes.
+-func filterLiteral[S string | []byte](s S, lit string) (int, bool) {
+-	var b []byte
++// pairString returns the earliest i with s[i] == a and s[i+off] == b,
++// or -1 if no such pair exists. The caller supplies at least 64 starts.
++//
++//go:noescape
++func pairString(s string, off int, a, b byte) int
++
++// pairBytes is the byte-slice counterpart of pairString.
++//
++//go:noescape
++func pairBytes(s []byte, off int, a, b byte) int
++
++// literalLead skips long stretches without the leading byte.
++func literalLead[S string | []byte](s S, c byte) int {
+ 	switch v := any(s).(type) {
+ 	case string:
+-		b = unsafe.Slice(unsafe.StringData(v), len(v))
++		return strings.IndexByte(v, c)
+ 	case []byte:
+-		b = v
++		return bytes.IndexByte(v, c)
+ 	}
+-	end := len(b) - len(lit) + 1
+-	i := bytes.IndexByte(b[:end], lit[0])
+-	if i < 0 || string(b[i:i+len(lit)]) == lit {
++	return -1
++}
++
++// filterLiteral tests two bytes per candidate. Only a full comparison
++// can accept a match. Returning false leaves the earliest untested start
++// to the ordinary algorithm, including any incomplete final window.
++func filterLiteral[S string | []byte](s S, lit string) (int, bool) {
++	end := len(s) - len(lit) + 1
++	i := literalLead(s[:end], lit[0])
++	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
+ 	}
+-	// An isolated first byte is already a good filter.
+ 	if i >= 512 {
+-		// The standard search also skips to occurrences of the first
+-		// byte. A rare lead does not justify another sampling phase.
+-		next := bytes.Index(b[i+1:], []byte(lit))
++		// On sparse input, the standard search can skip most starts.
++		var next int
++		switch v := any(s).(type) {
++		case string:
++			next = strings.Index(v[i+1:], lit)
++		case []byte:
++			next = bytes.Index(v[i+1:], []byte(lit))
++		}
+ 		if next < 0 {
+ 			return -1, true
+ 		}
+@@ -50,21 +70,41 @@
+ 			}
+ 		}
+ 	}
+-	// A short burst at the start need not predict the rest of the
+-	// input. Between blocks, skip any gap without a leading byte.
++	last, close := -1, 0
+ 	pos := i + 1
+-	for end-pos > 1024 {
+-		limit := pos + 1024
+-		at, done := scanLiteral(b, lit, pos, off, limit)
+-		if done || limit-at >= 64 {
+-			return at, done
++	for end-pos >= 64 {
++		// Recheck the density between blocks. A cluster near the start
++		// should not force a pair scan over a long sparse suffix.
++		stop := pos + min(1024, end-pos)
++		var delta int
++		switch v := any(s[pos : stop+off]).(type) {
++		case string:
++			delta = pairString(v, off, lit[0], lit[off])
++		case []byte:
++			delta = pairBytes(v, off, lit[0], lit[off])
+ 		}
+-		// A partial final window may still contain a match.
+-		n := bytes.IndexByte(b[at:end], lit[0])
+-		if n < 0 {
+-			return -1, true
++		if delta < 0 {
++			n := literalLead(s[stop:end], lit[0])
++			if n < 0 {
++				return -1, true
++			}
++			pos = stop + n
++			continue
+ 		}
+-		pos = at + n
++		pos += delta
++		if string(s[pos:pos+len(lit)]) == lit {
++			return pos, true
++		}
++		if last >= 0 && pos-last < 32 {
++			close++
++			if close == 4 {
++				return pos + 1, false
++			}
++		} else {
++			close = 0
++		}
++		last = pos
++		pos++
+ 	}
+-	return scanLiteral(b, lit, pos, off, end)
++	return pos, false
+ }
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -2,57 +2,11 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build goexperiment.simdstable
++//go:build goexperiment.simdstable && !race && !msan && !asan
+ 
+ package regexp
+ 
+-import (
+-	"math/bits"
+-	"simd/archsimd"
+-)
++import "simd/archsimd"
+ 
+-// literalSIMD checks the vector operations required by scanLiteral.
+-func literalSIMD() bool {
+-	return archsimd.X86.AVX2()
+-}
+-
+-// scanLiteral tests only complete windows. Allow isolated clusters
+-// of false positives, but stop after four consecutive short gaps.
+-func scanLiteral(b []byte, lit string, pos, off, end int) (int, bool) {
+-	a := archsimd.BroadcastUint8x32(lit[0])
+-	z := archsimd.BroadcastUint8x32(lit[off])
+-	last, close := -1, 0
+-	// Both slices have one byte per complete candidate. Advancing
+-	// them together keeps each load within its own checked window.
+-	left, right := b[pos:end], b[pos+off:end+off]
+-	for len(left) >= 64 && len(right) >= 64 {
+-		x := archsimd.LoadUint8x32(left)
+-		y := archsimd.LoadUint8x32(right)
+-		first := x.Equal(a).And(y.Equal(z))
+-		u := archsimd.LoadUint8x32(left[32:])
+-		v := archsimd.LoadUint8x32(right[32:])
+-		second := u.Equal(a).And(v.Equal(z))
+-		hits := uint64(first.ToBits()) | uint64(second.ToBits())<<32
+-		if hits == 0 {
+-			left, right = left[64:], right[64:]
+-			continue
+-		}
+-		pos = end - len(left)
+-		pos += bits.TrailingZeros64(hits)
+-		if string(b[pos:pos+len(lit)]) == lit {
+-			return pos, true
+-		}
+-		if last >= 0 && pos-last < 32 {
+-			close++
+-			if close == 4 {
+-				return pos + 1, false
+-			}
+-		} else {
+-			close = 0
+-		}
+-		last = pos
+-		pos++
+-		left, right = b[pos:end], b[pos+off:end+off]
+-	}
+-	return end - len(left), false
+-}
++// literalSIMD requires the AVX2 instructions used by the pair scanner.
++func literalSIMD() bool { return archsimd.X86.AVX2() }
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -2,60 +2,9 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build goexperiment.simdstable
++//go:build goexperiment.simdstable && !race && !msan && !asan
+ 
+ package regexp
+ 
+-import (
+-	"simd"
+-)
+-
+-// literalSIMD checks the vector operations required by scanLiteral.
+-func literalSIMD() bool {
+-	var v simd.Uint8s
+-	return !simd.Emulated() && v.Len() == 16
+-}
+-
+-// scanLiteral tests only complete windows. Allow isolated clusters
+-// of false positives, but stop after four consecutive short gaps.
+-func scanLiteral(b []byte, lit string, pos, off, end int) (int, bool) {
+-	a := simd.BroadcastUint8s(lit[0])
+-	z := simd.BroadcastUint8s(lit[off])
+-	last, close := -1, 0
+-	// Both slices have one byte per complete candidate. Advancing
+-	// them together keeps each load within its own checked window.
+-	left, right := b[pos:end], b[pos+off:end+off]
+-	for len(left) >= 32 && len(right) >= 32 {
+-		x := simd.LoadUint8s(left)
+-		y := simd.LoadUint8s(right)
+-		first := x.Equal(a).And(y.Equal(z))
+-		u := simd.LoadUint8s(left[16:])
+-		v := simd.LoadUint8s(right[16:])
+-		second := u.Equal(a).And(v.Equal(z))
+-		if !first.Or(second).Any() {
+-			left, right = left[32:], right[32:]
+-			continue
+-		}
+-		pos = end - len(left)
+-		if first.Any() {
+-			pos += first.TrailingZeros()
+-		} else {
+-			pos += 16 + second.TrailingZeros()
+-		}
+-		if string(b[pos:pos+len(lit)]) == lit {
+-			return pos, true
+-		}
+-		if last >= 0 && pos-last < 32 {
+-			close++
+-			if close == 4 {
+-				return pos + 1, false
+-			}
+-		} else {
+-			close = 0
+-		}
+-		last = pos
+-		pos++
+-		left, right = b[pos:end], b[pos+off:end+off]
+-	}
+-	return end - len(left), false
+-}
++// literalSIMD is available on every supported arm64 processor.
++func literalSIMD() bool { return true }
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+--- a/src/regexp/literal_filter_stub.go
++++ b/src/regexp/literal_filter_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !goexperiment.simdstable || (!amd64 && !arm64)
++//go:build !goexperiment.simdstable || race || msan || asan || (!amd64 && !arm64)
+ 
+ package regexp
+ 
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+--- a/src/regexp/literal_filter_test.go
++++ b/src/regexp/literal_filter_test.go
+@@ -25,7 +25,7 @@
+ 						want := strings.Index(input, lit)
+ 						buf := []byte("!" + input)
+ 						raw := buf[1:len(buf):len(buf)]
+-						if i, j := indexLiteral(input, lit), indexLiteral(raw, lit); i != want || j != want || !bytes.Equal(raw, []byte(input)) {
++						if i, j := indexComplete(input, lit), indexComplete(raw, lit); i != want || j != want || !bytes.Equal(raw, []byte(input)) {
+ 							t.Fatalf("literal %q length %d lead %d gap %d string %d bytes %d want %d", lit, len(input), lead, gap, i, j, want)
+ 						}
+ 					}
+@@ -36,7 +36,7 @@
+ }
+ 
+ // TestLiteralRoute exercises only public searches for complete literals
+-// beyond the short-needle limit. Coverage of scanLiteral in this test
++// beyond the short-needle limit. Coverage of filterLiteral in this test
+ // distinguishes vector dispatch from a correct but unintended fallback.
+ func TestLiteralRoute(t *testing.T) {
+ 	for _, name := range []string{"context.Context", "package_that_does_not_exist", "abcdefghijkl", "abcdefghijklmnopqrstuvwxyz012345"} {
+diff --git a/src/regexp/literal_pair_amd64.s b/src/regexp/literal_pair_amd64.s
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_amd64.s
+@@ -0,0 +1,69 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++#include "textflag.h"
++
++TEXT ·pairString(SB),NOSPLIT,$0-40
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ off+16(FP), DX
++	MOVBLZX a+24(FP), AX
++	MOVBLZX b+25(FP), BX
++	LEAQ ret+32(FP), R11
++	JMP pairBody<>(SB)
++
++TEXT ·pairBytes(SB),NOSPLIT,$0-48
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ off+24(FP), DX
++	MOVBLZX a+32(FP), AX
++	MOVBLZX b+33(FP), BX
++	LEAQ ret+40(FP), R11
++	JMP pairBody<>(SB)
++
++// pairBody checks 64 possible starts per iteration. The last iteration
++// may overlap its predecessor so no load crosses the end of the input.
++TEXT pairBody<>(SB),NOSPLIT,$0
++	MOVQ DI, R8
++	SUBQ DX, CX
++	LEAQ -64(DI)(CX*1), R9
++	MOVD AX, X0
++	MOVD BX, X1
++	VPBROADCASTB X0, Y0
++	VPBROADCASTB X1, Y1
++	PCALIGN $16
++loop:
++	VPCMPEQB (DI), Y0, Y2
++	VPCMPEQB (DI)(DX*1), Y1, Y3
++	VPCMPEQB 32(DI), Y0, Y4
++	VPCMPEQB 32(DI)(DX*1), Y1, Y5
++	VPAND Y3, Y2, Y2
++	VPAND Y5, Y4, Y4
++	VPOR Y2, Y4, Y6
++	VPMOVMSKB Y6, AX
++	TESTL AX, AX
++	JNE found
++	CMPQ DI, R9
++	JAE miss
++	ADDQ $64, DI
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	JMP loop
++found:
++	VPMOVMSKB Y2, AX
++	VPMOVMSKB Y4, BX
++	SHLQ $32, BX
++	ORQ BX, AX
++	BSFQ AX, AX
++	SUBQ R8, DI
++	ADDQ DI, AX
++	JMP done
++miss:
++	MOVQ $-1, AX
++done:
++	VZEROUPPER
++	MOVQ AX, (R11)
++	RET
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_arm64.s
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++#include "textflag.h"
++
++TEXT ·pairString(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD off+16(FP), R2
++	MOVBU a+24(FP), R3
++	MOVBU b+25(FP), R4
++	MOVD $ret+32(FP), R11
++	B pairBody<>(SB)
++
++TEXT ·pairBytes(SB),NOSPLIT,$0-48
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD off+24(FP), R2
++	MOVBU a+32(FP), R3
++	MOVBU b+33(FP), R4
++	MOVD $ret+40(FP), R11
++	B pairBody<>(SB)
++
++// pairBody advances in 32-byte groups, overlapping the last two
++// windows when needed to keep each vector load inside the input.
++TEXT pairBody<>(SB),NOSPLIT,$0
++	MOVD R0, R8
++	SUB R2, R1, R1
++	SUB $32, R1
++	ADD R0, R1, R9
++	VDUP R3, V0.B16
++	VDUP R4, V1.B16
++	PCALIGN $16
++loop:
++	ADD R2, R0, R3
++	VLD1 (R0), [V2.B16, V3.B16]
++	VLD1 (R3), [V4.B16, V5.B16]
++	VCMEQ V0.B16, V2.B16, V2.B16
++	VCMEQ V0.B16, V3.B16, V3.B16
++	VCMEQ V1.B16, V4.B16, V4.B16
++	VCMEQ V1.B16, V5.B16, V5.B16
++	VAND V2.B16, V4.B16, V2.B16
++	VAND V3.B16, V5.B16, V3.B16
++	VORR V2.B16, V3.B16, V6.B16
++	VSHRN $4, V6.H8, V6.B8
++	VMOV V6.D[0], R6
++	CBNZ R6, found
++	CMP R9, R0
++	BHS miss
++	ADD $32, R0
++	CMP R9, R0
++	CSEL HI, R9, R0, R0
++	B loop
++found:
++	// Each matching byte contributes four bits after narrowing.
++	VSHRN $4, V2.H8, V2.B8
++	VMOV V2.D[0], R5
++	CBNZ R5, first
++	ADD $16, R0
++	MOVD R6, R5
++first:
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, (R11)
++	RET
++miss:
++	MOVD $-1, R0
++	MOVD R0, (R11)
++	RET
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_test.go
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
++
++package regexp
++
++import (
++	"bytes"
++	"testing"
++)
++
++// TestLiteralPair checks each lane, both wrapper layouts, and the overlapped
++// tail against a scalar search, including repeated and non-ASCII bytes.
++func TestLiteralPair(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, chars := range [][2]byte{{0, 255}, {255, 255}, {'a', 'b'}} {
++		a, b := chars[0], chars[1]
++		for off := 1; off <= 31; off++ {
++			for _, size := range []int{64, 65, 95, 96, 97, 127, 128, 129, 1023, 1024} {
++				buf := bytes.Repeat([]byte{'!'}, size+off+31)
++				for i := -1; i < size; i++ {
++					at := (i + 1) & 31
++					raw := buf[at : at+size+off]
++					if i >= 0 {
++						raw[i], raw[i+off] = a, b
++					}
++					if j, k := pairString(string(raw), off, a, b), pairBytes(raw, off, a, b); j != i || k != i {
++						t.Fatalf("size %d off %d want %d, string %d bytes %d", size, off, i, j, k)
++					}
++					if i >= 0 {
++						raw[i], raw[i+off] = '!', '!'
++					}
++				}
++			}
++		}
++	}
++	for n := 64; n < 1088; n++ {
++		raw := make([]byte, n+31)
++		for i := range raw {
++			raw[i] = byte((i*i + i/7 + n) % 13)
++		}
++		for off := 1; off <= 31; off++ {
++			a, b := byte(n%13), byte(off%13)
++			want := -1
++			for i := 0; i < n; i++ {
++				if raw[i] == a && raw[i+off] == b {
++					want = i
++					break
++				}
++			}
++			if j, k := pairString(string(raw[:n+off]), off, a, b), pairBytes(raw[:n+off], off, a, b); j != want || k != want {
++				t.Fatalf("size %d off %d want first %d, string %d bytes %d", n, off, want, j, k)
++			}
++		}
++	}
++}

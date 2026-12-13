@@ -1,7 +1,7 @@
-name: Check long literal dispatch through the public regexp API on native Linux runners
+name: Test native regexp byte-pair search and guarded loads on native Linux runners
 on:
   push:
-    branches: [validate-literal-route]
+    branches: [validate-native-pair]
 permissions:
   contents: read
 jobs:

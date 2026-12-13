@@ -25,10 +25,10 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/delay.patch"
     git -C "$1" apply --whitespace=error "$in/reuse.patch"
     if test "$2" != single; then
-        git -C "$1" apply --whitespace=error "$in/bounded.patch"
+        git -C "$1" apply --whitespace=error "$in/routed.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/route.patch"
+        git -C "$1" apply --whitespace=error "$in/native-pair.patch"
     fi
 }
 bootstrap() {
@@ -51,7 +51,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,bounded,route}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,routed,native-pair}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in single trial probe; do
@@ -65,6 +65,9 @@ cd "$in"
 for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
+    if test "$side" = probe; then
+        cp pair_guard_linux_test.go "$GOROOT/src/regexp/"
+    fi
     if test "$side" = trial || test "$side" = probe; then
         "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|Literal.*|StartFilter|VectorStarts)$' regexp
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
@@ -74,7 +77,7 @@ for side in stock single trial probe; do
     fi
     if test "$side" = probe; then
         "$GOROOT/bin/go" test -count=1 -run '^TestLiteralRoute$' -covermode=count -coverprofile="$out/route.cover" regexp
-        awk -v target="literal_filter_${TARGET}.go:" 'index($1,target) && $3 > 0 {seen++} END {print "covered architecture blocks",seen; exit seen < 4}' "$out/route.cover"
+        awk -v target="literal_filter.go:" 'index($1,target) && $3 > 0 {seen++} END {print "covered filter blocks",seen; exit seen < 4}' "$out/route.cover"
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
         if test "$TARGET" = amd64; then
             GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|Literal)' regexp
@@ -86,12 +89,12 @@ for side in stock single trial probe; do
     cmp "$out/stock.cross" "$out/$side.cross"
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
     if test "$side" = trial || test "$side" = probe; then
-        "$GOROOT/bin/go" tool objdump -s 'regexp\.(scanLiteral|filterLiteral)' "$work/$side.warm" > "$out/$side.loop"
+        "$GOROOT/bin/go" tool objdump -s 'regexp\.(scanLiteral|filterLiteral|pairString|pairBytes)|pairBody' "$work/$side.warm" > "$out/$side.loop"
     fi
 done
 (
     export GOROOT="$work/probe"
-    cp needle_fuzz_test.go "$GOROOT/src/regexp/"
+    cp native_fuzz_test.go "$GOROOT/src/regexp/"
     cd "$GOROOT/src/regexp"
     "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzLiteralDensity$' -fuzztime=25s .
     "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzLiteralClusters$' -fuzztime=25s .
