@@ -1,13 +1,13 @@
 """Balance the order and position of each binary over 12 paired rounds."""
-import subprocess,sys
+import itertools,subprocess,sys
 from pathlib import Path
 work,out=map(Path,sys.argv[1:3])
 cases=[('regexp','^Benchmark(Anchored.*|OnePass.*|NotOnePass.*|Find|FindString)$'),
        ('regexp','^BenchmarkMatch_onepass_regex$/^(1K|32K|1M)$'),
        ('once','^BenchmarkExecution$')]
-sides=['stock','single','marked','both']
+sides=['stock','prefix','single']
 for i in range(12):
-    order=[sides[(i+j)%4] for j in (0,1,3,2)]
+    order=list(list(itertools.permutations(sides))[i%6])
     print('round',i,order,flush=True)
     for side in order:
         with (out/(side+'.txt')).open('a') as stream:

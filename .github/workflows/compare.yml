@@ -1,7 +1,7 @@
 name: Compare one-pass execution on native Linux runners
 on:
   push:
-    branches: [validate-once-bounds]
+    branches: [validate-onepass-comparison]
 permissions:
   contents: read
 jobs:

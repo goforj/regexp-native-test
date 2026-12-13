@@ -38,22 +38,43 @@ bootstrap() {
     python3 install_once.py "$work"
 }
 bootstrap
-for side in stock single marked both; do
+python3 anchored.py "$work" "$out" generate
+export PATTERNS="$work/cases/patterns"
+for side in stock prefix single; do
     export GOROOT="$work/$side"
     echo "testing $side"
-    "$GOROOT/bin/go" test -count=1 -v -run '^Test(OnePassExecution|OnePassReadAhead|LiteralWidth)$' regexp
+    cp plan_test.go "$GOROOT/src/regexp/onepass_panel_test.go"
+    "$GOROOT/bin/go" build -o "$work/$side.bool" boolean.go
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(OnePassExecution|OnePassReadAhead|PanelPlans)$' regexp
     "$GOROOT/bin/go" build -o "$work/$side.cross" once.go
     "$work/$side.cross" > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
     "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
     "$GOROOT/bin/go" test -c -o "$work/$side.once" once_test.go
     wc -c "$work/$side.regexp" "$work/$side.cross"
-    if test "$side" = single || test "$side" = both; then
+    if test "$side" = prefix; then
+        "$GOROOT/bin/go" test -count=1 regexp/...
+    elif test "$side" = single; then
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
         "$GOROOT/bin/go" test -race -count=1 regexp/...
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     fi
 done
+mkdir -p "$work/rust/src"
+cp Cargo.lock "$work/rust/"
+cp boolean.rs "$work/rust/src/main.rs"
+cat > "$work/rust/Cargo.toml" <<'EOF'
+[package]
+name = "benchmark"
+version = "1.0.0"
+edition = "2021"
+[dependencies]
+regex = "=1.13.2"
+EOF
+rustc -vV
+cargo build --release --locked --manifest-path "$work/rust/Cargo.toml"
+cp "$work/rust/target/release/benchmark" "$work/rust.bool"
 export GOMAXPROCS=1
+python3 anchored.py "$work" "$out"
 python3 once.py "$work" "$out"
