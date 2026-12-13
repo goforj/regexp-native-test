@@ -1,7 +1,7 @@
-name: Check delayed Unicode class filtering on native Linux runners
+name: Compare Unicode range skipping on native Linux runners
 on:
   push:
-    branches: [validate-class-delay]
+    branches: [validate-class-ranges]
 permissions:
   contents: read
 jobs:

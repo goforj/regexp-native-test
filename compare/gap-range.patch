@@ -1,0 +1,79 @@
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -7,6 +7,7 @@
+ import (
+ 	"bytes"
+ 	"regexp/syntax"
++	"slices"
+ 	"strings"
+ 	"unicode/utf8"
+ )
+@@ -119,6 +120,11 @@
+ 		r, w := classRune(s, pos)
+ 		if !a.inst.MatchRune(r) {
+ 			pos += w
++			// Nearby runes with the same lead often fall into the
++			// same gap between ranges of a Unicode class.
++			if pos < len(s) && s[pos] == c {
++				pos = skipClassGap(a.inst.Rune, r, s, pos)
++			}
+ 			last = pos
+ 			continue
+ 		}
+@@ -136,6 +142,28 @@
+ 		return start, pos
+ 	}
+ 	return -1, pos
++}
++
++// skipClassGap skips only runes strictly between the class endpoints
++// surrounding a rejected rune. Since the endpoints are inclusive, a
++// nonmember has an even insertion index and cannot equal an endpoint.
++func skipClassGap[S string | []byte](ranges []rune, rejected rune, s S, pos int) int {
++	i, _ := slices.BinarySearch(ranges, rejected)
++	lo, hi := rune(-1), rune(utf8.MaxRune+1)
++	if i > 0 {
++		lo = ranges[i-1]
++	}
++	if i < len(ranges) {
++		hi = ranges[i]
++	}
++	for pos < len(s) && s[pos] >= 0xc2 {
++		r, w := classRune(s, pos)
++		if r <= lo || r >= hi {
++			break
++		}
++		pos += w
++	}
++	return pos
+ }
+ 
+ // classRune avoids converting a potentially long suffix between input types.
+diff --git a/src/regexp/lead_test.go b/src/regexp/lead_test.go
+--- a/src/regexp/lead_test.go
++++ b/src/regexp/lead_test.go
+@@ -62,3 +62,23 @@
+ 		}
+ 	}
+ }
++
++// TestClassRangeGaps checks both open ends of the class and changes
++// between a gap and its inclusive neighboring endpoints.
++func TestClassRangeGaps(t *testing.T) {
++	for _, expr := range []string{`[β-δλ-ξ]+`, `[β-δλ-ξ]`, `[\x{e100}-\x{e1ff}\x{e300}-\x{e3ff}]+`, `\p{Greek}+`, `\p{Han}+`} {
++		re := MustCompile(expr)
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, gap := range []string{"αα", "εζηθικ", "οοππ", "\u0380\u0380", "\ue0ff\ue0ff", "\ue200\ue2ff", "\ue400\ue401", "🐕🐈", "\xce\xce", "\xf0\xf0\x80"} {
++			for _, n := range []int{1, 2, 32, 63, 64, 65, 128} {
++				prefix := strings.Repeat(gap, n)
++				s := prefix + "βδλξ" + prefix + "\ue100\ue1ff\ue300\ue3ff" + prefix + "界" + prefix
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
++					t.Fatalf("%s on %q: want %v", expr, s, want)
++				}
++			}
++		}
++	}
++}

@@ -54,6 +54,16 @@ cases.extend([
     ('dense-then-miss',greek,'αβγ'*65536+'!'*262144),
     ('no-leading-match',han,'ΒΓΔ'*65536),
 ])
+for gap in (31,32,33,62,63,65,66,96,127,128):
+    cases.append(('gap-'+str(gap),greek,('Ω'+'!'*gap)*4096))
+cases.extend([
+    ('between-ranges','[β-δλ-ξ]+','εζηθικ'*8192),
+    ('change-gaps','[β-δλ-ξ]+','αεο'*16384),
+    ('narrow-gaps','[β-δλ-ξ]+','αβεδθλκξ'*4096),
+    ('lead-then-hit',greek,'\u0380Ω'*16384),
+    ('false-endpoints',r'[\x{e100}-\x{e1ff}\x{e300}-\x{e3ff}]+','\ue000\ue200\ue100\ue400\ue300'*4096),
+    ('replacement-control',r'[\x{fffd}-\x{ffff}]+','\ufffd\uffffab'*4096),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):
@@ -76,7 +86,7 @@ with (out/'offsets.jsonl').open('w') as f, (out/'measure.jsonl').open('w') as m:
             count=len(spans)
             width=sum(hi-lo for _,lo,hi in spans)
             print(json.dumps([i,side,count,width,hashlib.sha256(raw).hexdigest()]),file=f,flush=True)
-        for j in range(15 if i in (0,9,10,11,24,30,37,38) else 5):
+        for j in range(15 if i in (0,6,11,17,24,30,38,42,52,53,59,61) else 5):
             for k in [0,1,4,2,3]:
                 side=sides[(j+k)%5]
                 v=list(map(int,run(i,side,'time').split()))

@@ -1,0 +1,227 @@
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -17,6 +17,7 @@
+ 	inst          *syntax.Inst
+ 	ascii         [16]byte
+ 	empty, repeat bool
++	leads         bool // ascii indexes UTF-8 leading bytes instead of ASCII
+ 	min, max      int
+ 	word          bool
+ 	short         *[32]uint64
+@@ -50,7 +51,31 @@
+ 	}
+ 	a := newAtom(inst)
+ 	a.empty, a.repeat = empty, repeat
++	// If neither ASCII nor RuneError can match, only UTF-8 lead
++	// bytes can start a match. Reuse the otherwise empty ASCII table.
++	if !empty && inst.Op == syntax.InstRune && len(inst.Rune) >= 2 && inst.Rune[0] >= utf8.RuneSelf && !inst.MatchRune(utf8.RuneError) {
++		a.leads = true
++		for i := 0; i < len(inst.Rune); i += 2 {
++			lo, hi := classLead(inst.Rune[i]), classLead(inst.Rune[i+1])
++			for c := lo; c <= hi; c++ {
++				a.ascii[c&15] |= 1 << ((c >> 4) - 12)
++			}
++		}
++	}
+ 	return a
++}
++
++// classLead maps non-ASCII range endpoints monotonically, including
++// surrogate endpoints which EncodeRune would replace with RuneError.
++func classLead(r rune) byte {
++	switch {
++	case r < 0x800:
++		return 0xc0 | byte(r>>6)
++	case r < 0x10000:
++		return 0xe0 | byte(r>>12)
++	default:
++		return 0xf0 | byte(r>>18)
++	}
+ }
+ 
+ // newAtom stores the ASCII portion of a character class by nibble.
+@@ -74,6 +99,51 @@
+ 		}
+ 	}
+ 	return a
++}
++
++// searchClass rejects impossible starts before decoding a non-ASCII
++// class. Once a run starts, only complete runes can extend the match.
++func searchClass[S string | []byte](a *atomSearch, s S, pos int, exists bool) (int, int) {
++	last := pos
++	for pos < len(s) {
++		c := s[pos]
++		if c < 0xc2 || a.ascii[c&15]&(1<<((c>>4)-12)) == 0 {
++			pos++
++			// Short gaps between matches rarely repay vector setup.
++			if pos-last >= 64 && len(s)-pos >= 64 {
++				pos = skipLeads(s, pos, &a.ascii)
++				last = pos
++			}
++			continue
++		}
++		r, w := classRune(s, pos)
++		if !a.inst.MatchRune(r) {
++			pos += w
++			last = pos
++			continue
++		}
++		start := pos
++		pos += w
++		if a.repeat && !exists {
++			for pos < len(s) && s[pos] >= 0xc2 {
++				r, w := classRune(s, pos)
++				if !a.inst.MatchRune(r) {
++					break
++				}
++				pos += w
++			}
++		}
++		return start, pos
++	}
++	return -1, pos
++}
++
++// classRune avoids converting a potentially long suffix between input types.
++func classRune[S string | []byte](s S, pos int) (rune, int) {
++	if text, ok := any(s).(string); ok {
++		return utf8.DecodeRuneInString(text[pos:])
++	}
++	return utf8.DecodeRune(any(s).([]byte)[pos:])
+ }
+ 
+ // searchAtom returns the first eligible rune or its maximal greedy run.
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -779,7 +779,13 @@
+ 				start = suffixStart(re.prog, p, s, pos)
+ 			}
+ 		case *atomSearch:
+-			if b != nil {
++			if p.leads {
++				if b != nil {
++					start, end = searchClass(p, b, pos, ncap == 0)
++				} else {
++					start, end = searchClass(p, s, pos, ncap == 0)
++				}
++			} else if b != nil {
+ 				start, end = searchAtom(p, b, pos, ncap == 0)
+ 			} else {
+ 				start, end = searchAtom(p, s, pos, ncap == 0)
+diff --git a/src/regexp/lead_test.go b/src/regexp/lead_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/lead_test.go
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestClassLeads checks class endpoints where the UTF-8 length changes,
++// surrogate ranges, malformed input and matches across vector boundaries.
++func TestClassLeads(t *testing.T) {
++	for _, tc := range []struct {
++		expr  string
++		leads bool
++	}{
++		{`\p{Greek}+`, true}, {`\p{Han}`, true}, {`[α-ω]`, true},
++		{`[\x{80}-\x{800}]+`, true}, {`[\x{d800}-\x{e050}]+`, true},
++		{`[\x{ffff}-\x{10ffff}]+`, true}, {`[\x{d700}-\x{dfff}]+`, true},
++		{`[\x{80}-\x{10ffff}]+`, false}, {`[aα]+`, false}, {`\p{Greek}*`, false},
++	} {
++		re := MustCompile(tc.expr)
++		a, ok := re.plan.(*atomSearch)
++		if !ok || a.leads != tc.leads {
++			t.Fatalf("unexpected plan for %s: %#v", tc.expr, re.plan)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for n := 0; n < 100; n++ {
++			for _, pad := range []string{"a", "🥾", "\x80", "\xff\xc2", "\xed\xa0\x80", "\xe0\x80", "\xf4\x90\x80\x80"} {
++				s := strings.Repeat(pad, n) + "\u0080\u07ff\u0800\ud7ff\ue000\ufffd\uffff\U00010000\U0010ffffαβ界\xffγδ\xf0"
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
++					t.Fatalf("%s on %q: want %v", tc.expr, s, want)
++				}
++			}
++		}
++	}
++}
++
++// TestClassGaps checks a rejected lead immediately before a gap, then a
++// valid run straddling possible scalar and vector boundaries.
++func TestClassGaps(t *testing.T) {
++	re := MustCompile(`\p{Greek}+`)
++	ref := *re
++	ref.plan, ref.maxBitStateLen = nil, 0
++	for _, start := range []string{"", "α", "βγ", "\u0380", "\xce\xff"} {
++		for _, gap := range []int{0, 1, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 71, 72, 73, 128, 129} {
++			for _, suffix := range []string{"", "λδ", "λ\xffδ", "\xf4\x8f\xbf\xbfλ", "\xe2\xceβ", "α" + strings.Repeat("界", 32)} {
++				s := strings.Repeat(start+strings.Repeat("!", gap)+suffix, 3)
++				for _, longest := range []bool{false, true} {
++					re.longest, ref.longest = longest, longest
++					want := ref.FindAllStringIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
++						t.Fatalf("%q longest=%t: want %v", s, longest, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -11,3 +11,6 @@
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
++
++// skipLeads leaves the remaining bytes to the scalar lead test.
++func skipLeads[S string | []byte](s S, pos int, leads *[16]byte) int { return pos }
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -80,3 +80,31 @@
+ 	}
+ 	return pos
+ }
++
++// skipLeads tests only bytes C0 through FF. The compiled table has
++// bits only for possible UTF-8 leads. A partial final block can begin
++// on a continuation byte, which the scalar lead test rejects.
++func skipLeads[S string | []byte](s S, pos int, leads *[16]byte) int {
++	var buf [64]byte
++	var zero simd.Uint8s
++	w := zero.Len()
++	if simd.Emulated() || w > len(buf) {
++		return pos
++	}
++	columns, _ := simd.LoadUint8sPart(leads[:])
++	bits := [16]byte{12: 1, 2, 4, 8}
++	rows, _ := simd.LoadUint8sPart(bits[:])
++	mask := simd.BroadcastUint8s(15)
++	for pos <= len(s)-w {
++		copy(buf[:w], s[pos:pos+w])
++		x := simd.LoadUint8s(buf[:])
++		lo := x.And(mask)
++		hi := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask)
++		hits := columns.LookupOrZero(lo).And(rows.LookupOrZero(hi)).NotEqual(zero)
++		if hits.Any() {
++			return pos + hits.TrailingZeros()
++		}
++		pos += w
++	}
++	return pos
++}
