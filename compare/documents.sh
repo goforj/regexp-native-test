@@ -1,0 +1,32 @@
+(
+    export GOROOT="$work/probe"
+    "$GOROOT/bin/go" test -count=1 regexp/... go/build
+    "$GOROOT/bin/go" vet regexp/...
+    "$GOROOT/bin/go" test -race -count=1 regexp/...
+    GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
+    cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
+    "$GOROOT/bin/go" test -count=1 -run '^Test(OnePassExecution|OnePassReadAhead|LiteralWidth|GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+)
+bash build.sh
+fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
+for side in stock trial probe; do
+    export GOROOT="$work/$side"
+    "$GOROOT/bin/go" test -c -o "$work/$side.cost" gap_test.go
+    "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
+    "$work/$side.cross" patterns.txt extra.txt gaps.txt > "$out/$side.cross"
+    cmp "$out/stock.cross" "$out/$side.cross"
+    "$GOROOT/bin/go" build -o "$work/$side.once" once.go
+    "$work/$side.once" > "$out/$side.once"
+    cmp "$out/stock.once" "$out/$side.once"
+done
+export GOMAXPROCS=1 CORPUS="$doc/input-text.txt" BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
+python3 measure.py
+for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+    for side in $sequence; do
+        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"
+    done
+done
+for suite in corpus rsc extra leipzig followup source edges gaps; do
+    mkdir "$out/$suite"
+    python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
+done

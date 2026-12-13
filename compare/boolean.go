@@ -37,7 +37,7 @@ func main() {
 			fmt.Println(id, lo, hi)
 			continue
 		}
-		batch := max(1, min(256, 65536/(1+len(data))))
+		batch := 1
 		calls, hits := 0, 0
 		start := time.Now()
 		for {
@@ -47,7 +47,11 @@ func main() {
 				}
 			}
 			calls += batch
-			if ns := time.Since(start).Nanoseconds(); ns >= 80000000 {
+			ns := time.Since(start).Nanoseconds()
+			if batch < 256 && ns < 100000 {
+				batch *= 2
+			}
+			if ns >= 80000000 {
 				fmt.Println(id, lo, hi, ns, calls, hits)
 				break
 			}

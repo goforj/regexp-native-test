@@ -13,6 +13,14 @@ fetch() {
     git -C "$1" checkout -q --detach FETCH_HEAD
     test "$(git -C "$1" rev-parse HEAD)" = "$3"
 }
+apply_combined() {
+    git -C "$1" apply --whitespace=error "$in/candidate.patch"
+    git -C "$1" apply --whitespace=error "$in/backtrack.patch"
+    git -C "$1" apply --whitespace=error "$in/increment.patch"
+    if test "$2" = probe; then
+        git -C "$1" apply --whitespace=error "$in/rune.patch"
+    fi
+}
 bootstrap() {
     uname -sm
     if test "$SYSTEM" = darwin; then
@@ -33,14 +41,41 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,standalone,increment}.patch
+    sha256sum "$in"/{candidate,backtrack,standalone,increment,rune}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
+    if test "$SUITE" = standalone || test "$SUITE" = combined; then
+        if test "$SUITE" = standalone; then
+            git -C "$work/stock" apply --whitespace=error "$in/standalone.patch"
+        else
+            apply_combined "$work/stock" probe
+        fi
+        (cd "$work/stock/src" && bash all.bash)
+        exit 0
+    fi
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = standard; then
+    if test "$SUITE" = panel; then
+        for side in trial probe; do
+            cp -a "$work/stock" "$work/$side"
+            apply_combined "$work/$side" "$side"
+        done
+        export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
+        fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
+        rustc -vV
+        cd "$in"
+        source ./documents.sh
+        exit 0
+    fi
+    if test "$SUITE" = standard || test "$SUITE" = singlebench; then
         cp -a "$work/stock" "$work/candidate"
-        git -C "$work/candidate" apply --whitespace=error "$in/candidate.patch"
-        git -C "$work/candidate" apply --whitespace=error "$in/backtrack.patch"
-        git -C "$work/candidate" apply --whitespace=error "$in/increment.patch"
+        if test "$SUITE" = singlebench; then
+            git -C "$work/candidate" apply --whitespace=error "$in/standalone.patch"
+        else
+            apply_combined "$work/candidate" probe
+        fi
+        # Keep the stock benchmark inventory and avoid linking experimental tests.
+        for testfile in "$work/candidate/src/regexp/"*_test.go; do
+            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
+        done
         cd "$in"
         for side in stock candidate; do
             export GOROOT="$work/$side"
@@ -54,14 +89,10 @@ bootstrap() {
     fi
     for side in single trial probe; do
         cp -a "$work/stock" "$work/$side"
-        if test "$side" != single; then
-            git -C "$work/$side" apply --whitespace=error "$in/candidate.patch"
-            git -C "$work/$side" apply --whitespace=error "$in/backtrack.patch"
-        fi
         if test "$side" = single; then
             git -C "$work/$side" apply --whitespace=error "$in/standalone.patch"
-        elif test "$side" = probe; then
-            git -C "$work/$side" apply --whitespace=error "$in/increment.patch"
+        else
+            apply_combined "$work/$side" "$side"
         fi
     done
     for side in stock single; do
@@ -73,14 +104,14 @@ cd "$in"
 for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
-    "$GOROOT/bin/go" test -count=1 -v -run '^Test(BacktrackExecution|FinalMask|FinalMatches)$' regexp
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(BacktrackExecution|FinalMask|FinalMatches|FinalRune)$' regexp
     "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
     "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
     "$GOROOT/bin/go" test -c -o "$work/$side.cost" endcost_test.go
     "$GOROOT/bin/go" build -o "$work/$side.bool" boolean.go
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$GOROOT/bin/go" build -o "$work/$side.once" once.go
-    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt > "$out/$side.cross"
+    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt > "$out/$side.cross"
     "$work/$side.once" > "$out/$side.once"
     cmp "$out/stock.cross" "$out/$side.cross"
     cmp "$out/stock.once" "$out/$side.once"
@@ -93,6 +124,12 @@ for side in stock single trial probe; do
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     fi
 done
+(
+    export GOROOT="$work/single"
+    cp rune_fuzz_test.go "$GOROOT/src/regexp/"
+    cd "$GOROOT/src/regexp"
+    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzFinalRune$' -fuzztime=45s .
+)
 mkdir -p "$work/rust/src"
 cp Cargo.lock "$work/rust/"
 cp boolean.rs "$work/rust/src/main.rs"

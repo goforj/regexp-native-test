@@ -1,7 +1,7 @@
-name: Compare required final ASCII bytes on native Linux runners
+name: Compare final-rune boolean searches on native Linux runners
 on:
   push:
-    branches: [validate-final-byte]
+    branches: [validate-final-rune]
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,30 @@ jobs:
             arch: arm64
             os: linux
             suite: standard
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: singlebench
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: singlebench
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: panel
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: panel
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: standalone
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: combined
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

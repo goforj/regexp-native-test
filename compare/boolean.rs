@@ -10,13 +10,14 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
         let (lo,hi)=re.find(&text).map(|m|(m.start() as i64,m.end() as i64)).unwrap_or((-1,-1));
         assert_eq!(re.is_match(&text),lo>=0);
         if args[2]=="verify"{println!("{id} {lo} {hi}");continue}
-        let batch=(65536/(1+text.len())).clamp(1,256);
+        let mut batch=1usize;
         let(mut calls,mut hits)=(0usize,0usize);
         let start=Instant::now();
         loop{
             for _ in 0..batch{hits+=black_box(re.is_match(&text)) as usize;}
             calls+=batch;
             let ns=start.elapsed().as_nanos();
+            if batch < 256 && ns<100000 {batch*=2;}
             if ns>=80000000 {println!("{id} {lo} {hi} {ns} {calls} {hits}");break}
         }
     }

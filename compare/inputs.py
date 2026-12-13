@@ -44,6 +44,22 @@ cases=[
     ('multiline',r'(?m)a+$','a'*512+'\n!',0,512),
     ('large-fail',r'(?:a+|b+)+$','a'*1048575+'!',-1,-1),
     ('large-match',r'(?:a+|b+)+$','a'*1048576,0,1048576),
+    ('mixed-set-late',r'(?:[A-F]+|[0-9]+)+$', '!'+'A1'*8192,1,16385),
+    ('mixed-set-miss',r'(?:[A-F]+|[0-9]+)+$', 'A1'*8192+'G',-1,-1),
+    ('accept-non-ascii',r'(?:界+|🍎)+$', 'x'+'界🍎'*1024,1,7169),
+    ('reject-non-ascii',r'(?:界+|🍎)+$', '界🍎'*1024+'山',-1,-1),
+    ('fold-at-end',r'(?i)(?:k+|s+)+$', '!'+'Kſ'*1024,1,5121),
+    ('letters-end',r'\pL+$','!'+'Σβ'*2048,1,8193),
+    ('numbers-end',r'(?:\pL+|\pN+)+$', '!'+'Σ1'*2048,1,6145),
+    ('suffix-capture',r'((a+|b+)+)$','!'+'abba'*1024,1,4097),
+    ('empty-suffix',r'(?:a+|b+)+$', '',-1,-1),
+    ('short-hit',r'(?:a+|b+)+$', 'a',0,1),
+    ('near-miss',r'(?:a+|b+)+$', 'ao',-1,-1),
+    ('context-needed',r'\b(?:a+|b+)+$', 'zaaaa',-1,-1),
+    ('longer-alternative',r'(?:a+|bc)+$', 'a'*1024+'c',-1,-1),
+    ('nonexact-concat',r'(?:[A-Z]+[0-9]+)+$', 'A1'*256+'!',-1,-1),
+    ('suffix-any',r'(?s).+$', 'abc\n'*4096,0,16384),
+    ('suffix-line',r'.+$','x'*4096+'\n',-1,-1),
 ]
 corpus=work/'cases'
 corpus.mkdir()
