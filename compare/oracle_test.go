@@ -88,7 +88,7 @@ func TestClassOracle(t *testing.T) {
 // withoutClass adds a no-op before the pattern to force ordinary NFA matching.
 func withoutClass(re *Regexp) *Regexp {
 	off := *re
-	off.run = nil
+	off.plan = nil
 	off.window = byteWindow{}
 	prog := *re.prog
 	prog.Inst = append(prog.Inst[:len(prog.Inst):len(prog.Inst)], syntax.Inst{Op: syntax.InstNop, Out: uint32(prog.Start)})

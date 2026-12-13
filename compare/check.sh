@@ -122,5 +122,6 @@ bootstrap() {
     python3 prefix_cases.py "$work" "$out/lists"
     python3 prefix_source.py "$work" "$work" "$out/lists/source"
     GOSRC=1 python3 prefix_source.py "$work" "$work" "$out/lists/gosrc"
+    (source ./allocations.sh)
 }
 bootstrap
