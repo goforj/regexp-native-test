@@ -1,0 +1,14 @@
+abc|abcdef|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abcdef|abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abcd|abcefg|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abcd|abef|abcdxy|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abc(?:de|fg){6}|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abc(?:xy)*|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abc(?:xy)?|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abc(?:xy)??|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+abcde|bcx|cxj|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd
+(abc)|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd|(abcdef)
+(abcdef)|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd|(abc)
+break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var
+author|build|cache|debug|error|field|group|header|index|join|key|load|merge|node|output|parser|query|address
+Accept|Authorization|Cache-Control|Content-Type|Date|ETag|Host|Location|Origin|Referer|Server|User-Agent|Vary

@@ -22,12 +22,12 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/prefix.patch"
     git -C "$1" apply --whitespace=error "$in/runs.patch"
     git -C "$1" apply --whitespace=error "$in/follow.patch"
-    if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/delay.patch"
-        git -C "$1" apply --whitespace=error "$in/reuse.patch"
-    elif test "$SUITE" = standard && test "$2" = trial; then
-        git -C "$1" apply --whitespace=error "$in/reuse.patch"
-    fi
+    git -C "$1" apply --whitespace=error "$in/delay.patch"
+    git -C "$1" apply --whitespace=error "$in/reuse.patch"
+    case "$2" in
+        trial) git -C "$1" apply --whitespace=error "$in/consumer.patch" ;;
+        probe) git -C "$1" apply --whitespace=error "$in/branch.patch" ;;
+    esac
 }
 bootstrap() {
     uname -sm
@@ -49,57 +49,61 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,consumer,branch}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
-    if test "$SUITE" = distribution; then
-        apply_combined "$work/stock" probe
-        (cd "$work/stock/src" && bash all.bash)
-        exit 0
-    fi
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = standard; then
-        for side in single trial probe; do
-            cp -a "$work/stock" "$work/$side"
-            apply_combined "$work/$side" "$side"
-        done
-        mv "$work/probe" "$work/candidate"
-        # Keep the stock benchmark inventory and avoid linking experimental tests.
-        for side in single trial candidate; do
-          for testfile in "$work/$side/src/regexp/"*_test.go; do
-            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
-          done
-        done
-        cd "$in"
-        for side in stock single trial candidate; do
-            export GOROOT="$work/$side"
-            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
-            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
-        done
-        export GOMAXPROCS=1
-        python3 prefix_standard.py "$work" "$out/standard"
-        for side in single trial candidate; do
-            "$work/$side.regexp" -test.run='^$' -test.bench='^BenchmarkMatch$/^Hard1$/^32K$' -test.benchtime=2s -test.cpuprofile="$work/$side.prof" > "$out/$side.profile"
-            "$GOROOT/bin/go" tool pprof -top "$work/$side.regexp" "$work/$side.prof" >> "$out/$side.profile"
-            "$GOROOT/bin/go" tool nm -size "$work/$side.regexp" | grep ' T regexp\.' > "$out/$side.symbols"
-        done
-        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
-        exit 0
-    fi
-    test "$SUITE" = panel
-    for side in trial probe; do
+    for side in single trial probe; do
         cp -a "$work/stock" "$work/$side"
         apply_combined "$work/$side" "$side"
     done
-    export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
-    fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
-    rustc -vV
-    cd "$in"
-    source ./documents.sh
-    mkdir "$out/gosrc"
-    python3 source.py "$work" "$work/rebar" "$out/gosrc" gosrc
-    mkdir -p "$out/lists/source" "$out/lists/gosrc"
-    python3 prefix_cases.py "$work" "$out/lists"
-    python3 prefix_source.py "$work" "$work" "$out/lists/source"
-    GOSRC=1 python3 prefix_source.py "$work" "$work" "$out/lists/gosrc"
 }
 bootstrap
+cd "$in"
+test "$SUITE" = standard
+mv "$work/probe" "$work/candidate"
+for side in single trial candidate; do
+    export GOROOT="$work/$side"
+    echo "testing $side"
+    "$GOROOT/bin/go" test -count=1 regexp/... go/build
+    "$GOROOT/bin/go" vet regexp/...
+    "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
+    # Generate the same inputs on every build, with both large and small texts.
+    if test "$side" = single; then
+        GOROOT="$work/stock" "$work/stock/bin/go" build -o "$work/stock.cross" cross.go
+        "$work/stock.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt lists.txt ordered.txt folded.txt > "$out/stock.cross"
+    fi
+    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt lists.txt ordered.txt folded.txt > "$out/$side.cross"
+    cmp "$out/stock.cross" "$out/$side.cross"
+    python3 original.py "$work/stock" "$GOROOT"
+    cp backtrack_oracle_test.go skipcapture_test.go "$GOROOT/src/regexp/"
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(BacktrackLimit|SkipCapture)$' regexp
+    if test "$side" != single; then
+        (
+            cd "$GOROOT/src/regexp"
+            "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzBacktrackPair$' -fuzztime=60s .
+        )
+    fi
+    if test "$side" != single; then
+        "$GOROOT/bin/go" test -race -count=1 regexp/...
+        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(BacktrackLimit|SkipCapture)$' regexp
+    fi
+    for testfile in "$work/$side/src/regexp/"*_test.go; do
+        test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
+    done
+done
+for side in stock single trial candidate; do
+    export GOROOT="$work/$side"
+    "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
+    "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
+    "$GOROOT/bin/go" test -c -o "$work/$side.groups" groups_test.go
+done
+export GOMAXPROCS=1
+python3 prefix_standard.py "$work" "$out/standard"
+for iteration in 1 2; do
+    for order in "stock single candidate trial" "single trial stock candidate" "trial candidate single stock" "candidate stock trial single"; do
+        for side in $order; do
+            "$work/$side.groups" -test.run='^$' -test.bench=. -test.benchtime=50ms -test.benchmem >> "$out/$side.groups"
+        done
+    done
+done
+python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"

@@ -1,0 +1,12 @@
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA
+abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|BCD|EFG|HIJ|KLM|NOP|QRS|TUV
+(abc)|(def)|(ghi)|(jkl)|(mno)|(pqr)|(stu)|(vwx)|(yzA)
+(?i:ksk|abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA)
+(?m)^(?:abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA)$
+\b(?:abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA):
+.(?:abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA)
+abc.*Z|def|ghi|jkl|mno|pqr|stu|vwx|yzA|abcd
+ABCD|CDEF|EFGH|GHIJ|IJKL|KLMN|MNOP|OPQR|QRST|STUV|UVWX|WXYZ
+id=[a-zA-Z_0-9]+;
+id=[0-9]{2,5}[0-9]
+id=[a-cz]{4,}z

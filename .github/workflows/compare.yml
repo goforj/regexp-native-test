@@ -1,7 +1,7 @@
-name: Check the Go distribution and document scans for iterator reuse and Unicode search on native Linux runners
+name: Compare unused capture transitions on native Linux runners
 on:
   push:
-    branches: [validate-iterator-panel]
+    branches: [validate-capture-rune]
 permissions:
   contents: read
 jobs:
@@ -10,22 +10,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: panel
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: panel
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: distribution
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: distribution
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
@@ -42,7 +26,6 @@ jobs:
       SYSTEM: ${{ matrix.os }}
       TARGET: ${{ matrix.arch }}
       GOWORK: 'off'
-      GO_TEST_TIMEOUT_SCALE: '3'
       GOMAXPROCS: '4'
       GOCACHE: /tmp/gocache
       GOMODCACHE: /tmp/gomodcache

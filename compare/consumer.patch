@@ -1,0 +1,16 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -256,6 +256,12 @@
+ 			// Only a requested slot can have a pending restore.
+ 			if inst.Arg >= uint32(len(b.cap)) {
+ 				pc = inst.Out
++				// A consuming instruction cannot loop back at this position.
++				// The capture's visit already bounds work on this edge.
++				switch re.prog.Inst[pc].Op {
++				case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
++					continue
++				}
+ 				break
+ 			}
+ 			if arg {

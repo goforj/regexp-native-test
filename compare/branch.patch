@@ -1,0 +1,15 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -205,6 +205,11 @@
+ 			}
+ 			b.resume(pc, pos)
+ 			pc = inst.Out
++			// Enter the first arm past one unused capture. Its successor
++			// still needs a visit check, even when the arm is empty.
++			if dst := &re.prog.Inst[pc]; dst.Op == syntax.InstCapture && dst.Arg >= uint32(len(b.cap)) {
++				pc = dst.Out
++			}
+ 
+ 		case syntax.InstAltMatch:
+ 			// One opcode consumes runes; the other leads to match.
