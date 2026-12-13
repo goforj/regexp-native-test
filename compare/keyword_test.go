@@ -25,7 +25,7 @@ func BenchmarkKeyword(b *testing.B) {
 			}
 		})
 		re := regexp.MustCompile(expr)
-		input := []byte(strings.Repeat("not_a_match xyz. ", 48) + "return GET aaaabaa")
+		input := []byte(strings.Repeat("not_a_match xyz. ", 48) + "return GET aaaazaa")
 		b.Run("match/"+name, func(b *testing.B) {
 			for b.Loop() {
 				re.Match(input)

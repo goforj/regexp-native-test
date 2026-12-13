@@ -164,7 +164,7 @@ diff --git a/src/regexp/keywords_test.go b/src/regexp/keywords_test.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/keywords_test.go
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,53 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -180,7 +180,15 @@ new file mode 100644
 +// TestWordSet compares ambiguous alternatives, captures, missing boundaries
 +// and malformed encodings at every possible starting byte.
 +func TestWordSet(t *testing.T) {
-+	for _, expr := range []string{`\breturn\b`, `\b(GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)\b`, `\b(a|aa|aaaa)\b`, `\b(ab(c)?|x[ab]|_[0-9])\b`, `\b((a)|(a))\b`, `\b(if|i[8f]|i32|u(?:16|8)|use|us(?:ize)?)\b`, `\b([ab]{7})\b`, `\b` + strings.Repeat("a", 32) + `\b`} {
++	// Narrow alphabets already qualify for the earlier byte window.
++	for _, expr := range []string{`\b([ab]{7})\b`, `\b` + strings.Repeat("a", 32) + `\b`} {
++		re := MustCompile(expr)
++		if re.window.size == 0 {
++			t.Errorf("missing byte window for %q", expr)
++		}
++		checkSearch(t, re, "aaaaaaa "+strings.Repeat("a", 32))
++	}
++	for _, expr := range []string{`\breturn\b`, `\b(GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)\b`, `\b(a|aa|aaaa)\b`, `\b(ab(c)?|x[ab]|_[0-9])\b`, `\b((a)|(a))\b`, `\b(if|i[8f]|i32|u(?:16|8)|use|us(?:ize)?)\b`, `\b([az]{7})\b`, `\b` + strings.Repeat("a", 31) + "z" + `\b`} {
 +		re := MustCompile(expr)
 +		if _, ok := re.plan.(*wordSet); !ok {
 +			t.Errorf("missing word set %q", expr)
@@ -188,7 +196,7 @@ new file mode 100644
 +		}
 +		ref := *re
 +		ref.plan = nil
-+		for _, s := range []string{"", "a aa aaaa aaaaaaa return _return returnX xreturn_ XGET", "POST GET\xffHEAD PATCH界DELETE\x80OPTIONS", "if i8 i32 xab _3 __7 _1 abc ab xa use us usize u8 u16", strings.Repeat("a", 32) + " " + strings.Repeat("a", 67) + " aa", strings.Repeat("return", 40) + " return!"} {
++		for _, s := range []string{"", "a aa aaaa aaaaaaa return _return returnX xreturn_ XGET", "POST GET\xffHEAD PATCH界DELETE\x80OPTIONS", "if i8 i32 xab _3 __7 _1 abc ab xa use us usize u8 u16", strings.Repeat("a", 31) + "z" + " " + strings.Repeat("a", 67) + " aa", strings.Repeat("return", 40) + " return!"} {
 +			b := []byte(s)
 +			for _, longest := range []bool{false, true} {
 +				re.longest, ref.longest = longest, longest
@@ -204,7 +212,7 @@ new file mode 100644
 +			checkSearch(t, re, s)
 +		}
 +	}
-+	for _, expr := range []string{`\b(foo|)\b`, `\b(fo[o-])\b`, `\b(ab|界)\b`, `\b([ab]{8})\b`, `\b(a*)\b`, `\b(a+?)\b`, `\b(\w+)\b`, `\b(aa\Bbb)\b`, `(?i)\b(abc|def)\b`, `\b(x.*y)\b`, `\b(foo)\B`, `\b` + strings.Repeat("a", 33) + `\b`, `\b(` + strings.Repeat("(?:a?)", 24) + `x)\b`, `\b(a{600})\b`} {
++	for _, expr := range []string{`\b(foo|)\b`, `\b(fo[o-])\b`, `\b(ab|界)\b`, `\b([az]{8})\b`, `\b(a*)\b`, `\b(a+?)\b`, `\b(\w+)\b`, `\b(aa\Bbb)\b`, `(?i)\b(abc|def)\b`, `\b(x.*y)\b`, `\b(foo)\B`, `\b` + strings.Repeat("a", 32) + "z" + `\b`, `\b(` + strings.Repeat("(?:a?)", 24) + `x)\b`, `\b(a{600})\b`} {
 +		if _, ok := MustCompile(expr).plan.(*wordSet); ok {
 +			t.Errorf("unexpected word set %q", expr)
 +		}
