@@ -1,7 +1,7 @@
-name: Compare regexp queue changes with stock Go and Rust
+name: Check the Go distribution and compare regexp dispatch costs
 on:
   push:
-    branches: [validate-search-documents]
+    branches: [validate-search-dispatch]
 permissions:
   contents: read
 jobs:
@@ -13,11 +13,27 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: panel
+            suite: dispatch
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: panel
+            suite: dispatch
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: distribution
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: distribution
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: standalone
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: standalone
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

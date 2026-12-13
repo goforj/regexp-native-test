@@ -62,12 +62,23 @@ bootstrap() {
     sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority,vex,pair-class}.patch "$in"/{list_fuzz,range_fuzz,block_guard,gap_fuzz,pair_class_fuzz}_test.go
     sha256sum "$work/stock/src/regexp/backtrack.go"
     sha256sum "$in/"{third.patch,queue.patch,compact.patch,controls.sh,scan_test.go,outside_test.go}
+    sha256sum "$in/"{dispatch.sh,standalone.patch,split.patch} "$repo/separator/"{exhaustive_test.go,oracle_test.go}
+    if test "$SUITE" = standalone; then
+        git -C "$work/stock" apply --whitespace=error "$in/standalone.patch"
+        (cd "$work/stock/src" && bash all.bash)
+        exit 0
+    fi
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe
         (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi
     (cd "$work/stock/src" && ./make.bash)
+    if test "$SUITE" = dispatch; then
+        cd "$in"
+        source ./dispatch.sh
+        exit 0
+    fi
     if test "$SUITE" = controls; then
         cd "$in"
         source ./controls.sh
