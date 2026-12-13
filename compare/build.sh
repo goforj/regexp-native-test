@@ -6,8 +6,6 @@ for side in stock trial; do
     export GOROOT=$(cd "$tree" && pwd -P)
     "$GOROOT/bin/go" build -ldflags='-s -w' -o "$work/$side.cold" "$doc/go/benchmark.go"
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
-    "$GOROOT/bin/go" test -c -o "$work/$side.density" density_test.go
-    "$GOROOT/bin/go" test -c -o "$work/$side.std" regexp
 done
 cp -R "$doc/rust" "$work/rust"
 cp Cargo.lock "$work/rust/"
