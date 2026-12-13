@@ -1,7 +1,7 @@
-name: Check the Go distribution and document scans for list and backtracking changes on native Linux runners
+name: Check the Go distribution and document scans for iterator reuse and Unicode search on native Linux runners
 on:
   push:
-    branches: [validate-resume-panel]
+    branches: [validate-iterator-panel]
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,14 @@ jobs:
             arch: arm64
             os: linux
             suite: distribution
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: standard
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: standard
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

@@ -21,8 +21,12 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/narrow.patch"
     git -C "$1" apply --whitespace=error "$in/prefix.patch"
     git -C "$1" apply --whitespace=error "$in/runs.patch"
+    git -C "$1" apply --whitespace=error "$in/follow.patch"
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/follow.patch"
+        git -C "$1" apply --whitespace=error "$in/delay.patch"
+        git -C "$1" apply --whitespace=error "$in/reuse.patch"
+    elif test "$SUITE" = standard && test "$2" = trial; then
+        git -C "$1" apply --whitespace=error "$in/reuse.patch"
     fi
 }
 bootstrap() {
@@ -45,15 +49,43 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow}.patch
+    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe
         (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi
-    test "$SUITE" = panel
     (cd "$work/stock/src" && ./make.bash)
+    if test "$SUITE" = standard; then
+        for side in single trial probe; do
+            cp -a "$work/stock" "$work/$side"
+            apply_combined "$work/$side" "$side"
+        done
+        mv "$work/probe" "$work/candidate"
+        # Keep the stock benchmark inventory and avoid linking experimental tests.
+        for side in single trial candidate; do
+          for testfile in "$work/$side/src/regexp/"*_test.go; do
+            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
+          done
+        done
+        cd "$in"
+        for side in stock single trial candidate; do
+            export GOROOT="$work/$side"
+            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
+            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
+        done
+        export GOMAXPROCS=1
+        python3 prefix_standard.py "$work" "$out/standard"
+        for side in single trial candidate; do
+            "$work/$side.regexp" -test.run='^$' -test.bench='^BenchmarkMatch$/^Hard1$/^32K$' -test.benchtime=2s -test.cpuprofile="$work/$side.prof" > "$out/$side.profile"
+            "$GOROOT/bin/go" tool pprof -top "$work/$side.regexp" "$work/$side.prof" >> "$out/$side.profile"
+            "$GOROOT/bin/go" tool nm -size "$work/$side.regexp" | grep ' T regexp\.' > "$out/$side.symbols"
+        done
+        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
+        exit 0
+    fi
+    test "$SUITE" = panel
     for side in trial probe; do
         cp -a "$work/stock" "$work/$side"
         apply_combined "$work/$side" "$side"
