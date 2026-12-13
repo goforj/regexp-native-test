@@ -10,7 +10,18 @@ import (
 // the cost of compiling ordinary patterns and allocating a Regexp.
 func BenchmarkPrefixCost(b *testing.B) {
 	for _, tc := range []struct{ name, pattern string }{
-		{"Literal", "GET /assets/index.html"},
+		{"Asset", "GET /assets/index.html"},
+		{"Literal", `GET /assets/index\.html`},
+		{"Eight", `author|build|cache|debug|error|field|group|header`},
+		{"Twelve", `author|build|cache|debug|error|field|group|header|index|join|key|load`},
+		{"Seventeen", `author|build|cache|debug|error|field|group|header|index|join|key|load|merge|node|output|parser|query`},
+		{"Repeated", `break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var`},
+		{"Duplicate", `author|build|cache|debug|error|field|group|header|index|join|key|load|merge|node|output|parser|query|address`},
+		{"Priority", `abcdef|abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd`},
+		{"TooLarge", `abc(?:de|fg){6}|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd`},
+		{"Folded", `(?i:break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var)`},
+		{"FoldWidth", `(?i:key|keys|ask|ark|sky|skid|mask|aks|kss|sss|kks|!k!|stu|value|end)`},
+		{"Capture", `.bc(d|e)*$`},
 		{"Class", `[a-z]+`},
 		{"Line", `(?m)REQ-[0-9]+Z$`},
 		{"Query", `id=[0-9]+`},

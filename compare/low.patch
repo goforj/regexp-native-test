@@ -1,0 +1,582 @@
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -107,7 +107,7 @@
+ 			} else {
+ 				for k, b := range word[:3] {
+ 					list.starts.full[k][b] |= mask
+-					list.starts.low[k][b&15] |= mask
++					list.starts.tables[k][b&15] |= mask
+ 				}
+ 			}
+ 			mask = mask<<1 | mask>>7
+@@ -189,7 +189,7 @@
+ 		width := utf8.EncodeRune(buf[:], r)
+ 		for k, b := range buf[:min(width, 3-col)] {
+ 			list.starts.full[col+k][b] |= mask
+-			list.starts.low[col+k][b&15] |= mask
++			list.starts.tables[col+k][b&15] |= mask
+ 		}
+ 		if col+width < 3 {
+ 			list.addFoldedStart(word[1:], col+width, mask)
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -20,7 +20,7 @@
+ 	run    *syntax.Inst // common class repeated before the fixed leading runes
+ 	skip   int          // maximum fixed runes after the leading run
+ 	full   [3][256]byte
+-	low    [3][16]byte
++	tables [3][16]byte
+ }
+ 
+ // compileStarts bounds both the number of alternatives and the work spent
+@@ -137,7 +137,7 @@
+ 	result := startFilter{stride: stride, skip: skip, run: run}
+ 	for j := range result.full {
+ 		i := (j+1)*stride - 1
+-		result.full[j], result.low[j] = table[i], low[i]
++		result.full[j], result.tables[j] = table[i], low[i]
+ 	}
+ 	// The walk visits the lower-priority arm first, so descending
+ 	// mask bits give the original leftmost-first branch order.
+diff --git a/src/regexp/starts_block.go b/src/regexp/starts_block.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_block.go
+@@ -0,0 +1,61 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
++
++package regexp
++
++import (
++	"math/bits"
++	"unicode/utf8"
++)
++
++// startString visits whole blocks of candidate starts, stopping at the
++// first nonempty block. The input includes two trailing sample strides.
++//
++//go:noescape
++func startString(s string, step int, tables *[3][16]byte) (at int, lanes uint64)
++
++// startBytes shares the string scanner without converting the input.
++//
++//go:noescape
++func startBytes(s []byte, step int, tables *[3][16]byte) (at int, lanes uint64)
++
++// vectorStart verifies sampled bytes in input order. Each native call
++// is bounded so a long miss can still be preempted between blocks.
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++	if !literalSIMD() {
++		return portableStart(s, pos, f)
++	}
++	step := f.stride
++	limit := len(s) - (3*step - 1)
++	for limit-pos >= startWidth {
++		n := min(limit-pos, 4096) &^ (startWidth - 1)
++		i := pos + step - 1
++		var skip int
++		var lanes uint64
++		switch v := any(s[i : i+n+2*step]).(type) {
++		case string:
++			skip, lanes = startString(v, step, &f.tables)
++		case []byte:
++			skip, lanes = startBytes(v, step, &f.tables)
++		default:
++			return portableStart(s, pos, f)
++		}
++		pos += skip
++		if lanes == 0 {
++			continue
++		}
++		for ; lanes != 0; lanes &= lanes - 1 {
++			k := pos + (bits.TrailingZeros64(lanes) >> startShift)
++			j := k + step - 1
++			mask := f.full[0][s[j]] & f.full[1][s[j+step]] & f.full[2][s[j+2*step]]
++			if mask != 0 && utf8.RuneStart(s[k]) {
++				return k, mask
++			}
++		}
++		pos += startWidth
++	}
++	return pos, 0
++}
+diff --git a/src/regexp/starts_block_amd64.s b/src/regexp/starts_block_amd64.s
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_block_amd64.s
+@@ -0,0 +1,61 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++#include "textflag.h"
++
++TEXT ·startString(SB),NOSPLIT,$0-48
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ step+16(FP), DX
++	MOVQ tables+24(FP), SI
++	LEAQ at+32(FP), R11
++	JMP startBody<>(SB)
++
++TEXT ·startBytes(SB),NOSPLIT,$0-56
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ step+24(FP), DX
++	MOVQ tables+32(FP), SI
++	LEAQ at+40(FP), R11
++	JMP startBody<>(SB)
++
++// startBody samples three columns for each of 32 possible starts.
++// Replicate each table across the two independent shuffle lanes.
++TEXT startBody<>(SB),NOSPLIT,$0
++	MOVQ DI, R8
++	SUBQ DX, CX
++	SUBQ DX, CX
++	ADDQ DI, CX
++	VBROADCASTI128 (SI), Y0
++	VBROADCASTI128 16(SI), Y1
++	VBROADCASTI128 32(SI), Y2
++	MOVL $15, AX
++	MOVD AX, X4
++	VPBROADCASTB X4, Y4
++	VPXOR Y5, Y5, Y5
++	PCALIGN $16
++loop:
++	VPAND (DI), Y4, Y9
++	VPAND (DI)(DX*1), Y4, Y7
++	VPAND (DI)(DX*2), Y4, Y8
++	VPSHUFB Y9, Y0, Y9
++	VPSHUFB Y7, Y1, Y7
++	VPSHUFB Y8, Y2, Y8
++	VPAND Y7, Y9, Y9
++	VPAND Y8, Y9, Y9
++	VPCMPEQB Y9, Y5, Y9
++	VPMOVMSKB Y9, AX
++	XORL $-1, AX
++	JNE done
++	ADDQ $32, DI
++	CMPQ DI, CX
++	JB loop
++done:
++	SUBQ R8, DI
++	VZEROUPPER
++	MOVQ DI, (R11)
++	MOVQ AX, 8(R11)
++	RET
+diff --git a/src/regexp/starts_block_arm64.s b/src/regexp/starts_block_arm64.s
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_block_arm64.s
+@@ -0,0 +1,63 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++#include "textflag.h"
++
++TEXT ·startString(SB),NOSPLIT,$0-48
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD step+16(FP), R2
++	MOVD tables+24(FP), R3
++	MOVD $at+32(FP), R11
++	B startBody<>(SB)
++
++TEXT ·startBytes(SB),NOSPLIT,$0-56
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD step+24(FP), R2
++	MOVD tables+32(FP), R3
++	MOVD $at+40(FP), R11
++	B startBody<>(SB)
++
++// startBody narrows the zero comparisons to one nibble per byte.
++// Retain one bit from each nibble so each start is visited once.
++TEXT startBody<>(SB),NOSPLIT,$0
++	MOVD R0, R8
++	SUB R2<<1, R1, R1
++	ADD R0, R1, R9
++	VLD1 (R3), [V0.B16, V1.B16, V2.B16]
++	MOVD $15, R4
++	VDUP R4, V4.B16
++	VEOR V5.B16, V5.B16, V5.B16
++	PCALIGN $16
++loop:
++	ADD R2, R0, R3
++	ADD R2<<1, R0, R4
++	VLD1 (R0), [V6.B16]
++	VLD1 (R3), [V7.B16]
++	VLD1 (R4), [V8.B16]
++	VAND V4.B16, V6.B16, V9.B16
++	VAND V4.B16, V7.B16, V7.B16
++	VAND V4.B16, V8.B16, V8.B16
++	VTBL V9.B16, [V0.B16], V9.B16
++	VTBL V7.B16, [V1.B16], V7.B16
++	VTBL V8.B16, [V2.B16], V8.B16
++	VAND V9.B16, V7.B16, V9.B16
++	VAND V9.B16, V8.B16, V9.B16
++	VCMEQ V5.B16, V9.B16, V9.B16
++	VSHRN $4, V9.H8, V9.B8
++	VMOV V9.D[0], R6
++	MVN R6, R6
++	CBNZ R6, done
++	ADD $16, R0
++	CMP R9, R0
++	BLO loop
++done:
++	AND $0x1111111111111111, R6
++	SUB R8, R0
++	MOVD R0, (R11)
++	MOVD R6, 8(R11)
++	RET
+diff --git a/src/regexp/starts_block_test.go b/src/regexp/starts_block_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_block_test.go
+@@ -0,0 +1,65 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
++
++package regexp
++
++import (
++	"math/rand/v2"
++	"testing"
++)
++
++// TestStartBlocks compares the raw lanes to scalar lookups, before the
++// complete byte check can hide any spurious positions.
++func TestStartBlocks(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("native instructions unavailable")
++	}
++	rng := rand.New(rand.NewPCG(329, 671))
++	for _, step := range []int{1, 2} {
++		for _, size := range []int{startWidth, 2 * startWidth, 3 * startWidth, 4096} {
++			buf := make([]byte, size+2*step+64)
++			for align := range 64 {
++				s := buf[align : align+size+2*step]
++				for j := range s {
++					s[j] = byte(rng.Uint32())
++				}
++				var tables [3][16]byte
++				for i := range tables {
++					for j := range tables[i] {
++						tables[i][j] = byte(rng.Uint32())
++					}
++				}
++				check := func() {
++					var want uint64
++					base := 0
++					for ; base < size; base += startWidth {
++						for lane := range startWidth {
++							i := base + lane
++							if tables[0][s[i]&15]&tables[1][s[i+step]&15]&tables[2][s[i+2*step]&15] != 0 {
++								want |= 1 << (lane << startShift)
++							}
++						}
++						if want != 0 {
++							break
++						}
++					}
++					a, b := startBytes(s, step, &tables)
++					c, d := startString(string(s), step, &tables)
++					if a != base || c != base || b != want || d != want {
++						t.Fatalf("step %d size %d offset %d, want %d/%x, got %d/%x %d/%x", step, size, align, base, want, a, b, c, d)
++					}
++				}
++				check()
++				clear(s)
++				tables[0] = [16]byte{1: 128}
++				tables[1][0], tables[2][0] = 128, 128
++				check()
++				s[size-1] = 1
++				check()
++			}
++		}
++	}
++}
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -19,9 +19,9 @@
+ 	if simd.Emulated() || w > 64 {
+ 		return pos, 0
+ 	}
+-	a, _ := simd.LoadUint8sPart(f.low[0][:])
+-	b, _ := simd.LoadUint8sPart(f.low[1][:])
+-	c, _ := simd.LoadUint8sPart(f.low[2][:])
++	a, _ := simd.LoadUint8sPart(f.tables[0][:])
++	b, _ := simd.LoadUint8sPart(f.tables[1][:])
++	c, _ := simd.LoadUint8sPart(f.tables[2][:])
+ 	low := simd.BroadcastUint8s(15)
+ 	step := f.stride
+ 	var buf [68]byte
+diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
+--- a/src/regexp/starts_simd_amd64.go
++++ b/src/regexp/starts_simd_amd64.go
+@@ -2,104 +2,10 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build goexperiment.simdstable
++//go:build goexperiment.simdstable && !race && !msan && !asan
+ 
+ package regexp
+ 
+-import (
+-	"simd/archsimd"
+-	"unicode/utf8"
+-)
+-
+-// duplicateStartTable supplies the same 16 choices to both halves of a
+-// 256-bit register. A lookup can then stay inside its 128-bit lane.
+-func duplicateStartTable(table *[16]byte) archsimd.Uint8x32 {
+-	var buf [32]byte
+-	copy(buf[:16], table[:])
+-	copy(buf[16:], table[:])
+-	return archsimd.LoadUint8x32(buf[:])
+-}
+-
+-// vectorStart uses lane-local shuffles because each index is a nibble.
+-// The complete byte tables still decide which candidates can proceed.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
+-	if !archsimd.X86.AVX2() {
+-		return portableStart(s, pos, f)
+-	}
+-	if _, ok := any(s).(string); ok {
+-		return narrowStart(s, pos, f)
+-	}
+-	a := duplicateStartTable(&f.low[0])
+-	b := duplicateStartTable(&f.low[1])
+-	c := duplicateStartTable(&f.low[2])
+-	low := archsimd.BroadcastUint8x32(15)
+-	step := f.stride
+-	for pos <= len(s)-32-5 {
+-		i := pos + step - 1
+-		x := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+-		i += step
+-		y := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+-		i += step
+-		z := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+-		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8())
+-		second := b.LookupModOrZeroGrouped(y.And(low).BitsToInt8())
+-		third := c.LookupModOrZeroGrouped(z.And(low).BitsToInt8())
+-		hits := first.And(second).And(third)
+-		if !hits.IsZero() {
+-			var mask [32]byte
+-			hits.Store(mask[:])
+-			for k, bits := range mask {
+-				if bits == 0 || !utf8.RuneStart(s[pos+k]) {
+-					continue
+-				}
+-				at := pos + k + step - 1
+-				if m := f.full[0][s[at]] & f.full[1][s[at+step]] & f.full[2][s[at+2*step]]; m != 0 {
+-					return pos + k, m
+-				}
+-			}
+-		}
+-		pos += 32
+-	}
+-	return pos, 0
+-}
+-
+-// narrowStart uses a single 128-bit lookup per column for string
+-// inputs. The original 32-byte path is retained for byte slices.
+-func narrowStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
+-	a := archsimd.LoadUint8x16(f.low[0][:])
+-	b := archsimd.LoadUint8x16(f.low[1][:])
+-	c := archsimd.LoadUint8x16(f.low[2][:])
+-	low := archsimd.BroadcastUint8x16(15)
+-	step := f.stride
+-	var buf [16]byte
+-	for pos <= len(s)-16-5 {
+-		i := pos + step - 1
+-		copy(buf[:], s[i:i+16])
+-		x := archsimd.LoadUint8x16(buf[:])
+-		i += step
+-		copy(buf[:], s[i:i+16])
+-		y := archsimd.LoadUint8x16(buf[:])
+-		i += step
+-		copy(buf[:], s[i:i+16])
+-		z := archsimd.LoadUint8x16(buf[:])
+-		first := a.LookupModOrZero(x.And(low).BitsToInt8())
+-		second := b.LookupModOrZero(y.And(low).BitsToInt8())
+-		third := c.LookupModOrZero(z.And(low).BitsToInt8())
+-		hits := first.And(second).And(third)
+-		if !hits.IsZero() {
+-			var mask [16]byte
+-			hits.Store(mask[:])
+-			for k, bits := range mask {
+-				if bits == 0 || !utf8.RuneStart(s[pos+k]) {
+-					continue
+-				}
+-				at := pos + k + step - 1
+-				if m := f.full[0][s[at]] & f.full[1][s[at+step]] & f.full[2][s[at+2*step]]; m != 0 {
+-					return pos + k, m
+-				}
+-			}
+-		}
+-		pos += 16
+-	}
+-	return pos, 0
+-}
++// startWidth and startShift describe the number and spacing of lane bits.
++const startWidth = 32
++const startShift = 0
+diff --git a/src/regexp/starts_simd_arm64.go b/src/regexp/starts_simd_arm64.go
+--- a/src/regexp/starts_simd_arm64.go
++++ b/src/regexp/starts_simd_arm64.go
+@@ -2,53 +2,10 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build goexperiment.simdstable
++//go:build goexperiment.simdstable && !race && !msan && !asan
+ 
+ package regexp
+ 
+-import (
+-	"simd"
+-	"unicode/utf8"
+-)
+-
+-// vectorStart filters several starts using only the low nibbles. The full
+-// masks retain only the branches whose sampled bytes survive.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
+-	var zero simd.Uint8s
+-	w := zero.Len()
+-	if simd.Emulated() || w != 16 {
+-		return portableStart(s, pos, f)
+-	}
+-	a, _ := simd.LoadUint8sPart(f.low[0][:])
+-	b, _ := simd.LoadUint8sPart(f.low[1][:])
+-	c, _ := simd.LoadUint8sPart(f.low[2][:])
+-	low := simd.BroadcastUint8s(15)
+-	step := f.stride
+-	// Form all three columns from a single load. A lookup beyond the
+-	// vector returns zero, so the last two steps need another window.
+-	var buf [16]byte
+-	one := simd.LoadUint8s(lanes[step:])
+-	two := simd.LoadUint8s(lanes[2*step:])
+-	for pos <= len(s)-w-5 {
+-		start := pos + step - 1
+-		copy(buf[:w], s[start:start+w])
+-		x := simd.LoadUint8s(buf[:]).And(low)
+-		bits := a.LookupOrZero(x).And(b.LookupOrZero(x).LookupOrZero(one)).And(c.LookupOrZero(x).LookupOrZero(two))
+-		hits := bits.NotEqual(zero)
+-		if !hits.Any() {
+-			pos += w - 2*step
+-			continue
+-		}
+-		pos += hits.TrailingZeros()
+-		i := pos + step - 1
+-		mask := f.full[0][s[i]] & f.full[1][s[i+step]] & f.full[2][s[i+2*step]]
+-		if mask != 0 && utf8.RuneStart(s[pos]) {
+-			return pos, mask
+-		}
+-		pos++
+-	}
+-	return pos, 0
+-}
+-
+-// lanes includes four extra indices for three columns spaced two bytes apart.
+-var lanes = [20]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
++// startWidth and startShift describe the number and spacing of lane bits.
++const startWidth = 16
++const startShift = 2
+diff --git a/src/regexp/starts_simd_generic.go b/src/regexp/starts_simd_generic.go
+--- a/src/regexp/starts_simd_generic.go
++++ b/src/regexp/starts_simd_generic.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build goexperiment.simdstable && !amd64 && !arm64
++//go:build goexperiment.simdstable && ((!amd64 && !arm64) || race || msan || asan)
+ 
+ package regexp
+ 
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -69,3 +69,65 @@
+ 		}
+ 	}
+ }
++
++// TestVectorLaneOrder exercises all eight path bits in every lane. A
++// low-nibble collision and a bad final byte must not hide a later hit.
++func TestVectorLaneOrder(t *testing.T) {
++	for _, stride := range []int{1, 2} {
++		for bit := range 8 {
++			f := startFilter{stride: stride}
++			want := byte(1 << bit)
++			for j, c := range []byte("Abc") {
++				f.full[j][c], f.tables[j][c&15] = want, want
++			}
++
++			for lane := range 64 {
++				s := []byte(strings.Repeat("!", 128))
++				for pos := lane; pos >= 0; pos -= 3 * stride {
++					for j, c := range []byte("Abc") {
++						s[pos+(j+1)*stride-1] = c
++					}
++					if pos < lane {
++						if (lane-pos)%(6*stride) == 0 {
++							s[pos+stride-1] = 'a'
++						} else {
++							s[pos+3*stride-1] = 's'
++						}
++					}
++				}
++				i, m := nextStart(s, 0, &f)
++				k, n := nextStart(string(s), 0, &f)
++				if i != lane || k != lane || m != want || n != want {
++					t.Fatalf("stride %d lane %d mask %x: bytes=(%d,%x) string=(%d,%x)", stride, lane, want, i, m, k, n)
++				}
++			}
++		}
++	}
++}
++
++// TestEmptyBlocks checks both ways to reject an entire vector and the
++// first possible match in the tail after a complete window.
++func TestEmptyBlocks(t *testing.T) {
++	for _, stride := range []int{1, 2} {
++		f := startFilter{stride: stride}
++		for i, c := range []byte("Abc") {
++			f.full[i][c], f.tables[i][c&15] = 1, 1
++		}
++
++		for _, pad := range []string{"!", "abc", "a-b-c-", "ABc", "abc!", "xxx"} {
++			for n := 0; n < 160; n++ {
++				prefix := strings.Repeat(pad, n)
++				end := "Abc"
++				if stride == 2 {
++					end = "-A-b-c"
++				}
++				s := prefix + end + strings.Repeat("!", 96)
++				i, m := nextStart(s, 0, &f)
++				j, k := nextStart([]byte(s), 0, &f)
++				if i != len(prefix) || j != i || m != 1 || k != 1 {
++					t.Fatalf("stride=%d pad=%q n=%d: string=(%d,%x) bytes=(%d,%x)", stride, pad, n, i, m, j, k)
++				}
++			}
++		}
++	}
++}

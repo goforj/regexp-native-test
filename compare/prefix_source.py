@@ -45,7 +45,7 @@ cases=[
     ('fold-diagnostics', '(?i:assert|assign|break|check|convert|continue|declaration|error|invalid|lookup|missing|panic|recover|return|unknown|unreachable)'),
 ]
 if extra:cases=cases[16:]
-names=['stock','trial','probe','rust']
+names=['stock','single','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:
     d=Path(tmp)
@@ -71,10 +71,10 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
     if len(sys.argv)>4:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for i,c in enumerate(cases):
-            for j in range(4):
-                a=(i+j)%4
+            for j in range(5):
+                a=(i+j)%5
                 for e in names[a:]+names[:a]:
                     v=list(map(int,run(i,e,'time').split()))
                     assert v[:3]==[0,*checks[i][5:7]] and v[3]>=100000000 and v[4]>0
                     print(json.dumps([i,j,e,v]),file=log,flush=True)
-            if (i+1)%4==0:print('completed',i+1,flush=True)
+            if (i+1)%5==0:print('completed',i+1,flush=True)

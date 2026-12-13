@@ -1,7 +1,7 @@
-name: Test regexp range prefixes on native Linux runners
+name: Compare regexp candidate blocks on native Linux runners
 on:
   push:
-    branches: [validate-probe-range]
+    branches: [validate-start-blocks]
 permissions:
   contents: read
 jobs:
@@ -38,7 +38,7 @@ jobs:
           go-version: '1.27.0'
           cache: false
       - name: Test and compare on pinned Go sources
-        run: bash compare/range.sh
+        run: bash compare/blocks.sh
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

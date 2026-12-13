@@ -1,0 +1,188 @@
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -108,6 +108,9 @@
+ 				for k, b := range word[:3] {
+ 					list.starts.full[k][b] |= mask
+ 					list.starts.tables[k][b&15] |= mask
++					if k == 0 {
++						list.starts.tables[3][b>>4] |= mask
++					}
+ 				}
+ 			}
+ 			mask = mask<<1 | mask>>7
+@@ -190,6 +193,9 @@
+ 		for k, b := range buf[:min(width, 3-col)] {
+ 			list.starts.full[col+k][b] |= mask
+ 			list.starts.tables[col+k][b&15] |= mask
++			if col+k == 0 {
++				list.starts.tables[3][b>>4] |= mask
++			}
+ 		}
+ 		if col+width < 3 {
+ 			list.addFoldedStart(word[1:], col+width, mask)
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -20,7 +20,7 @@
+ 	run    *syntax.Inst // common class repeated before the fixed leading runes
+ 	skip   int          // maximum fixed runes after the leading run
+ 	full   [3][256]byte
+-	tables [3][16]byte
++	tables [4][16]byte // three low nibbles and the first high nibble
+ }
+ 
+ // compileStarts bounds both the number of alternatives and the work spent
+@@ -28,6 +28,7 @@
+ func compileStarts(p *syntax.Prog) *startFilter {
+ 	var table [6][256]byte
+ 	var low [6][16]byte
++	var high [2][16]byte
+ 	stride := 2
+ 	mask, budget := byte(1), 64
+ 	var skip int
+@@ -108,6 +109,9 @@
+ 					for k := 0; k < width && start+k < len(table); k++ {
+ 						table[start+k][enc[k]] |= mask
+ 						low[start+k][enc[k]&15] |= mask
++						if start+k < len(high) {
++							high[start+k][enc[k]>>4] |= mask
++						}
+ 					}
+ 					if start+width < len(next) {
+ 						next[start+width] = true
+@@ -135,6 +139,7 @@
+ 	// When every path occupies at least six bytes, sample every
+ 	// second byte to avoid common UTF-8 leading bytes.
+ 	result := startFilter{stride: stride, skip: skip, run: run}
++	result.tables[3] = high[stride-1]
+ 	for j := range result.full {
+ 		i := (j+1)*stride - 1
+ 		result.full[j], result.tables[j] = table[i], low[i]
+diff --git a/src/regexp/starts_block.go b/src/regexp/starts_block.go
+--- a/src/regexp/starts_block.go
++++ b/src/regexp/starts_block.go
+@@ -15,12 +15,12 @@
+ // first nonempty block. The input includes two trailing sample strides.
+ //
+ //go:noescape
+-func startString(s string, step int, tables *[3][16]byte) (at int, lanes uint64)
++func startString(s string, step int, tables *[4][16]byte) (at int, lanes uint64)
+ 
+ // startBytes shares the string scanner without converting the input.
+ //
+ //go:noescape
+-func startBytes(s []byte, step int, tables *[3][16]byte) (at int, lanes uint64)
++func startBytes(s []byte, step int, tables *[4][16]byte) (at int, lanes uint64)
+ 
+ // vectorStart verifies sampled bytes in input order. Each native call
+ // is bounded so a long miss can still be preempted between blocks.
+diff --git a/src/regexp/starts_block_amd64.s b/src/regexp/starts_block_amd64.s
+--- a/src/regexp/starts_block_amd64.s
++++ b/src/regexp/starts_block_amd64.s
+@@ -32,19 +32,25 @@
+ 	VBROADCASTI128 (SI), Y0
+ 	VBROADCASTI128 16(SI), Y1
+ 	VBROADCASTI128 32(SI), Y2
++	VBROADCASTI128 48(SI), Y3
+ 	MOVL $15, AX
+ 	MOVD AX, X4
+ 	VPBROADCASTB X4, Y4
+ 	VPXOR Y5, Y5, Y5
+ 	PCALIGN $16
+ loop:
+-	VPAND (DI), Y4, Y9
++	VMOVDQU (DI), Y6
+ 	VPAND (DI)(DX*1), Y4, Y7
+ 	VPAND (DI)(DX*2), Y4, Y8
++	VPAND Y6, Y4, Y9
++	VPSRLW $4, Y6, Y10
++	VPAND Y10, Y4, Y10
+ 	VPSHUFB Y9, Y0, Y9
+ 	VPSHUFB Y7, Y1, Y7
+ 	VPSHUFB Y8, Y2, Y8
++	VPSHUFB Y10, Y3, Y10
+ 	VPAND Y7, Y9, Y9
++	VPAND Y8, Y10, Y8
+ 	VPAND Y8, Y9, Y9
+ 	VPCMPEQB Y9, Y5, Y9
+ 	VPMOVMSKB Y9, AX
+diff --git a/src/regexp/starts_block_arm64.s b/src/regexp/starts_block_arm64.s
+--- a/src/regexp/starts_block_arm64.s
++++ b/src/regexp/starts_block_arm64.s
+@@ -28,7 +28,7 @@
+ 	MOVD R0, R8
+ 	SUB R2<<1, R1, R1
+ 	ADD R0, R1, R9
+-	VLD1 (R3), [V0.B16, V1.B16, V2.B16]
++	VLD1 (R3), [V0.B16, V1.B16, V2.B16, V3.B16]
+ 	MOVD $15, R4
+ 	VDUP R4, V4.B16
+ 	VEOR V5.B16, V5.B16, V5.B16
+@@ -40,12 +40,15 @@
+ 	VLD1 (R3), [V7.B16]
+ 	VLD1 (R4), [V8.B16]
+ 	VAND V4.B16, V6.B16, V9.B16
++	VUSHR $4, V6.B16, V10.B16
+ 	VAND V4.B16, V7.B16, V7.B16
+ 	VAND V4.B16, V8.B16, V8.B16
+ 	VTBL V9.B16, [V0.B16], V9.B16
++	VTBL V10.B16, [V3.B16], V10.B16
+ 	VTBL V7.B16, [V1.B16], V7.B16
+ 	VTBL V8.B16, [V2.B16], V8.B16
+ 	VAND V9.B16, V7.B16, V9.B16
++	VAND V10.B16, V8.B16, V8.B16
+ 	VAND V9.B16, V8.B16, V9.B16
+ 	VCMEQ V5.B16, V9.B16, V9.B16
+ 	VSHRN $4, V9.H8, V9.B8
+diff --git a/src/regexp/starts_block_test.go b/src/regexp/starts_block_test.go
+--- a/src/regexp/starts_block_test.go
++++ b/src/regexp/starts_block_test.go
+@@ -26,7 +26,7 @@
+ 				for j := range s {
+ 					s[j] = byte(rng.Uint32())
+ 				}
+-				var tables [3][16]byte
++				var tables [4][16]byte
+ 				for i := range tables {
+ 					for j := range tables[i] {
+ 						tables[i][j] = byte(rng.Uint32())
+@@ -38,7 +38,7 @@
+ 					for ; base < size; base += startWidth {
+ 						for lane := range startWidth {
+ 							i := base + lane
+-							if tables[0][s[i]&15]&tables[1][s[i+step]&15]&tables[2][s[i+2*step]&15] != 0 {
++							if tables[0][s[i]&15]&tables[1][s[i+step]&15]&tables[2][s[i+2*step]&15]&tables[3][s[i]>>4] != 0 {
+ 								want |= 1 << (lane << startShift)
+ 							}
+ 						}
+@@ -55,7 +55,7 @@
+ 				check()
+ 				clear(s)
+ 				tables[0] = [16]byte{1: 128}
+-				tables[1][0], tables[2][0] = 128, 128
++				tables[1][0], tables[2][0], tables[3][0] = 128, 128, 128
+ 				check()
+ 				s[size-1] = 1
+ 				check()
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -80,7 +80,7 @@
+ 			for j, c := range []byte("Abc") {
+ 				f.full[j][c], f.tables[j][c&15] = want, want
+ 			}
+-
++			f.tables[3]['A'>>4] = f.full[0]['A']
+ 			for lane := range 64 {
+ 				s := []byte(strings.Repeat("!", 128))
+ 				for pos := lane; pos >= 0; pos -= 3 * stride {
+@@ -113,7 +113,7 @@
+ 		for i, c := range []byte("Abc") {
+ 			f.full[i][c], f.tables[i][c&15] = 1, 1
+ 		}
+-
++		f.tables[3]['A'>>4] = f.full[0]['A']
+ 		for _, pad := range []string{"!", "abc", "a-b-c-", "ABc", "abc!", "xxx"} {
+ 			for n := 0; n < 160; n++ {
+ 				prefix := strings.Repeat(pad, n)
