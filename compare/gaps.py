@@ -21,6 +21,18 @@ cases=[
     ('runs',expr[3],('begin\n\nend\n'+'line\n'*5)*1000),
     ('repeated-miss',expr[0],('begin '*20000)),
     ('common-prefix',expr[8],('abYxyzabY\n'*20000)),
+    ('reverse-utf8',expr[14],('x'*1700+'qqqq'+'🥝'*5+'abcxyz')*140),
+    ('third-arm',expr[15],('x'*1700+'qqqq33end')*140),
+    ('dense-marker',expr[14],('abcxyzabcabcqqqq33abc')*4000),
+    ('late-marker',expr[14],('xyz'*12000+'aabc')*4),
+    ('early-marker',expr[14],('abc'*12000+'axyz')*4),
+    ('many-endings',expr[16],('abc x xyz xyz y xyz\n'+'row\n'*20)*160),
+    ('above-limit',expr[17],('abc x xyz xyz y xyz\n'+'row\n'*20)*160),
+    ('inner-lazy',expr[18],('abc x xyz xyz y xyz\n'+'row\n'*5)*600),
+    ('escaped',expr[19],('abc🙂xyz'+'a'*602)*300),
+    ('rare-start',expr[20],('xyz'*3600+'abcxyz')*16),
+    ('rare-end',expr[20],('abc'*3600+'xyz')*16),
+    ('long-single',expr[3],('begin'+'x'*12000+'end\n'+'row\n'*5)*10),
 ]
 names=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
