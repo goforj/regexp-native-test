@@ -39,6 +39,7 @@ bootstrap() {
     git -C "$work/stock" apply "$in/benchmark.patch"
     git -C "$work/standalone" apply "$in/starts.patch"
     git -C "$work/standalone" apply "$in/entry.patch"
+    git -C "$work/standalone" apply "$in/literal.patch"
     for p in stock standalone; do git -C "$work/$p" diff --check; done
 }
 build() (
@@ -99,8 +100,8 @@ layouts() (
             other=entry
             git apply "$in/entry.patch"
         else
-            other=filter
-            git apply -R "$in/entry.patch"
+            other=prior
+            git apply -R --include=src/regexp/backtrack.go "$in/literal.patch"
         fi
         "$GOROOT/bin/go" test -count=1 regexp
         "$GOROOT/bin/go" run "$in/main.go" >"$out/$other.digest"
@@ -109,7 +110,7 @@ layouts() (
         if test "$name" = stock; then
             git apply -R "$in/entry.patch"
         else
-            git apply "$in/entry.patch"
+            git apply --include=src/regexp/backtrack.go "$in/literal.patch"
         fi
         for seed in 11 29 47; do
             "$GOROOT/bin/go" test -c -ldflags="-randlayout=$seed" -o "$work/$name.$seed" regexp

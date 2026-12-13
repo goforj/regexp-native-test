@@ -1,0 +1,78 @@
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -15,7 +15,9 @@
+ package regexp
+ 
+ import (
++	"bytes"
+ 	"regexp/syntax"
++	"strings"
+ 	"sync"
+ 	"unicode"
+ 	"unicode/utf8"
+@@ -376,6 +378,25 @@
+ 		return nil
+ 	}
+ 
++	// A complete non-empty prefix fixes both match offsets. Captures
++	// within it still require the program when their offsets are wanted.
++	if re.prefixComplete && re.prefix != "" && ncap <= 2 {
++		var offset int
++		if ib != nil {
++			offset = bytes.Index(ib[pos:], re.prefixBytes)
++		} else {
++			offset = strings.Index(is[pos:], re.prefix)
++		}
++		if offset < 0 {
++			return nil
++		}
++		if ncap == 0 {
++			return dstCap
++		}
++		pos += offset
++		return append(dstCap, pos, pos+len(re.prefix))
++	}
++
+ 	b := newBitState()
+ 	i, end := b.inputs.init(nil, ib, is)
+ 	b.reset(re.prog, end, ncap)
+--- a/src/regexp/exec_test.go
++++ b/src/regexp/exec_test.go
+@@ -811,5 +811,37 @@
+ 				re.MatchString(tc.text)
+ 			}
+ 		})
++	}
++}
++
++// TestBacktrackLiteral checks offsets after the first match and capture fallback.
++func TestBacktrackLiteral(t *testing.T) {
++	for _, tc := range []struct {
++		expr, text string
++		want       [][]int
++	}{
++		{"ab", "ababx", [][]int{{0, 2}, {2, 4}}},
++		{"ab", "ac", nil},
++		{"(a)(b)", "abxab", [][]int{{0, 2, 0, 1, 1, 2}, {3, 5, 3, 4, 4, 5}}},
++		{"(x){0}y", "yy", [][]int{{0, 1, -1, -1}, {1, 2, -1, -1}}},
++		{"猫", "\xff猫猫", [][]int{{1, 4}, {4, 7}}},
++		{"�", "\xff", [][]int{{0, 1}}},
++		{"", "é", [][]int{{0, 0}, {2, 2}}},
++		{"(?i)k", "K", [][]int{{0, 3}}},
++		{"^a$", "ba", nil},
++	} {
++		re := MustCompile(tc.expr)
++		var spans [][]int
++		for _, m := range tc.want {
++			spans = append(spans, m[:2])
++		}
++		b := []byte(tc.text)
++		if re.MatchString(tc.text) != (tc.want != nil) || re.Match(b) != (tc.want != nil) ||
++			!slices.EqualFunc(re.FindAllStringIndex(tc.text, -1), spans, slices.Equal[[]int]) ||
++			!slices.EqualFunc(re.FindAllIndex(b, -1), spans, slices.Equal[[]int]) ||
++			!slices.EqualFunc(re.FindAllStringSubmatchIndex(tc.text, -1), tc.want, slices.Equal[[]int]) ||
++			!slices.EqualFunc(re.FindAllSubmatchIndex(b, -1), tc.want, slices.Equal[[]int]) {
++			t.Errorf("%q on %q got %v, want %v", tc.expr, tc.text, re.FindAllStringSubmatchIndex(tc.text, -1), tc.want)
++		}
+ 	}
+ }

@@ -7,7 +7,7 @@ import sys
 work, out = map(Path, sys.argv[1:])
 pattern = "^Benchmark(Literal|FindAllNoMatches|Find|MatchClass|BacktrackStarts)$"
 for layout in ("regexp", "11", "29", "47"):
-    variants = ["stock", "entry", "filter", "standalone"] if layout == "regexp" else ["stock", "standalone"]
+    variants = ["stock", "entry", "prior", "standalone"] if layout == "regexp" else ["stock", "standalone"]
     data = {}
     for n in range(8):
         order = variants[n % len(variants):] + variants[:n % len(variants)]
