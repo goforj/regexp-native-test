@@ -1,17 +1,18 @@
 (
     export GOROOT="$work/probe"
+    cp pair_guard_linux_test.go "$GOROOT/src/regexp/"
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
-    "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(Iterator|Class)' regexp
-    cp lead_fuzz_test.go iterator_fuzz_test.go "$GOROOT/src/regexp/"
-    for name in FuzzClassLeads FuzzIteratorState; do
+    "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(Iterator|Class|Literal|FactoredPrefix)' regexp
+    cp lead_fuzz_test.go iterator_fuzz_test.go native_fuzz_test.go branch_fuzz_test.go "$GOROOT/src/regexp/"
+    for name in FuzzClassLeads FuzzIteratorState FuzzLiteralDensity FuzzLiteralClusters FuzzFactoredPrefix; do
         echo "Testing $name"
         (cd "$GOROOT/src/regexp" && "$GOROOT/bin/go" test -parallel=2 -count=1 -run '^$' -fuzz "^$name$" -fuzztime=60s .)
     done
     cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
-    "$GOROOT/bin/go" test -count=1 -run '^Test(IteratorState|IteratorIsolation|IteratorBoundary|IteratorCallbacks|IteratorDeferredEnd|ClassLeads|ClassGaps|VectorStarts|OnePassExecution|OnePassReadAhead|LiteralWidth|GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(IteratorState|IteratorIsolation|IteratorBoundary|IteratorCallbacks|IteratorDeferredEnd|ClassLeads|ClassGaps|VectorStarts|OnePassExecution|OnePassReadAhead|LiteralWidth|GapSearch|GapFallback|GapMarkers|GapPriority|GapCredit|WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition|LiteralPair|LiteralFilter|LiteralFilterLimits|LiteralRoute|LiteralGuard|FactoredPrefix)$' -v regexp
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521

@@ -1,7 +1,7 @@
-name: Check the Go distribution and document scans for iterator reuse and Unicode search on native Linux runners
+name: Check the Go distribution and document scans for native regexp filtering on native Linux runners
 on:
   push:
-    branches: [validate-iterator-panel]
+    branches: [validate-native-panel]
 permissions:
   contents: read
 jobs:
