@@ -7,7 +7,7 @@ corpus=doc/'input-text.txt'
 assert hashlib.sha256(corpus.read_bytes()).hexdigest()=='7b7f70c9ca999b2bede85b7ed8e37c9193edced196f4aed29651e37ef4f8e979'
 os.environ['GOMAXPROCS']='1'
 os.environ['CORPUS']=str(corpus)
-engines=['stock','trial','rust']
+engines=['stock','trial','probe','rust']
 def invoke(args):
     return subprocess.check_output(args,timeout=240)
 for engine in engines:
@@ -19,7 +19,7 @@ for engine in engines:
 sums=None
 with (out/'languages.jsonl').open('w') as log:
     for j in range(10):
-        k=(j//2)%3
+        k=(j//2)%4
         seq=engines[k:]+engines[:k]
         if j%2:seq=seq[::-1]
         for name in seq:

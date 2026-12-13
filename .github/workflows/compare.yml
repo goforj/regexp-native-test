@@ -1,7 +1,7 @@
-name: Validate standalone regexp searches
+name: Verify combined search improvements against stock and Rust
 on:
   push:
-    branches: [validate-search]
+    branches: [validate-integrated]
 permissions:
   contents: read
 jobs:

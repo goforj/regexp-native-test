@@ -34,7 +34,7 @@ bootstrap() {
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
     if test "$SUITE" = distribution; then
-        git -C "$work/stock" apply --whitespace=error "$in/search.patch"
+        git -C "$work/stock" apply --whitespace=error "$in/integrated.patch"
         (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi
@@ -44,30 +44,41 @@ bootstrap() {
     git -C "$TRIAL" apply --check "$in/search.patch"
     git -C "$TRIAL" apply "$in/search.patch"
     git -C "$TRIAL" diff --check
+    cp -a "$work/stock" "$work/probe"
+    git -C "$work/probe" apply --whitespace=error "$in/integrated.patch"
     fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
     rustc -vV
 }
 bootstrap
 cd "$in"
-for tree in "$SOURCE" "$TRIAL"; do
-    GOROOT="$tree" "$tree/bin/go" test -count=1 regexp/...
-done
-GOROOT="$TRIAL" "$TRIAL/bin/go" test -race -count=1 regexp/...
-GOROOT="$TRIAL" GOEXPERIMENT=nosimdstable "$TRIAL/bin/go" test -count=1 regexp/...
-cp branches_test.go "$TRIAL/src/regexp/supplemental_branches_test.go"
-GOROOT="$TRIAL" "$TRIAL/bin/go" test -count=1 -run '^TestBranchEquivalence$' -v regexp
+(
+    export GOROOT="$work/probe"
+    "$GOROOT/bin/go" test -count=1 regexp/... go/build
+    "$GOROOT/bin/go" vet regexp/...
+    "$GOROOT/bin/go" test -race -count=1 regexp/...
+    GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
+    cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
+    "$GOROOT/bin/go" test -count=1 -run '^Test(BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+)
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
-for side in stock trial; do
-    GOROOT="$work/$side" "$work/$side/bin/go" test -c -o "$work/$side.cost" construction_test.go
+for side in stock trial probe; do
+    export GOROOT="$work/$side"
+    "$GOROOT/bin/go" test -c -o "$work/$side.cost" construction_test.go
+    "$GOROOT/bin/go" test -c -o "$work/$side.literal" probe_test.go
+    "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
+    "$work/$side.cross" patterns.txt extra.txt > "$out/$side.cross"
+    cmp "$out/stock.cross" "$out/$side.cross"
 done
-export GOMAXPROCS=1 CORPUS="$doc/input-text.txt"
+export GOMAXPROCS=1 CORPUS="$doc/input-text.txt" BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
 python3 measure.py
-for i in {1..6}; do
-    if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
-    for side in $order; do
+for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+    for side in $sequence; do
         "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"
+        "$work/$side.literal" -test.bench=. -test.benchtime=80ms -test.benchmem >>"$out/$side.literal"
     done
 done
-python3 recheck.py "$work" "$work/rebar" "$out"
-python3 followup.py "$work" "$work/rebar" "$out"
+for suite in corpus rsc extra leipzig followup; do
+    mkdir "$out/$suite"
+    python3 "$suite.py" "$work" "$work/rebar" "$out/$suite"
+done

@@ -24,7 +24,7 @@ assert len(names)==37
 for label,expr in [('go',go),('rust',rust)]:
     (out/(label+'.txt')).write_text('\n'.join(expr)+'\n')
 (out/'cases.json').write_text(json.dumps(list(zip(names,go,rust,expected)),indent=2)+'\n')
-engines=['stock','trial','rust']
+engines=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 def run(name,mode):
     patterns=out/('rust.txt' if name=='rust' else 'go.txt')
@@ -48,10 +48,9 @@ with (out/'offsets.txt').open('w') as f:
         print('verified',name,flush=True)
 if len(sys.argv)>4:sys.exit(0)
 with (out/'measure.jsonl').open('w') as f:
-    for i in range(8):
-        j=(i//2)%3
+    for i in range(4):
+        j=i
         order=engines[j:]+engines[:j]
-        if i%2:order.reverse()
         for name in order:
             vals=[list(map(int,l.split())) for l in run(name,'time').splitlines()]
             assert [x[2] for x in vals]==expected and all(x[3]>=100000000 and x[4]>0 for x in vals)
