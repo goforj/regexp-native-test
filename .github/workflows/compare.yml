@@ -1,7 +1,7 @@
-name: Test regexp literal windows and sparse blocks on native Linux runners
+name: Check long literal dispatch through the public regexp API on native Linux runners
 on:
   push:
-    branches: [validate-literal-window]
+    branches: [validate-literal-route]
 permissions:
   contents: read
 jobs:

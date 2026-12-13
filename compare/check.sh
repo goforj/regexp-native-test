@@ -25,10 +25,10 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/delay.patch"
     git -C "$1" apply --whitespace=error "$in/reuse.patch"
     if test "$2" != single; then
-        git -C "$1" apply --whitespace=error "$in/window.patch"
+        git -C "$1" apply --whitespace=error "$in/bounded.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/blocks.patch"
+        git -C "$1" apply --whitespace=error "$in/route.patch"
     fi
 }
 bootstrap() {
@@ -51,7 +51,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,window,blocks}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,bounded,route}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in single trial probe; do
@@ -73,6 +73,8 @@ for side in stock single trial probe; do
         "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|Literal.*|StartFilter|VectorStarts)$' regexp
     fi
     if test "$side" = probe; then
+        "$GOROOT/bin/go" test -count=1 -run '^TestLiteralRoute$' -covermode=count -coverprofile="$out/route.cover" regexp
+        awk -v target="literal_filter_${TARGET}.go:" 'index($1,target) && $3 > 0 {seen++} END {print "covered architecture blocks",seen; exit seen < 4}' "$out/route.cover"
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
         if test "$TARGET" = amd64; then
             GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|Literal)' regexp

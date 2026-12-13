@@ -1,0 +1,79 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -827,7 +827,8 @@
+ 			if !re.prefixComplete {
+ 				goto General
+ 			}
+-			if len(re.prefix) >= 2 && len(s)+len(b)-pos >= 128 && (len(re.prefix) <= 11 || probeLong(re.prefix)) {
++			remaining := len(s) + len(b) - pos
++			if len(re.prefix) >= 2 && remaining >= 128 && (len(re.prefix) <= 11 || probeLong(re.prefix) || useLiteralFilter(remaining, re.prefix)) {
+ 				if b != nil {
+ 					start = indexLiteral(b[pos:], re.prefix)
+ 				} else {
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -11,10 +11,16 @@
+ 	"unicode/utf8"
+ )
+ 
++// useLiteralFilter keeps the complete-prefix dispatcher and the literal
++// helper in agreement on which inputs can use the vector path.
++func useLiteralFilter(size int, lit string) bool {
++	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && !probeLong(lit) && literalSIMD()
++}
++
+ // indexLiteral filters candidate starts using two exact bytes. Keep
+ // short inputs and long needles on the ordinary substring search.
+ func indexLiteral[S string | []byte](s S, lit string) int {
+-	if len(s) >= 256 && len(lit) >= 2 && len(lit) <= 32 && !probeLong(lit) && literalSIMD() {
++	if useLiteralFilter(len(s), lit) {
+ 		at, done := filterLiteral(s, lit)
+ 		if done {
+ 			return at
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+--- a/src/regexp/literal_filter_test.go
++++ b/src/regexp/literal_filter_test.go
+@@ -34,3 +34,41 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralRoute exercises only public searches for complete literals
++// beyond the short-needle limit. Coverage of scanLiteral in this test
++// distinguishes vector dispatch from a correct but unintended fallback.
++func TestLiteralRoute(t *testing.T) {
++	for _, name := range []string{"context.Context", "package_that_does_not_exist", "abcdefghijkl", "abcdefghijklmnopqrstuvwxyz012345"} {
++		re := MustCompile(QuoteMeta(name))
++		miss := strings.Repeat(name[:1]+"!", 700)
++		if re.MatchString(miss) || re.Match([]byte(miss)) {
++			t.Fatalf("unexpected match for %q", name)
++		}
++		input := miss + name + miss
++		for _, m := range [][]int{re.FindStringIndex(input), re.FindIndex([]byte(input))} {
++			if len(m) != 2 || m[0] != len(miss) || m[1] != len(miss)+len(name) {
++				t.Fatalf("literal %q got %v", name, m)
++			}
++		}
++	}
++}
++
++// TestLiteralFilterLimits checks that unsupported input lengths and
++// specialized long searches keep their previous routes.
++func TestLiteralFilterLimits(t *testing.T) {
++	for _, tc := range []struct {
++		size int
++		lit  string
++		want bool
++	}{
++		{256, "a", false}, {255, "ab", false}, {256, "ab", true},
++		{256, "context.Context", true}, {256, strings.Repeat("x", 32), true},
++		{256, strings.Repeat("x", 33), false}, {256, strings.Repeat("x", 31) + "y", false},
++		{256, "世界你好", false},
++	} {
++		if useLiteralFilter(tc.size, tc.lit) != (tc.want && literalSIMD()) {
++			t.Fatalf("size %d literal %q", tc.size, tc.lit)
++		}
++	}
++}
