@@ -1,7 +1,7 @@
-name: Check regexp prefix pairs and scanner fixes against Go and Rust
+name: Compare regexp queue changes with stock Go and Rust
 on:
   push:
-    branches: [validate-pair-panel]
+    branches: [validate-search-controls]
 permissions:
   contents: read
 jobs:
@@ -21,11 +21,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: distribution
+            suite: controls
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: distribution
+            suite: controls
           - runner: ubuntu-24.04
             arch: amd64
             os: linux

@@ -28,13 +28,15 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/branch-compact.patch"
     git -C "$1" apply --whitespace=error "$in/range.patch"
     git -C "$1" apply --whitespace=error "$in/blocks.patch"
+    git -C "$1" apply --whitespace=error "$in/window.patch"
+    git -C "$1" apply --whitespace=error "$in/priority.patch"
+    git -C "$1" apply --whitespace=error "$in/vex.patch"
+    git -C "$1" apply --whitespace=error "$in/pair-class.patch"
     if test "$2" = probe || { test "$SUITE" = standard && test "$2" = trial; }; then
-        git -C "$1" apply --whitespace=error "$in/window.patch"
-        git -C "$1" apply --whitespace=error "$in/priority.patch"
-        git -C "$1" apply --whitespace=error "$in/vex.patch"
+        git -C "$1" apply --whitespace=error "$in/third.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/pair-class.patch"
+        git -C "$1" apply --whitespace=error "$in/queue.patch"
     fi
 }
 bootstrap() {
@@ -59,12 +61,18 @@ bootstrap() {
     git -C "$work/stock" rev-parse HEAD
     sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority,vex,pair-class}.patch "$in"/{list_fuzz,range_fuzz,block_guard,gap_fuzz,pair_class_fuzz}_test.go
     sha256sum "$work/stock/src/regexp/backtrack.go"
+    sha256sum "$in/"{third.patch,queue.patch,compact.patch,controls.sh,scan_test.go,outside_test.go}
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe
         (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi
     (cd "$work/stock/src" && ./make.bash)
+    if test "$SUITE" = controls; then
+        cd "$in"
+        source ./controls.sh
+        exit 0
+    fi
     if test "$SUITE" = standard; then
         for side in single trial probe; do
             cp -a "$work/stock" "$work/$side"

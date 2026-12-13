@@ -1,0 +1,298 @@
+diff --git a/src/regexp/dot_exec_test.go b/src/regexp/dot_exec_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/dot_exec_test.go
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestBacktrackGreedyDot compares deferred retries and capture restores
++// with the NFA, including lazy loops and loops with a capture inside.
++func TestBacktrackGreedyDot(t *testing.T) {
++	for _, pattern := range []string{
++		`(.*)(.*)=(.*)`, `((.+)?)(.*)x`, `(?s:(.+)x(.*))`, `(?s:.*.*=.+?)`,
++		`(.+?)(.*?)=(.*)`, `(.*x|.+)+z`, `(.*)(?:a|a=x)`, `(.*?x)*y`,
++		`(.)+(.)?$`, `.*(a.*b)|.`, `(?s:(.)?(.+?))`, `(?:.*)*x`,
++	} {
++		re := MustCompile(pattern)
++		re.plan = nil
++		ref := *re
++		ref.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, s := range []string{"", "=", "a=x=y", "aa\n\nx", "\x00=\xff界x", "界\x80a=b\n", "xaaaxy", strings.Repeat("a", 1024) + "=x"} {
++				want := ref.FindAllStringSubmatchIndex(s, -1)
++				got := re.FindAllStringSubmatchIndex(s, -1)
++				if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(re.FindAllSubmatchIndex([]byte(s), -1), want) {
++					t.Fatalf("%s on %.32q longest=%t got %v, want %v", pattern, s, longest, got, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -13,20 +13,25 @@
+ 	"unicode/utf8"
+ )
+ 
+-// A queue is a 'sparse array' holding pending threads of execution.
+-// See https://research.swtch.com/2008/03/using-uninitialized-memory-for-fun-and.html
++// A queue keeps threads in priority order. A visited instruction
++// need not have a live thread, for example after a failed assertion.
+ type queue struct {
+-	sparse []uint32
+-	dense  []entry
+-}
+-
+-// An entry is an entry on a queue.
+-// It holds both the instruction pc and the actual thread.
+-// Some queue entries are just place holders so that the machine
+-// knows it has considered that pc. Such entries have t == nil.
+-type entry struct {
+-	pc uint32
+-	t  *thread
++	seen       []uint32
++	threads    []*thread
++	generation uint32
++	used       bool
++}
++
++// reset discards the visit marks for one input position. A pooled
++// machine can outlive the generation counter, even on a 32-bit host.
++func (q *queue) reset() {
++	q.threads = q.threads[:0]
++	q.used = false
++	q.generation++
++	if q.generation == 0 {
++		clear(q.seen)
++		q.generation = 1
++	}
+ }
+ 
+ // A thread is the state of a single path through the machine:
+@@ -211,7 +216,7 @@
+ 	search := (infix != nil || starts != nil || m.re.prefix != "" || window.size != 0) && i.canCheckPrefix()
+ 	next := pos
+ 	for {
+-		if len(runq.dense) == 0 {
++		if !runq.used {
+ 			if startCond&syntax.EmptyBeginText != 0 && pos != 0 {
+ 				// Anchored match, past beginning of text.
+ 				break
+@@ -330,7 +335,7 @@
+ 	delim := sep.Rune[0]
+ 	r, width := endOfText, 0
+ 	for {
+-		if len(runq.dense) == 0 {
++		if !runq.used {
+ 			if m.matched {
+ 				break
+ 			}
+@@ -349,7 +354,7 @@
+ 		}
+ 		next, size := i.step(pos + width)
+ 		flag := newLazyFlag(r, next)
+-		if len(runq.dense) != 0 {
++		if runq.used {
+ 			m.step(runq, nextq, pos, pos+width, &flag)
+ 			if width == 0 || m.matched && len(m.matchcap) == 0 {
+ 				m.clear(nextq)
+@@ -409,27 +414,18 @@
+ 
+ // clear frees all threads on the thread queue.
+ func (m *machine) clear(q *queue) {
+-	for _, d := range q.dense {
+-		if d.t != nil {
+-			m.pool = append(m.pool, d.t)
+-		}
+-	}
+-	q.dense = q.dense[:0]
++	m.pool = append(m.pool, q.threads...)
++	q.reset()
+ }
+ 
+ // step executes one step of the machine, running each of the threads
+ // on runq and appending new threads to nextq.
+ // The queue contains only threads that can consume the rune at pos
+ // and completed matches. The following rune starts at nextPos.
+-// nextCond gives the setting for the empty-width flags after c.
++// nextCond describes the boundary at nextPos.
+ func (m *machine) step(runq, nextq *queue, pos, nextPos int, nextCond *lazyFlag) {
+ 	longest := m.re.longest
+-	for j := 0; j < len(runq.dense); j++ {
+-		d := &runq.dense[j]
+-		t := d.t
+-		if t == nil {
+-			continue
+-		}
++	for j, t := range runq.threads {
+ 		if longest && m.matched && len(t.cap) > 0 && m.matchcap[0] < t.cap[0] {
+ 			m.pool = append(m.pool, t)
+ 			continue
+@@ -440,16 +436,12 @@
+ 				t.cap[1] = pos
+ 				copy(m.matchcap, t.cap)
+ 			}
++			m.matched = true
+ 			if !longest {
+-				// First-match mode: cut off all lower-priority threads.
+-				for _, d := range runq.dense[j+1:] {
+-					if d.t != nil {
+-						m.pool = append(m.pool, d.t)
+-					}
+-				}
+-				runq.dense = runq.dense[:0]
+-			}
+-			m.matched = true
++				// The first match discards all lower-priority paths.
++				m.pool = append(m.pool, runq.threads[j:]...)
++				break
++			}
+ 		} else {
+ 			t = m.add(nextq, i.Out, nextPos, t.cap, nextCond, t)
+ 		}
+@@ -457,7 +449,7 @@
+ 			m.pool = append(m.pool, t)
+ 		}
+ 	}
+-	runq.dense = runq.dense[:0]
++	runq.reset()
+ }
+ 
+ // add adds an entry to q for pc, unless the q already has such an entry.
+@@ -469,16 +461,13 @@
+ 	if pc == 0 {
+ 		return t
+ 	}
+-	if j := q.sparse[pc]; j < uint32(len(q.dense)) && q.dense[j].pc == pc {
++	if q.seen[pc] == q.generation {
+ 		return t
+ 	}
+-
+-	j := len(q.dense)
+-	q.dense = q.dense[:j+1]
+-	d := &q.dense[j]
+-	d.t = nil
+-	d.pc = pc
+-	q.sparse[pc] = uint32(j)
++	q.seen[pc] = q.generation
++	// Preserve the empty-queue test even if every thread fails.
++	// In particular, readers must keep the same lookahead.
++	q.used = true
+ 
+ 	i := &m.p.Inst[pc]
+ 	switch i.Op {
+@@ -526,7 +515,7 @@
+ 		if len(cap) > 0 && &t.cap[0] != &cap[0] {
+ 			copy(t.cap, cap)
+ 		}
+-		d.t = t
++		q.threads = append(q.threads, t)
+ 		t = nil
+ 	}
+ 	return t
+diff --git a/src/regexp/queue_exec_test.go b/src/regexp/queue_exec_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/queue_exec_test.go
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestQueueReset forces a generation wrap without reading billions of runes.
++// A stale mark from generation one must not hide the first new thread.
++func TestQueueReset(t *testing.T) {
++	q := queue{seen: []uint32{0, 1, 2}, threads: []*thread{new(thread)}, generation: ^uint32(0), used: true}
++	q.reset()
++	if q.used || len(q.threads) != 0 || q.generation != 1 || q.seen[1] != 0 || q.seen[2] != 0 {
++		t.Fatalf("after wrap: %+v", q)
++	}
++	q.seen[2] = 1
++	q.reset()
++	if q.generation != 2 || q.seen[2] != 1 {
++		t.Fatalf("unexpected reset: %+v", q)
++	}
++}
++
++// TestQueueRune compares the NFA with the bounded backtracker when an
++// unsuccessful transition shares a position with a higher-priority match.
++func TestQueueRune(t *testing.T) {
++	for _, expr := range []string{
++		`((?:abc|abcX)|ab)c?`, `(abc)(?:\b|!|\z)`, `(?i:abc)\B`,
++		`(\pL+|.)*?b`, `[ab]+@(xy|ab@xy)`, `[ab]+@(?:\b|\B)x`,
++		`(.+|.*?)([ab]+)?`, `(?s:(.*)\x00?)`, `(?:^|\B)(?:[a-z]|\x{FFFD})`,
++		`([ab]?)*?($|b)`, `([ab]+)(@)(abC|ok)`, `[a-z]+@.*Z`,
++	} {
++		for _, longest := range []bool{false, true} {
++			re := MustCompile(expr)
++			re.longest = longest
++			ref := *re
++			re.maxBitStateLen = 0
++			for _, s := range []string{"", "\n", "!!abc", "\xffabcX", "ababc!", "ABC1", "ab@ab@xy", "a@ab@ok", "a@! a@Z", "界\xff\nbb", "\x00", strings.Repeat("b", 257)} {
++				got, want := re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)
++				if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(re.FindAllSubmatchIndex([]byte(s), -1), want) {
++					t.Fatalf("%s on %q longest=%t got %v, want %v", expr, s, longest, got, want)
++				}
++			}
++		}
++	}
++}
++
++// TestQueueLookahead checks that a failed next rune still accounts for
++// the visited state when deciding whether to stop reading a stream.
++func TestQueueLookahead(t *testing.T) {
++	for _, tc := range []struct {
++		expr      string
++		remaining [4]int
++	}{
++		{`abc(\w+)?`, [4]int{2, 0, 0, 0}},
++		{`a(?:bcd|)`, [4]int{5, 5, 5, 6}},
++		{`(?:abc|a)`, [4]int{5, 5, 5, 6}},
++		{`(?s:(abc|a).)`, [4]int{4, 5, 4, 5}},
++	} {
++		re := MustCompile(tc.expr)
++		for j, s := range []string{"abcXYZ!tail", "abx123tail", "xa!123tail", "a\xffb123tail"} {
++			reader := strings.NewReader(s)
++			got := re.FindReaderSubmatchIndex(reader)
++			if want := re.FindStringSubmatchIndex(s); !reflect.DeepEqual(got, want) || reader.Len() != tc.remaining[j] {
++				t.Fatalf("%s on %q got %v with %d bytes left, want %v with %d", tc.expr, s, got, reader.Len(), want, tc.remaining[j])
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -298,9 +298,9 @@
+ 	if n == 0 { // large pool
+ 		n = len(re.prog.Inst)
+ 	}
+-	if len(m.q0.sparse) < n {
+-		m.q0 = queue{make([]uint32, n), make([]entry, 0, n)}
+-		m.q1 = queue{make([]uint32, n), make([]entry, 0, n)}
++	if len(m.q0.seen) < n {
++		m.q0 = queue{seen: make([]uint32, n), threads: make([]*thread, 0, n), generation: 1}
++		m.q1 = queue{seen: make([]uint32, n), threads: make([]*thread, 0, n), generation: 1}
+ 	}
+ 	return m
+ }

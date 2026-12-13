@@ -1,0 +1,599 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -236,21 +236,30 @@
+ 			pos += width
+ 			pc = inst.Out
+ 
+-		case syntax.InstRuneAnyNotNL:
+-			r, width := i.step(pos)
+-			if r == '\n' || r == endOfText {
+-				goto Next
+-			}
+-			pos += width
+-			pc = inst.Out
+-
+-		case syntax.InstRuneAny:
+-			r, width := i.step(pos)
+-			if r == endOfText {
+-				goto Next
+-			}
+-			pos += width
+-			pc = inst.Out
++		case syntax.InstRuneAnyNotNL, syntax.InstRuneAny:
++			// A greedy dot loop alternates between the same two
++			// instructions. Keep their visit and retry order intact
++			// without dispatching both instructions for every rune.
++			next := &re.prog.Inst[inst.Out]
++			loop := next.Op == syntax.InstAlt && next.Out == pc
++			for {
++				r, width := i.step(pos)
++				if r == endOfText || r == '\n' && inst.Op == syntax.InstRuneAnyNotNL {
++					goto Next
++				}
++				pos += width
++				if !loop {
++					pc = inst.Out
++					break
++				}
++				if !b.shouldVisit(inst.Out, pos) {
++					goto Next
++				}
++				b.resume(inst.Out, pos)
++				if !b.shouldVisit(pc, pos) {
++					goto Next
++				}
++			}
+ 
+ 		case syntax.InstCapture:
+ 			// Only a requested slot can have a pending restore.
+diff --git a/src/regexp/class_test.go b/src/regexp/class_test.go
+--- a/src/regexp/class_test.go
++++ b/src/regexp/class_test.go
+@@ -79,6 +79,33 @@
+ 	}
+ }
+ 
++// TestClassOverlap keeps starts that precede the failure of an earlier
++// suffix, even when the queue empties partway through a class run.
++func TestClassOverlap(t *testing.T) {
++	for _, tt := range []struct {
++		text string
++		want []int
++	}{
++		{"m@abcd@ok", []int{2, 9, 2, 6, 6, 7, 7, 9}},
++		{"m@ab@ok", []int{2, 7, 2, 4, 4, 5, 5, 7}},
++		{"m@ab@ok!", []int{0, 8, 0, 1, 1, 2, 2, 8}},
++		{"m@a\xffb@ok", []int{4, 8, 4, 5, 5, 6, 6, 8}},
++		{"m@ab@@ok", nil},
++	} {
++		re := MustCompile(`([a-z]+)(@)(abC|ab@ok!|ok)`)
++		re.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			if got := re.FindStringSubmatchIndex(tt.text); !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("%q longest=%t got %v, want %v", tt.text, longest, got, tt.want)
++			}
++			if got := re.FindSubmatchIndex([]byte(tt.text)); !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("bytes %q longest=%t got %v, want %v", tt.text, longest, got, tt.want)
++			}
++		}
++	}
++}
++
+ // BenchmarkClassRun exercises both selective and frequent separators in the NFA.
+ func BenchmarkClassRun(b *testing.B) {
+ 	re := MustCompile(`[a-z]+@[a-z]+\.[a-z]+`)
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -184,6 +184,11 @@
+ 	for i := range m.matchcap {
+ 		m.matchcap[i] = -1
+ 	}
++	if m.re.prefix == "" && i.canCheckPrefix() {
++		if class, sep := initialClass(m.p); class != nil {
++			return m.matchClass(i, pos, class, sep)
++		}
++	}
+ 	runq, nextq := &m.q0, &m.q1
+ 	r, r1 := endOfText, endOfText
+ 	width, width1 := 0, 0
+@@ -197,17 +202,13 @@
+ 	} else {
+ 		flag = i.context(pos)
+ 	}
+-	var class, sep *syntax.Inst
+-	if m.re.prefix == "" {
+-		class, sep = initialClass(m.p)
+-	}
+ 	window := m.re.window
+ 	starts, _ := m.re.plan.(*startFilter)
+ 	if g, ok := m.re.plan.(*gapSearch); ok {
+ 		starts = g.starts
+ 	}
+ 	infix, _ := m.re.plan.(*infixFilter)
+-	search := (infix != nil || starts != nil || class != nil || m.re.prefix != "" || window.size != 0) && i.canCheckPrefix()
++	search := (infix != nil || starts != nil || m.re.prefix != "" || window.size != 0) && i.canCheckPrefix()
+ 	next := pos
+ 	for {
+ 		if len(runq.dense) == 0 {
+@@ -220,32 +221,7 @@
+ 				break
+ 			}
+ 			if search {
+-				if class != nil {
+-					var end int
+-					pos, end = classRun(i, pos, class, byte(sep.Rune[0]))
+-					if pos < 0 {
+-						break
+-					}
+-					// All starts in the run reach the same separator. Queue
+-					// the suffix from the earliest start before considering
+-					// a new match immediately after the separator.
+-					if len(m.matchcap) <= 2 {
+-						if len(m.matchcap) != 0 {
+-							m.matchcap[0] = pos
+-						}
+-						pos = end + 1
+-						r, width = i.step(pos)
+-						r1, width1 = i.step(pos + width)
+-						flag = newLazyFlag(sep.Rune[0], r)
+-						m.add(runq, sep.Out, pos, m.matchcap, &flag, nil)
+-					} else {
+-						// Let the NFA record captures on both sides of the
+-						// run by consuming it as one iteration of the loop.
+-						r, _ = i.step(end - 1)
+-						width = end - pos
+-						r1, width1 = sep.Rune[0], 1
+-					}
+-				} else if starts != nil || infix != nil || window.size != 0 {
++				if starts != nil || infix != nil || window.size != 0 {
+ 					if pos >= next {
+ 						var at int
+ 						switch {
+@@ -279,6 +255,7 @@
+ 					pos += advance
+ 					r, width = i.step(pos)
+ 					r1, width1 = i.step(pos + width)
++					flag = i.context(pos)
+ 				}
+ 			}
+ 		}
+@@ -289,7 +266,7 @@
+ 			m.add(runq, uint32(m.p.Start), pos, m.matchcap, &flag, nil)
+ 		}
+ 		flag = newLazyFlag(r, r1)
+-		m.step(runq, nextq, pos, pos+width, r, &flag)
++		m.step(runq, nextq, pos, pos+width, &flag)
+ 		if width == 0 {
+ 			break
+ 		}
+@@ -344,35 +321,89 @@
+ 	return c, sep
+ }
+ 
+-// classRun returns the first run followed by the separator, or a negative
+-// start if none exists. ASCII bytes cannot occur inside a UTF-8 sequence.
+-// The separator is outside the class, so the runs examined by successive
+-// calls cannot overlap. The caller consumes the separator before searching again.
+-func classRun(i input, pos int, class *syntax.Inst, sep byte) (start, end int) {
++// matchClass starts the suffix after each separator with a nonempty
++// class run to its left. Earlier matches keep their priority in the queue.
++// When no suffix is active, a byte search skips directly to the separator.
++func (m *machine) matchClass(i input, pos int, class, sep *syntax.Inst) bool {
++	runq, nextq := &m.q0, &m.q1
++	from := pos
++	delim := sep.Rune[0]
++	r, width := endOfText, 0
+ 	for {
+-		n := -1
+-		switch in := i.(type) {
+-		case *inputString:
+-			n = strings.IndexByte(in.str[pos:], sep)
+-		case *inputBytes:
+-			n = bytes.IndexByte(in.str[pos:], sep)
+-		}
+-		if n < 0 {
+-			return -1, 0
+-		}
+-		end = pos + n
+-		start = end
+-		for start > pos {
+-			r, _ := i.step(start - 1)
+-			if !class.MatchRune(r) {
++		if len(runq.dense) == 0 {
++			if m.matched {
+ 				break
+ 			}
+-			start--
+-		}
+-		if start < end {
+-			return start, end
+-		}
+-		pos = end + 1
++			n := -1
++			switch in := i.(type) {
++			case *inputString:
++				n = strings.IndexByte(in.str[pos:], byte(delim))
++			case *inputBytes:
++				n = bytes.IndexByte(in.str[pos:], byte(delim))
++			}
++			if n < 0 {
++				break
++			}
++			pos += n
++			r, width = delim, 1
++		}
++		next, size := i.step(pos + width)
++		flag := newLazyFlag(r, next)
++		if len(runq.dense) != 0 {
++			m.step(runq, nextq, pos, pos+width, &flag)
++			if width == 0 || m.matched && len(m.matchcap) == 0 {
++				m.clear(nextq)
++				break
++			}
++		}
++		if r == delim && !m.matched {
++			// Even if an earlier suffix just failed, the next run can
++			// have begun while it was active. Never cross the search
++			// offset or a previous separator, which is outside the class.
++			start := pos
++			for start > from {
++				c, _ := i.step(start - 1)
++				if !class.MatchRune(c) {
++					break
++				}
++				start--
++			}
++			if start < pos {
++				if len(m.matchcap) != 0 {
++					m.matchcap[0] = start
++					if len(m.matchcap) > 2 {
++						m.classCaptures(class, start, pos)
++					}
++				}
++				m.add(nextq, sep.Out, pos+1, m.matchcap, &flag, nil)
++			}
++			from = pos + 1
++		}
++		pos += width
++		r, width = next, size
++		runq, nextq = nextq, runq
++	}
++	return m.matched
++}
++
++// classCaptures records the two straight-line sequences of captures
++// recognized by initialClass. No capture is inside the class loop.
++func (m *machine) classCaptures(class *syntax.Inst, start, end int) {
++	inst := m.p.Inst
++	for pc := uint32(m.p.Start); inst[pc].Op == syntax.InstCapture; pc = inst[pc].Out {
++		if n := inst[pc].Arg; int(n) < len(m.matchcap) {
++			m.matchcap[n] = start
++		}
++	}
++	alt := &inst[class.Out]
++	pc := alt.Out
++	if &inst[pc] == class {
++		pc = alt.Arg
++	}
++	for ; inst[pc].Op == syntax.InstCapture; pc = inst[pc].Out {
++		if n := inst[pc].Arg; int(n) < len(m.matchcap) {
++			m.matchcap[n] = end
++		}
+ 	}
+ }
+ 
+@@ -388,10 +419,10 @@
+ 
+ // step executes one step of the machine, running each of the threads
+ // on runq and appending new threads to nextq.
+-// The step processes the rune c (which may be endOfText),
+-// which starts at position pos and ends at nextPos.
++// The queue contains only threads that can consume the rune at pos
++// and completed matches. The following rune starts at nextPos.
+ // nextCond gives the setting for the empty-width flags after c.
+-func (m *machine) step(runq, nextq *queue, pos, nextPos int, c rune, nextCond *lazyFlag) {
++func (m *machine) step(runq, nextq *queue, pos, nextPos int, nextCond *lazyFlag) {
+ 	longest := m.re.longest
+ 	for j := 0; j < len(runq.dense); j++ {
+ 		d := &runq.dense[j]
+@@ -404,12 +435,7 @@
+ 			continue
+ 		}
+ 		i := t.inst
+-		add := false
+-		switch i.Op {
+-		default:
+-			panic("bad inst")
+-
+-		case syntax.InstMatch:
++		if i.Op == syntax.InstMatch {
+ 			if len(t.cap) > 0 && (!longest || !m.matched || m.matchcap[1] < pos) {
+ 				t.cap[1] = pos
+ 				copy(m.matchcap, t.cap)
+@@ -424,17 +450,7 @@
+ 				runq.dense = runq.dense[:0]
+ 			}
+ 			m.matched = true
+-
+-		case syntax.InstRune:
+-			add = i.MatchRune(c)
+-		case syntax.InstRune1:
+-			add = c == i.Rune[0]
+-		case syntax.InstRuneAny:
+-			add = true
+-		case syntax.InstRuneAnyNotNL:
+-			add = c != '\n'
+-		}
+-		if add {
++		} else {
+ 			t = m.add(nextq, i.Out, nextPos, t.cap, nextCond, t)
+ 		}
+ 		if t != nil {
+@@ -493,6 +509,15 @@
+ 			goto Again
+ 		}
+ 	case syntax.InstMatch, syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
++		// The lookahead already contains the rune at pos. Keep the
++		// visited entry for duplicate paths but avoid allocating a
++		// thread and copying captures if it would fail immediately.
++		r := rune(*cond)
++		if i.Op == syntax.InstRune1 && i.Rune[0] != r ||
++			i.Op == syntax.InstRune && !i.MatchRune(r) ||
++			i.Op == syntax.InstRuneAnyNotNL && r == '\n' {
++			return t
++		}
+ 		if t == nil {
+ 			t = m.alloc(i)
+ 		} else {
+@@ -689,9 +714,29 @@
+ 				start, end, done = searchProbe(re, probe, s, pos)
+ 			}
+ 			if !done {
++				// A successful fallback must consume this byte, so even
++				// repeated searches cannot keep scanning past a match.
++				if probe.hasTail {
++					if b != nil {
++						if bytes.IndexByte(b[start:], probe.tail) < 0 {
++							return nil
++						}
++					} else if strings.IndexByte(s[start:], probe.tail) < 0 {
++						return nil
++					}
++				}
+ 				pos = start
+ 				goto General
+ 			}
++		case finalByte:
++			if b != nil {
++				if len(b) == 0 || b[len(b)-1] != byte(p) {
++					return nil
++				}
++			} else if len(s) == 0 || s[len(s)-1] != byte(p) {
++				return nil
++			}
++			goto General
+ 		case finalRunes:
+ 			if ncap == 0 && pos == 0 {
+ 				if matchFinalRune(re.prog, b, s) {
+diff --git a/src/regexp/finalbyte.go b/src/regexp/finalbyte.go
+--- a/src/regexp/finalbyte.go
++++ b/src/regexp/finalbyte.go
+@@ -77,3 +77,19 @@
+ 	}
+ 	return len(s) > 0 && m&(1<<(s[len(s)-1]>>4)) != 0
+ }
++
++// finalByte is an exact ASCII literal immediately before the end of text.
++type finalByte byte
++
++// literalEnd accepts only a mandatory literal. Even an ASCII rune with
++// case folding can match a non-ASCII rune with different final bytes.
++func literalEnd(x *syntax.Regexp) (byte, bool) {
++	if x.Op == syntax.OpConcat {
++		x = x.Sub[len(x.Sub)-1]
++	}
++	if x.Op != syntax.OpLiteral || x.Flags&syntax.FoldCase != 0 || len(x.Rune) == 0 {
++		return 0, false
++	}
++	r := x.Rune[len(x.Rune)-1]
++	return byte(r), r < utf8.RuneSelf
++}
+diff --git a/src/regexp/finalbyte_test.go b/src/regexp/finalbyte_test.go
+--- a/src/regexp/finalbyte_test.go
++++ b/src/regexp/finalbyte_test.go
+@@ -75,3 +75,40 @@
+ 		}
+ 	}
+ }
++
++// TestExactEnd checks near misses in the same high nibble and suffixes
++// that only become relevant once the bounded probe returns to the NFA.
++func TestExactEnd(t *testing.T) {
++	for _, tc := range []struct {
++		expr               string
++		anchored, required bool
++	}{
++		{`status:[0-9]+Z$`, true, false},
++		{`ab[0-9]+\x00\z`, true, false},
++		{`(?m)ab[0-9]+Z$`, false, false},
++		{`ab(?:a|aa)*X`, false, true},
++		{`ab(?:[a-z]+)*\x00`, false, true},
++		{`ab(?:a|aa)*界`, false, false},
++		{`ab(?:a|aa)*(?i:k)`, false, false},
++		{`ab(?:a|aa)*X?`, false, false},
++	} {
++		re := MustCompile(tc.expr)
++		_, exact := re.plan.(finalByte)
++		p, probe := re.plan.(*prefixProbe)
++		if exact != tc.anchored || (probe && p.hasTail) != tc.required {
++			t.Fatalf("%s has unexpected plan %#v", tc.expr, re.plan)
++		}
++		ref := *re
++		ref.plan = nil
++		ref.maxBitStateLen = 0
++		for _, tail := range []string{"", "X", "Z", "Z\n", "\x00", "界", "K", "\xff", "abX"} {
++			for _, lead := range []string{"", "status:123", "ab123", "ab" + strings.Repeat("a", 2048)} {
++				s := lead + tail
++				want := ref.FindStringIndex(s)
++				if !slices.Equal(re.FindStringIndex(s), want) || !slices.Equal(re.FindIndex([]byte(s)), want) || re.MatchString(s) != (want != nil) {
++					t.Fatalf("%s text %.20q tail %q want %v", tc.expr, lead, tail, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -14,7 +14,7 @@
+ // useLiteralFilter keeps the complete-prefix dispatcher and the literal
+ // helper in agreement on which inputs can use the vector path.
+ func useLiteralFilter(size int, lit string) bool {
+-	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && !probeLong(lit) && literalSIMD()
++	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && (lit[0] >= utf8.RuneSelf || !probeLong(lit)) && literalSIMD()
+ }
+ 
+ // indexComplete limits pair filtering to whole expressions. Prefix
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -70,6 +70,15 @@
+ 			}
+ 		}
+ 	}
++	// If the chosen pair also occurred in the first failed candidate,
++	// test a byte that distinguishes it. Repeated near misses can
++	// otherwise force a full comparison at every occurrence.
++	if s[i+off] == lit[off] {
++		off = len(lit) - 1
++		for off > 1 && s[i+off] == lit[off] {
++			off--
++		}
++	}
+ 	last, close := -1, 0
+ 	pos := i + 1
+ 	for end-pos >= 64 {
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+--- a/src/regexp/literal_filter_test.go
++++ b/src/regexp/literal_filter_test.go
+@@ -55,7 +55,7 @@
+ }
+ 
+ // TestLiteralFilterLimits checks that unsupported input lengths and
+-// specialized long searches keep their previous routes.
++// repeated leading bytes stay on their specialized route.
+ func TestLiteralFilterLimits(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		size int
+@@ -65,10 +65,28 @@
+ 		{256, "a", false}, {255, "ab", false}, {256, "ab", true},
+ 		{256, "context.Context", true}, {256, strings.Repeat("x", 32), true},
+ 		{256, strings.Repeat("x", 33), false}, {256, strings.Repeat("x", 31) + "y", false},
+-		{256, "世界你好", false},
++		{256, "世界你好", true},
+ 	} {
+ 		if useLiteralFilter(tc.size, tc.lit) != (tc.want && literalSIMD()) {
+ 			t.Fatalf("size %d literal %q", tc.size, tc.lit)
+ 		}
+ 	}
+ }
++
++// TestLiteralNearMiss checks adaptive byte selection when only a middle
++// byte distinguishes adjacent candidates and when UTF-8 leads repeat.
++func TestLiteralNearMiss(t *testing.T) {
++	for _, lit := range []string{"aabBa", "hello.World", "甲乙丙丁", "абракадабра", "a\x00a.a", "aaaaaaaaaaaa"} {
++		for j := 1; j < len(lit); j++ {
++			bad := []byte(lit)
++			bad[j] ^= 1
++			for _, tail := range []string{"", lit, lit[1:]} {
++				s := strings.Repeat(string(bad), 320) + tail
++				want := strings.Index(s, lit)
++				if a, b := indexComplete(s, lit), indexComplete([]byte(s), lit); a != want || b != want {
++					t.Fatalf("%q mismatch %d got %d and %d want %d", lit, j, a, b, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -20,6 +20,8 @@
+ 	class   [16]byte
+ 	count   int
+ 	extend  bool
++	tail    byte
++	hasTail bool
+ }
+ 
+ // shortPrefix holds the instruction following a one-byte prefix.
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -227,13 +227,22 @@
+ 		if canMatchFinalRune(re, prog) {
+ 			regexp.plan = finalRunes(mask)
+ 		} else if mask != 0 {
+-			regexp.plan = mask
++			// compileFinal proved that the last instruction requires
++			// the end of the input. Prefer an exact byte if available.
++			if c, ok := literalEnd(re.Sub[len(re.Sub)-2]); ok {
++				regexp.plan = finalByte(c)
++			} else {
++				regexp.plan = mask
++			}
+ 		}
+ 	}
+ 	if regexp.onepass == nil {
+ 		switch regexp.plan.(type) {
+ 		case nil, *startFilter:
+ 			if p := compileProbe(regexp); p != nil {
++				if probe, ok := p.(*prefixProbe); ok {
++					probe.tail, probe.hasTail = literalEnd(re)
++				}
+ 				regexp.plan = p
+ 			}
+ 		}
+@@ -986,6 +995,9 @@
+ // allString returns at most n matches for re in s.
+ func (re *Regexp) allString(s string, n int) iter.Seq[string] {
+ 	return func(yield func(string) bool) {
++		if len(s) < re.minInputLen {
++			return
++		}
+ 		emit := func(m []int) bool {
+ 			return yield(s[m[0]:m[1]])
+ 		}
+@@ -1015,6 +1027,9 @@
+ // allStringIndex returns the locations of at most n matches for re in s.
+ func (re *Regexp) allStringIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
++		if len(s) < re.minInputLen {
++			return
++		}
+ 		emit := func(m []int) bool {
+ 			return yield([]int{m[0], m[1]})
+ 		}
+@@ -1052,6 +1067,9 @@
+ // including submatch locations.
+ func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
+ 	return func(yield func([]string) bool) {
++		if len(s) < re.minInputLen {
++			return
++		}
+ 		emit := func(m []int) bool {
+ 			sub := make([]string, len(m)/2)
+ 			for i := range sub {
+@@ -1089,6 +1107,9 @@
+ // including submatch locations.
+ func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
++		if len(s) < re.minInputLen {
++			return
++		}
+ 		emit := func(m []int) bool {
+ 			return yield(slices.Clone(m))
+ 		}
