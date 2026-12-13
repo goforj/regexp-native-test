@@ -1,0 +1,285 @@
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -18,7 +18,6 @@
+ 	ascii         [16]byte
+ 	empty, repeat bool
+ 	min, max      int
+-	word          bool
+ 	short         *[32]uint64
+ }
+ 
+@@ -139,45 +138,17 @@
+ 	return start, pos
+ }
+ 
+-// countedAtom recognizes one repeated class before Simplify expands its
+-// copies. Word boundaries can be checked on bytes for the ASCII word class.
++// countedAtom recognizes one repeated class before Simplify expands its copies.
+ func countedAtom(p *syntax.Prog, x *syntax.Regexp) *atomSearch {
+-	word := x.Op == syntax.OpConcat && len(x.Sub) == 3 && x.Sub[0].Op == syntax.OpWordBoundary && x.Sub[2].Op == syntax.OpWordBoundary
+-	pc := uint32(p.Start)
+-	if word {
+-		x = x.Sub[1]
+-		pc = p.Inst[pc].Out
+-	}
+-	lo, hi := 1, -1
+-	switch x.Op {
+-	case syntax.OpRepeat:
+-		lo, hi = x.Min, x.Max
+-	case syntax.OpPlus:
+-		if !word {
+-			return nil
+-		}
+-	default:
+-		return nil
+-	}
+-	if lo < 1 || x.Flags&syntax.NonGreedy != 0 || x.Sub[0].Op != syntax.OpCharClass {
+-		return nil
+-	}
+-	i := &p.Inst[pc]
++	if x.Op != syntax.OpRepeat || x.Min < 1 || x.Flags&syntax.NonGreedy != 0 || x.Sub[0].Op != syntax.OpCharClass {
++		return nil
++	}
++	i := &p.Inst[p.Start]
+ 	if i.Op != syntax.InstRune || len(i.Rune) < 2 {
+ 		return nil
+ 	}
+-	if word {
+-		if i.Rune[len(i.Rune)-1] >= utf8.RuneSelf {
+-			return nil
+-		}
+-		for r := rune(0); r < utf8.RuneSelf; r++ {
+-			if i.MatchRune(r) != syntax.IsWordChar(r) {
+-				return nil
+-			}
+-		}
+-	}
+ 	a := newAtom(i)
+-	a.min, a.max, a.word = lo, hi, word
++	a.min, a.max = x.Min, x.Max
+ 	if len(i.Rune) > 16 {
+ 		// Two-byte UTF-8 has five payload bits in the first byte
+ 		// and six in the second. Store one word for each leading byte.
+@@ -196,14 +167,8 @@
+ 	return a
+ }
+ 
+-// searchCounted reads each maximal class run once. A bounded repetition
+-// can end in the middle of a run unless it requires a word boundary.
++// searchCounted reads each maximal class run once and stops at the upper bound.
+ func searchCounted[S string | []byte](a *atomSearch, s S, pos int, exists bool) (int, int) {
+-	if a.word && pos > 0 && syntax.IsWordChar(rune(s[pos-1])) {
+-		for pos < len(s) && syntax.IsWordChar(rune(s[pos])) {
+-			pos++
+-		}
+-	}
+ 	start, n := pos, 0
+ 	for pos < len(s) {
+ 		c := s[pos]
+@@ -227,18 +192,18 @@
+ 		if ok {
+ 			n++
+ 			pos += w
+-			if !a.word && (n == a.max || exists && n >= a.min) {
++			if n == a.max || exists && n >= a.min {
+ 				return start, pos
+ 			}
+ 			continue
+ 		}
+-		if n >= a.min && (a.max < 0 || n <= a.max) {
++		if n >= a.min {
+ 			return start, pos
+ 		}
+ 		pos += w
+ 		start, n = pos, 0
+ 	}
+-	if n >= a.min && (a.max < 0 || n <= a.max) {
++	if n >= a.min {
+ 		return start, pos
+ 	}
+ 	return -1, 0
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -714,6 +714,12 @@
+ 			} else {
+ 				start, end = searchAtom(p, s, pos, ncap == 0)
+ 			}
++		case *wordSearch:
++			if b != nil {
++				start, end = searchWord(b, pos, p)
++			} else {
++				start, end = searchWord(s, pos, p)
++			}
+ 		case *groupSearch:
+ 			if b != nil {
+ 				start, end = searchGroups(b, pos, p)
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1415,6 +1415,10 @@
+ 		}
+ 		return
+ 	}
++	if word := compileWord(original); word != nil {
++		re.plan = word
++		return
++	}
+ 	if re.minInputLen >= 4 {
+ 		re.window = matchWindow(p, re.minInputLen)
+ 		if re.window.size != 0 {
+diff --git a/src/regexp/word.go b/src/regexp/word.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/word.go
+@@ -0,0 +1,105 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// wordSearch matches a whole ASCII word, optionally restricting its first
++// byte to a different class from the rest of the word.
++type wordSearch struct {
++	flags    byteFlags
++	first    [16]byte
++	min, max int
++}
++
++const (
++	wordStart = 1 << iota
++	wordRest
++	wordByte
++)
++
++// compileWord requires both boundaries and a nonempty sequence of word
++// characters. The boundaries fix the end even for a non-greedy repetition.
++func compileWord(x *syntax.Regexp) *wordSearch {
++	sub := x.Sub
++	if x.Op != syntax.OpConcat || len(sub) < 3 || len(sub) > 4 || sub[0].Op != syntax.OpWordBoundary || sub[len(sub)-1].Op != syntax.OpWordBoundary {
++		return nil
++	}
++	tail := sub[len(sub)-2]
++	lo, hi := 1, -1
++	switch tail.Op {
++	case syntax.OpRepeat:
++		lo, hi = tail.Min, tail.Max
++	case syntax.OpPlus:
++	case syntax.OpStar:
++		lo = 0
++	default:
++		return nil
++	}
++	rest := tail.Sub[0]
++	first := rest
++	if len(sub) == 4 {
++		first = sub[1]
++		lo++
++		if hi >= 0 {
++			hi++
++		}
++	}
++	if lo == 0 || first.Op != syntax.OpCharClass || rest.Op != syntax.OpCharClass {
++		return nil
++	}
++	var flags byteFlags
++	if !flags.addRanges(first.Rune, wordStart) || !flags.addRanges(rest.Rune, wordRest) || flags[utf8.RuneSelf] != 0 {
++		return nil
++	}
++	var mask [16]byte
++	for c, f := range flags[:utf8.RuneSelf] {
++		if syntax.IsWordChar(rune(c)) {
++			flags[c] |= wordByte
++		} else if f != 0 {
++			return nil
++		}
++		if f&wordStart != 0 {
++			mask[c&15] |= 1 << (c >> 4)
++		}
++	}
++	return &wordSearch{flags: flags, first: mask, min: lo, max: hi}
++}
++
++// searchWord skips a rejected word in full. No interior byte can have a
++// leading boundary, including when a search resumes partway through a word.
++func searchWord[S string | []byte](s S, pos int, p *wordSearch) (int, int) {
++	for pos < len(s) {
++		if p.flags[s[pos]]&wordStart == 0 {
++			if len(s)-pos >= 64 {
++				pos = skipAtom(s, pos, &p.first, false)
++			}
++			for pos < len(s) && p.flags[s[pos]]&wordStart == 0 {
++				pos++
++			}
++			if pos == len(s) {
++				break
++			}
++		}
++		start := pos
++		pos++
++		if start == 0 || p.flags[s[start-1]]&wordByte == 0 {
++			for pos < len(s) && p.flags[s[pos]]&wordRest != 0 {
++				pos++
++			}
++			n := pos - start
++			if n >= p.min && (p.max < 0 || n <= p.max) && (pos == len(s) || p.flags[s[pos]]&wordByte == 0) {
++				return start, pos
++			}
++		}
++		for pos < len(s) && p.flags[s[pos]]&wordByte != 0 {
++			pos++
++		}
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/word_test.go b/src/regexp/word_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/word_test.go
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestWholeWord compares byte and rune paths at every position, including
++// starts inside a larger word, an invalid encoding or a multibyte rune.
++func TestWholeWord(t *testing.T) {
++	for _, expr := range []string{`\b\w+\b`, `\b[0-9]{2,5}\b`, `\b[a-zA-Z_][a-zA-Z_0-9]*\b`, `\b[A-Z][a-z]+?\b`, `\b[ab][0-9]{0,3}\b`, `\b[ab][0-9]{1,}\b`, `\b[ab]{1,}\b`, `\b[a-z]{2,4}?\b`, `\b[ab][0-9]{0}\b`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*wordSearch); !ok {
++			t.Fatalf("no word search for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, s := range []string{"", "aa _b a2 2a a12_a 1a 1234.12345.123456", "Abc Abcd aa1. 9 _ \xffAaaßb0界12\x80a", strings.Repeat("!", 127) + "_A9 abc 123", strings.Repeat("a", 150) + "12 10 !"} {
++			raw := []byte(s)
++			for pos := 0; pos <= len(s); pos++ {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, 2, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, 2, nil), want) {
++					t.Fatalf("%q in %q at %d, want %v", expr, s, pos, want)
++				}
++			}
++			checkSearch(t, re, s)
++		}
++	}
++	for _, expr := range []string{`\b[ab]*\b`, `\b[ab]{0,5}\b`, `\b[a-z]+\B`, `[ab]+\b`, `\b[ab][^a]+\b`, `\b[ab!]+\b`, `\b[ab界]+\b`, `\b[a-z][0-9]?\b`, `\b([ab])\w*\b`, `\bA\w*\b`, `\b\w*ABC\b`, `\b[ab]+[xy]+\b`} {
++		if _, ok := MustCompile(expr).plan.(*wordSearch); ok {
++			t.Errorf("unexpected word search for %q", expr)
++		}
++	}
++}

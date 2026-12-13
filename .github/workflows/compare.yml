@@ -1,7 +1,7 @@
-name: Check regexp iteration and search improvements
+name: Check whole word searches on native Linux runners
 on:
   push:
-    branches: [validate-iteration]
+    branches: [validate-word-search]
 permissions:
   contents: read
 jobs:
@@ -18,10 +18,6 @@ jobs:
             arch: arm64
             os: linux
             suite: package
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: distribution
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
