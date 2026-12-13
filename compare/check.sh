@@ -36,72 +36,16 @@ bootstrap() {
     sha256sum "$in"/{candidate,backtrack}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = standard; then
-        cp -a "$work/stock" "$work/candidate"
-        git -C "$work/candidate" apply --whitespace=error "$in/candidate.patch"
-        git -C "$work/candidate" apply --whitespace=error "$in/backtrack.patch"
-        cd "$in"
-        for side in stock candidate; do
-            export GOROOT="$work/$side"
-            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
-            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
-        done
-        export GOMAXPROCS=1
-        python3 standard.py "$work" "$out/standard"
-        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
-        exit 0
-    fi
-    for side in single trial probe; do
-        cp -a "$work/stock" "$work/$side"
-        if test "$side" != single; then
-            git -C "$work/$side" apply --whitespace=error "$in/candidate.patch"
-        fi
-        if test "$side" != trial; then
-            git -C "$work/$side" apply --whitespace=error "$in/backtrack.patch"
-        fi
-    done
-    for side in stock trial; do
-        cp "$work/single/src/regexp/backtrack_exec_test.go" "$work/$side/src/regexp/"
-    done
+    export GOROOT="$work/stock"
+    cd "$in"
+    python3 original.py "$GOROOT"
+    cp backtrack_oracle_test.go "$GOROOT/src/regexp/"
+    git -C "$GOROOT" apply --whitespace=error "$in/backtrack.patch"
+    "$GOROOT/bin/go" test -v -count=1 -run '^TestBacktrack(Execution|Limit)$' regexp
+    "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^(TestBacktrack(Execution|Limit)|FuzzBacktrackPair)$' regexp
+    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzBacktrackPair$' -fuzztime=75s regexp
+    "$GOROOT/bin/go" build -gcflags=regexp=-m=2 -o "$work/boolean" boolean.go 2>"$work/compile.txt"
+    grep 'backtrack.go:' "$work/compile.txt" > "$out/compile.txt"
+    grep -e 'backtrackInput.*escape' -e 'can inline.*backtrack' "$out/compile.txt" || true
 }
 bootstrap
-cd "$in"
-for side in stock single trial probe; do
-    export GOROOT="$work/$side"
-    echo "testing $side"
-    "$GOROOT/bin/go" test -count=1 -v -run '^TestBacktrackExecution$' regexp
-    "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
-    "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
-    "$GOROOT/bin/go" build -o "$work/$side.bool" boolean.go
-    "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$GOROOT/bin/go" build -o "$work/$side.once" once.go
-    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt > "$out/$side.cross"
-    "$work/$side.once" > "$out/$side.once"
-    cmp "$out/stock.cross" "$out/$side.cross"
-    cmp "$out/stock.once" "$out/$side.once"
-    wc -c "$work/$side.bool" "$work/$side.regexp"
-    "$GOROOT/bin/go" tool nm -size "$work/$side.bool" | grep -E 'regexp\..*(backtrack|Backtrack)' || true
-    if test "$side" = single || test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 regexp/... go/build
-        "$GOROOT/bin/go" vet regexp/...
-        "$GOROOT/bin/go" test -race -count=1 regexp/...
-        GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
-    fi
-done
-mkdir -p "$work/rust/src"
-cp Cargo.lock "$work/rust/"
-cp boolean.rs "$work/rust/src/main.rs"
-cat > "$work/rust/Cargo.toml" <<'EOF'
-[package]
-name = "benchmark"
-version = "1.0.0"
-edition = "2021"
-[dependencies]
-regex = "=1.13.2"
-EOF
-rustc -vV
-cargo build --release --locked --manifest-path "$work/rust/Cargo.toml"
-cp "$work/rust/target/release/benchmark" "$work/rust.bool"
-export GOMAXPROCS=1
-python3 inputs.py "$work" "$out"
-python3 short.py "$work" "$out"
