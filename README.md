@@ -1,7 +1,11 @@
-# Go regexp native tests
+# Go regexp literal search tests
 
-This temporary benchmark compares stock Go at the [pinned revision](inputs/revision.txt) with [a first-byte filter for bounded backtracking](inputs/starts.patch). The [baseline patch](inputs/benchmark.patch) adds only the same benchmark. The Go source context is covered by the [Go license](GO-LICENSE).
+This temporary repository compares stock Go at the [pinned revision](inputs/revision.txt) with a [standalone patch](inputs/literal.patch) that uses a byte or string search when the entire expression matches a fixed literal.
 
-The native Linux workflow checks the host architecture, builds Go once and tests the stock and patched trees. It checks match and capture digests, runs the race detector, then uses identical benchmark sources for the timings. Each block alternates build order and uses one Go processor. The repository and standard panels run 15 pairs. Large contiguous documents run six pairs as controls. Those inputs exceed the filter's backtracking limit.
+Earlier versions of the shortcut could match the replacement character for an escaped surrogate such as `\x{D800}`. Use the patch on this branch. It excludes those expressions from the shortcut and keeps the existing `LiteralPrefix` result.
 
-The Actions artifacts contain raw results and test logs. Shared runner timing varies. Compare paired observations within each job. Keep the 32-bit Linux compatibility test separate from the native performance results.
+The [workflow](.github/workflows/native.yml) applies the same [regression cases](inputs/literal-tests.patch) to both builds. It checks the results of searches, exercises every surrogate escape, and runs the race detector on the patched package.
+
+Each benchmark uses one Go processor. The [measurement script](measure.py) alternates build order for 15 pairs of standard, literal, and repository searches. It runs six pairs for whole documents. The [layout checks](layouts.py) use four builds to test sensitivity to function placement. Each job saves the CPU model and raw samples in its artifacts.
+
+The Go source context is covered by the [Go license](GO-LICENSE).

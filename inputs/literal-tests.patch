@@ -1,0 +1,16 @@
+diff --git a/src/regexp/find_test.go b/src/regexp/find_test.go
+index b3e42894..c951684f 100644
+--- a/src/regexp/find_test.go
++++ b/src/regexp/find_test.go
+@@ -126,6 +126,11 @@ var findTests = []FindTest{
+ 	{"\\`", "`", -1, build(1, 0, 1)},
+ 	{"[\\`]+", "`", -1, build(1, 0, 1)},
+ 
++	{`(a)(b)`, "abxab", -1, build(2, 0, 2, 0, 1, 1, 2, 3, 5, 3, 4, 4, 5)},
++	{`(x){0}y`, "yy", -1, build(2, 0, 1, -1, -1, 1, 2, -1, -1)},
++	{`猫`, "\xff猫猫", -1, build(2, 1, 4, 4, 7)},
++	{`\x{D800}`, "\ufffd", -1, nil},
++	{`a\x{DFFF}b`, "a\ufffdb", -1, nil},
+ 	{"\ufffd", "\xff", -1, build(1, 0, 1)},
+ 	{"\ufffd", "hello\xffworld", -1, build(1, 5, 6)},
+ 	{`.*`, "hello\xffworld", -1, build(1, 0, 11)},

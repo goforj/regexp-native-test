@@ -36,9 +36,7 @@ bootstrap() {
     git -C "$work/stock" rev-parse HEAD
     (cd "$work/stock/src" && ./make.bash)
     cp -a "$work/stock" "$work/standalone"
-    git -C "$work/stock" apply "$in/benchmark.patch"
-    git -C "$work/standalone" apply "$in/starts.patch"
-    git -C "$work/standalone" apply "$in/entry.patch"
+    git -C "$work/stock" apply "$in/literal-tests.patch"
     git -C "$work/standalone" apply "$in/literal.patch"
     for p in stock standalone; do git -C "$work/$p" diff --check; done
 }
@@ -57,12 +55,11 @@ build() (
         go test -v -count=1 -run '^TestReview' regexp
         go vet regexp/...
         go test -race -count=1 regexp/...
-        go test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(BacktrackStart|Review)' regexp
+        go test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(Find|Match|Review)' regexp
         rm review_invariant_test.go
-        cp exec_test.go "$work/patched-tests.go"
-        cp "$work/stock/src/regexp/exec_test.go" exec_test.go
     fi
-    cmp "$work/stock/src/regexp/exec_test.go" exec_test.go
+    cmp "$work/stock/src/regexp/find_test.go" find_test.go
+    go test -c -o "$work/$name.literal" "$in/literal_test.go"
     go test -c -o "$work/$name.regexp" regexp
     (cd "$work/grep" && go test -mod=readonly -c -o "$work/$name.grep" .)
     "$work/$name.grep" -test.run='^TestResults$' -test.cpu=1 -test.v >"$out/$name-grep.log"
@@ -74,11 +71,11 @@ build() (
         grep '^result ' "$out/$name-$group.log" >"$out/$name-$group.digest"
         cmp "$out/stock-$group.digest" "$out/$name-$group.digest"
     done
-    go tool nm "$work/$name.bench" >"$work/$name.symbols"
-    case "$name" in
-        stock) if grep -Fq ' T regexp.startMask' "$work/$name.symbols"; then exit 1; fi ;;
-        standalone) grep ' T regexp\.startMask$' "$work/$name.symbols" ;;
-    esac
+    go tool objdump -s '^regexp\.\(\*Regexp\)\.find$' "$work/$name.literal" >"$out/$name.asm"
+    test -s "$out/$name.asm"
+    for seed in 11 29 47; do
+        go test -c -ldflags="-randlayout=$seed" -o "$work/$name.$seed" "$in/literal_test.go"
+    done
 )
 check() {
     fetch "$work/process" goforj/process f8ae1a65ffc3044235509e85984090c935f24c37
@@ -91,42 +88,13 @@ check() {
     build stock
     build standalone
 }
-layouts() (
-    for name in stock standalone; do
-        export GOROOT="$work/$name"
-        cd "$GOROOT"
-        cmp "$work/stock/src/regexp/exec_test.go" src/regexp/exec_test.go
-        if test "$name" = stock; then
-            other=entry
-            git apply "$in/entry.patch"
-        else
-            other=prior
-            git apply -R --include=src/regexp/backtrack.go "$in/literal.patch"
-        fi
-        "$GOROOT/bin/go" test -count=1 regexp
-        "$GOROOT/bin/go" run "$in/main.go" >"$out/$other.digest"
-        cmp "$in/stock.digest" "$out/$other.digest"
-        "$GOROOT/bin/go" test -c -o "$work/$other.regexp" regexp
-        if test "$name" = stock; then
-            git apply -R "$in/entry.patch"
-        else
-            git apply --include=src/regexp/backtrack.go "$in/literal.patch"
-        fi
-        for seed in 11 29 47; do
-            "$GOROOT/bin/go" test -c -ldflags="-randlayout=$seed" -o "$work/$name.$seed" regexp
-        done
-    done
-    cd "$repo"
-    python3 layouts.py "$work" "$out"
-)
 case "$1" in
-    layouts) layouts ;;
+    layouts) python3 layouts.py "$work" "$out" ;;
     bootstrap) bootstrap ;;
     check) check ;;
     focus|standard|documents) python3 measure.py "$1" "$work" "$out" ;;
     x86)
         export GOROOT="$work/standalone" PATH="$work/standalone/bin:$PATH"
-        cp "$work/patched-tests.go" "$GOROOT/src/regexp/exec_test.go"
         export CGO_ENABLED=0 GOARCH=386
         go test -count=1 regexp/...
         go run "$in/main.go" >"$out/386.digest"

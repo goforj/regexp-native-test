@@ -1,148 +1,71 @@
-// Package regexp checks the start filter independently of its syntax-tree traversal.
+// Package regexp checks literal dispatch against the original matching engines.
 package regexp
 
 import (
 	"fmt"
-	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
 
-// TestReviewProgram checks every possible leading instruction, even when
-// only a subset of its matches could reach the end of the regexp.
-func TestReviewProgram(t *testing.T) {
-	total, filtered, starts := 0, 0, 0
-	folded := make(map[rune]bool)
-	check := func(expr string) {
-		total++
-		re := MustCompile(expr)
-		if re.startMask == 0 {
-			return
-		}
-		filtered++
-		if re.onepass != nil || re.prefix != "" || re.maxBitStateLen == 0 {
-			t.Fatalf("%q has an unreachable filter", expr)
-		}
-		seen := make([]bool, len(re.prog.Inst))
-		stack := []uint32{uint32(re.prog.Start)}
-		for len(stack) != 0 {
-			pc := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if seen[pc] {
-				continue
-			}
-			seen[pc] = true
-			i := &re.prog.Inst[pc]
-			switch i.Op {
-			case syntax.InstCapture, syntax.InstNop, syntax.InstEmptyWidth:
-				stack = append(stack, i.Out)
-			case syntax.InstAlt, syntax.InstAltMatch:
-				stack = append(stack, i.Out, i.Arg)
-			case syntax.InstFail:
-			case syntax.InstRune, syntax.InstRune1:
-				starts++
-				for _, r := range i.Rune {
-					if r >= utf8.RuneSelf {
-						t.Fatalf("%q reaches %v with a non-ASCII rune", expr, i)
-					}
-				}
-				if len(i.Rune) == 1 && syntax.Flags(i.Arg)&syntax.FoldCase != 0 && !folded[i.Rune[0]] {
-					for r := rune(utf8.RuneSelf); r <= utf8.MaxRune; r++ {
-						if i.MatchRune(r) {
-							t.Fatalf("%q accepts %U at start", expr, r)
-						}
-					}
-					folded[i.Rune[0]] = true
-				}
-				for r := rune(0); r < utf8.RuneSelf; r++ {
-					if i.MatchRune(r) && re.startMask&(1<<(r%32)) == 0 {
-						t.Fatalf("%q excludes %U from mask %#x", expr, r, re.startMask)
-					}
-				}
-			default:
-				t.Fatalf("%q unexpectedly reaches %v before consuming a rune", expr, i)
+// TestReviewLiteral uses every surrogate escape, including those after a valid prefix.
+func TestReviewLiteral(t *testing.T) {
+	for r := 0xd800; r <= 0xdfff; r++ {
+		for _, pattern := range []string{fmt.Sprintf(`\x{%x}`, r), fmt.Sprintf(`a(\x{%x})b`, r)} {
+			re := MustCompile(pattern)
+			prefix, complete := re.LiteralPrefix()
+			if re.literal || !complete || !strings.ContainsRune(prefix, utf8.RuneError) ||
+				re.MatchString(prefix) || re.Match([]byte(prefix)) || re.FindStringIndex(prefix) != nil {
+				t.Fatalf("incorrect literal dispatch for %q", pattern)
 			}
 		}
 	}
-	for lo := 0; lo < 128; lo++ {
-		check(fmt.Sprintf("(?i)\\x%02xz", lo))
-		for hi := lo; hi < 128; hi++ {
-			expr := fmt.Sprintf("[\\x%02x-\\x%02x]z", lo, hi)
-			check(expr)
-			check("(?i)" + expr)
-		}
-	}
-	atoms := []string{"", "a", "(a)", "(?i:t)", "(?i:k)", "(?i:s)", "[a-z]", "[ab]", "[^a]", "é", "K", "界", ".", "^", "$", `\b`, "a?", "a*", "a+", "(?:a?)+", "a{0}", "[ab]{1,3}", "a|bc", "a|", "(a|aa)", "(?i:foo|bar)"}
-	for _, a := range atoms {
-		for _, b := range atoms {
-			for _, form := range []string{"(?:%s)(?:%s)", "(%s)|(%s)", "(?i:(?:%s)+|(?:%s))", "(?:(%s)|(%s)){2,3}?"} {
-				check(fmt.Sprintf(form, a, b))
-			}
-		}
-	}
-	if filtered == 0 || len(folded) == 0 {
-		t.Fatal("filter or fold checks did not execute")
-	}
-	t.Logf("%d expressions, %d filtered, %d first instructions, %d distinct folded literals", total, filtered, starts, len(folded))
 }
 
-// TestReviewNFA compares submatches with the general engine, including
-// times when the search resumes in the middle of a larger input.
-func TestReviewNFA(t *testing.T) {
-	inputs := []string{"", "東京\xffabc", "Kåſ", "ab\xffa\x00b", "a\u0301bcc", "aaabbbccc"}
-	alphabet := []byte("aAbBc0!\x00\xff\xc3\xa9")
-	for _, a := range alphabet {
-		for _, b := range alphabet {
-			for _, c := range alphabet {
-				inputs = append(inputs, string([]byte{a, b, c}))
-			}
-		}
+// TestReviewEngines compares empty, repeated and resumed matches with ordinary execution.
+func TestReviewEngines(t *testing.T) {
+	cases := []struct {
+		pattern string
+		literal bool
+	}{
+		{"", true}, {"()", true}, {"(a)(b)", true}, {"abc", true}, {"a{2}", true}, {"(x){0}y", true},
+		{"(?i:1)", true}, {"\x00", true}, {"猫", true}, {"é", true}, {"(?:abc|abc)", true},
+		{"^a$", false}, {"^a", false}, {"(?m)^a$", false}, {"a$", false}, {"(?i)k", false},
+		{"a\ufffd", false}, {"a+", false}, {"(a)?b", false}, {"[ab]", false}, {"a.b", false},
+		{strings.Repeat("a", 600), true},
 	}
-	n := 0
-	for _, expr := range []string{"(?i)(abc|ba)", "(a|aa)|(bb)", "[ab]+(c)?", "[ac](b|b*)", "([ab])+(a?)", "(ab|a)+|(abc)", "[ab]$", "[0-9]|[a-z]c", "[ab]{1,3}?c?", `[\x00\x1f]a?`, "([ab].*)|c", "(?m)[ab]$", "[ab](?:a?|a)*b", "[a-b](?P<x>.)?"} {
-		re := MustCompile(expr)
-		if re.startMask == 0 {
-			t.Fatal("expected filter", expr)
+	inputs := []string{"", "a", "ab", "aababaab", "xyy", "\x00", "猫\xff猫", "éé", "\xff", "a\xffb", "a\ufffd", "K", "1", "ba\na", strings.Repeat("x", 1<<17) + "abc猫", strings.Repeat("a", 601)}
+	count := 0
+	for _, tc := range cases {
+		re := MustCompile(tc.pattern)
+		if re.literal != tc.literal {
+			t.Fatalf("literal(%q) = %v", tc.pattern, re.literal)
 		}
 		for _, longest := range []bool{false, true} {
 			re.longest = longest
-			nfa := *re
-			nfa.maxBitStateLen = 0
+			off := *re
+			off.literal = false
 			for _, s := range inputs {
-				want := nfa.FindAllStringSubmatchIndex(s, -1)
-				if !slices.EqualFunc(re.FindAllStringSubmatchIndex(s, -1), want, slices.Equal[[]int]) ||
-					!slices.EqualFunc(re.FindAllSubmatchIndex([]byte(s), -1), want, slices.Equal[[]int]) ||
-					re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
-					t.Fatalf("%q on %q longest %v differs from NFA", expr, s, longest)
+				b := []byte(s)
+				if re.MatchString(s) != off.MatchString(s) || re.Match(b) != off.Match(b) ||
+					!slices.EqualFunc(re.FindAllStringIndex(s, 3), off.FindAllStringIndex(s, 3), slices.Equal[[]int]) ||
+					!slices.EqualFunc(re.FindAllSubmatchIndex(b, 3), off.FindAllSubmatchIndex(b, 3), slices.Equal[[]int]) ||
+					!slices.Equal(re.FindStringSubmatchIndex(s), off.FindStringSubmatchIndex(s)) ||
+					!slices.Equal(re.FindIndex(b), off.FindIndex(b)) {
+					t.Fatalf("mismatch for %q on %d bytes, longest=%v", tc.pattern, len(s), longest)
 				}
-				n++
+				if len(s) < 1024 && (re.ReplaceAllString(s, "<$1>") != off.ReplaceAllString(s, "<$1>") ||
+					re.ReplaceAllLiteralString(s, "x") != off.ReplaceAllLiteralString(s, "x")) {
+					t.Fatalf("replacement mismatch for %q", tc.pattern)
+				}
+				a, c := strings.NewReader(s), strings.NewReader(s)
+				if !slices.Equal(re.FindReaderIndex(a), off.FindReaderIndex(c)) || a.Len() != c.Len() {
+					t.Fatalf("reader mismatch for %q", tc.pattern)
+				}
+				count++
 			}
 		}
 	}
-	t.Logf("%d comparisons with general engine", n)
-}
-
-// TestReviewCutoff checks exact switch points, program size, and stale metadata.
-func TestReviewCutoff(t *testing.T) {
-	for _, count := range []int{maxBacktrackProg - 4, maxBacktrackProg - 3, maxBacktrackProg - 2} {
-		re := MustCompile("[ab]" + strings.Repeat("c", count))
-		if len(re.prog.Inst) != count+3 || (re.startMask != 0) != (count+3 <= maxBacktrackProg) {
-			t.Fatalf("unexpected cutoff for %d instructions", len(re.prog.Inst))
-		}
-	}
-	re := MustCompilePOSIX("(a|aa)|(bb)")
-	if re.startMask == 0 || !slices.Equal(re.FindStringIndex("!aa"), []int{1, 3}) {
-		t.Fatal("POSIX priority")
-	}
-	for _, expr := range []string{"(?i)kz", "[ab]c", "a*", "(?i)http", "^foo$", "[ab]"} {
-		if err := re.UnmarshalText([]byte(expr)); err != nil {
-			t.Fatal(err)
-		}
-		fresh := MustCompile(expr)
-		if re.startMask != fresh.startMask || re.longest != fresh.longest {
-			t.Fatal("stale metadata", expr)
-		}
-	}
+	t.Logf("%d engine comparisons", count)
 }

@@ -1,27 +1,30 @@
---- a/src/regexp/backtrack.go
-+++ b/src/regexp/backtrack.go
-@@ -15,7 +15,9 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+index b8e30b21..1ae21cc5 100644
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -5,8 +5,10 @@
  package regexp
  
  import (
 +	"bytes"
+ 	"io"
  	"regexp/syntax"
 +	"strings"
  	"sync"
- 	"unicode"
- 	"unicode/utf8"
-@@ -376,6 +378,25 @@
- 		return nil
- 	}
+ )
  
-+	// A complete non-empty prefix fixes both match offsets. Captures
-+	// within it still require the program when their offsets are wanted.
-+	if re.prefixComplete && re.prefix != "" && ncap <= 2 {
+@@ -531,6 +533,24 @@ func (re *Regexp) find(r io.RuneReader, b []byte, s string, pos int, ncap int, d
+ 	if re.onepass != nil {
+ 		return re.doOnePass(r, b, s, pos, ncap, dstCap)
+ 	}
++	// The first occurrence fixes the whole match, but not the positions
++	// of any subexpressions the caller asked for.
++	if re.literal && r == nil && ncap <= 2 {
 +		var offset int
-+		if ib != nil {
-+			offset = bytes.Index(ib[pos:], re.prefixBytes)
++		if b != nil {
++			offset = bytes.Index(b[pos:], re.prefixBytes)
 +		} else {
-+			offset = strings.Index(is[pos:], re.prefix)
++			offset = strings.Index(s[pos:], re.prefix)
 +		}
 +		if offset < 0 {
 +			return nil
@@ -32,47 +35,44 @@
 +		pos += offset
 +		return append(dstCap, pos, pos+len(re.prefix))
 +	}
-+
- 	b := newBitState()
- 	i, end := b.inputs.init(nil, ib, is)
- 	b.reset(re.prog, end, ncap)
---- a/src/regexp/exec_test.go
-+++ b/src/regexp/exec_test.go
-@@ -811,5 +811,37 @@
- 				re.MatchString(tc.text)
- 			}
- 		})
-+	}
-+}
-+
-+// TestBacktrackLiteral checks offsets after the first match and capture fallback.
-+func TestBacktrackLiteral(t *testing.T) {
-+	for _, tc := range []struct {
-+		expr, text string
-+		want       [][]int
-+	}{
-+		{"ab", "ababx", [][]int{{0, 2}, {2, 4}}},
-+		{"ab", "ac", nil},
-+		{"(a)(b)", "abxab", [][]int{{0, 2, 0, 1, 1, 2}, {3, 5, 3, 4, 4, 5}}},
-+		{"(x){0}y", "yy", [][]int{{0, 1, -1, -1}, {1, 2, -1, -1}}},
-+		{"猫", "\xff猫猫", [][]int{{1, 4}, {4, 7}}},
-+		{"�", "\xff", [][]int{{0, 1}}},
-+		{"", "é", [][]int{{0, 0}, {2, 2}}},
-+		{"(?i)k", "K", [][]int{{0, 3}}},
-+		{"^a$", "ba", nil},
-+	} {
-+		re := MustCompile(tc.expr)
-+		var spans [][]int
-+		for _, m := range tc.want {
-+			spans = append(spans, m[:2])
-+		}
-+		b := []byte(tc.text)
-+		if re.MatchString(tc.text) != (tc.want != nil) || re.Match(b) != (tc.want != nil) ||
-+			!slices.EqualFunc(re.FindAllStringIndex(tc.text, -1), spans, slices.Equal[[]int]) ||
-+			!slices.EqualFunc(re.FindAllIndex(b, -1), spans, slices.Equal[[]int]) ||
-+			!slices.EqualFunc(re.FindAllStringSubmatchIndex(tc.text, -1), tc.want, slices.Equal[[]int]) ||
-+			!slices.EqualFunc(re.FindAllSubmatchIndex(b, -1), tc.want, slices.Equal[[]int]) {
-+			t.Errorf("%q on %q got %v, want %v", tc.expr, tc.text, re.FindAllStringSubmatchIndex(tc.text, -1), tc.want)
-+		}
+ 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+ 		return re.backtrack(b, s, pos, ncap, dstCap)
  	}
- }
+diff --git a/src/regexp/find_test.go b/src/regexp/find_test.go
+index b3e42894..c951684f 100644
+--- a/src/regexp/find_test.go
++++ b/src/regexp/find_test.go
+@@ -126,6 +126,11 @@ var findTests = []FindTest{
+ 	{"\\`", "`", -1, build(1, 0, 1)},
+ 	{"[\\`]+", "`", -1, build(1, 0, 1)},
+ 
++	{`(a)(b)`, "abxab", -1, build(2, 0, 2, 0, 1, 1, 2, 3, 5, 3, 4, 4, 5)},
++	{`(x){0}y`, "yy", -1, build(2, 0, 1, -1, -1, 1, 2, -1, -1)},
++	{`猫`, "\xff猫猫", -1, build(2, 1, 4, 4, 7)},
++	{`\x{D800}`, "\ufffd", -1, nil},
++	{`a\x{DFFF}b`, "a\ufffdb", -1, nil},
+ 	{"\ufffd", "\xff", -1, build(1, 0, 1)},
+ 	{"\ufffd", "hello\xffworld", -1, build(1, 5, 6)},
+ 	{`.*`, "hello\xffworld", -1, build(1, 0, 11)},
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+index 0bddb0a7..b1807450 100644
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,6 +91,7 @@ type Regexp struct {
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	literal        bool           // an unanchored search for prefix is sufficient
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -193,6 +194,9 @@ func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
+ 	}
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
++		// Prefix encodes surrogate escapes such as \x{D800} as RuneError,
++		// but the corresponding instruction cannot match that rune.
++		regexp.literal = regexp.prefixComplete && !strings.Contains(regexp.prefix, "\uFFFD")
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)

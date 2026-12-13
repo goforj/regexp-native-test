@@ -5,7 +5,7 @@ import sys
 
 stage, work, dest = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 cases = {
-    "focus": [("regexp", "^BenchmarkBacktrackStarts$", 150, 4),
+    "focus": [("literal", "^BenchmarkLiteralSearch$", 100, 18),
               ("grep", "^BenchmarkGrep$", 150, 6)],
     "standard": [
         ("regexp", "^Benchmark(Find.*|Literal|NotLiteral|MatchClass.*|ReplaceAll|Anchored.*|OnePass.*|NotOnePass.*)$", 100, 21),
