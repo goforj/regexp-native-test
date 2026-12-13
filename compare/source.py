@@ -5,9 +5,12 @@ b,repo,out=[Path(x).resolve() for x in sys.argv[1:4]]
 stock=b/'stock'
 assert subprocess.check_output(['git','-C',stock,'rev-parse','HEAD'],text=True).strip()=='8b66a5f5102d116d51deb9fcf0619e908ec192ac'
 paths=[p for p in sorted((stock/'src/net/http').glob('*.go')) if not p.name.endswith('_test.go')]
+extra=len(sys.argv)>4 and sys.argv[4]=='gosrc'
+if extra:
+    paths=[p for p in sorted((stock/'src/go').rglob('*.go')) if not p.name.endswith('_test.go') and 'testdata' not in p.parts]
 source=b'\n'.join(p.read_bytes() for p in paths)
 source.decode('utf-8')
-(out/'files.txt').write_text(''.join(p.name+'\n' for p in paths))
+(out/'files.txt').write_text(''.join((p.relative_to(stock).as_posix() if extra else p.name)+'\n' for p in paths))
 cases=[
     ('declarations',r'(?m)^func (?:\([^)\n]+\) )?([a-zA-Z_][a-zA-Z_0-9]*)\('),
     ('identifiers',r'\b[a-zA-Z_][a-zA-Z_0-9]*\b'),
@@ -49,7 +52,7 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
         checks.append([name,g,r,len(data),hashlib.sha256(data).hexdigest(),count,width,hashlib.sha256(spans[0]).hexdigest()])
         print(i,name,len(data),count,width,flush=True)
     (out/'cases.json').write_text(json.dumps(checks,indent=2)+'\n')
-    if len(sys.argv)>4:sys.exit(0)
+    if len(sys.argv)>4 and not extra:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for i,c in enumerate(cases):
             for j in range(4):

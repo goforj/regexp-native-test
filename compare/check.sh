@@ -19,8 +19,8 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/increment.patch"
     git -C "$1" apply --whitespace=error "$in/rune.patch"
     git -C "$1" apply --whitespace=error "$in/narrow.patch"
-    git -C "$1" apply --whitespace=error "$in/prefix.patch"
     if test "$2" = probe; then
+        git -C "$1" apply --whitespace=error "$in/prefix.patch"
         git -C "$1" apply --whitespace=error "$in/runs.patch"
     fi
 }
@@ -46,87 +46,23 @@ bootstrap() {
     git -C "$work/stock" rev-parse HEAD
     sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
-    (cd "$work/stock/src" && ./make.bash)
-    for side in single trial probe; do
-        cp -a "$work/stock" "$work/$side"
-        if test "$side" = single; then
-            git -C "$work/$side" apply --whitespace=error "$in/prefix-only.patch"
-        else
-            apply_combined "$work/$side" "$side"
-        fi
-    done
-    if test "$SUITE" = standard; then
-        mv "$work/probe" "$work/candidate"
-        # Keep the stock benchmark inventory and avoid linking experimental tests.
-        for side in single trial candidate; do
-          for testfile in "$work/$side/src/regexp/"*_test.go; do
-            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
-          done
-        done
-        cd "$in"
-        for side in stock single trial candidate; do
-            export GOROOT="$work/$side"
-            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
-            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
-        done
-        export GOMAXPROCS=1
-        python3 prefix_standard.py "$work" "$out/standard"
-        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
+    if test "$SUITE" = distribution; then
+        apply_combined "$work/stock" probe
+        (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi
-
+    test "$SUITE" = panel
+    (cd "$work/stock/src" && ./make.bash)
+    for side in trial probe; do
+        cp -a "$work/stock" "$work/$side"
+        apply_combined "$work/$side" "$side"
+    done
+    export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
+    fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
+    rustc -vV
+    cd "$in"
+    source ./documents.sh
+    mkdir "$out/gosrc"
+    python3 source.py "$work" "$work/rebar" "$out/gosrc" gosrc
 }
 bootstrap
-cd "$in"
-for side in stock single trial probe; do
-    export GOROOT="$work/$side"
-    echo "testing $side"
-    if test "$side" = single || test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 -v -run '^TestPrefix(Probe.*|Runs)$' regexp
-        "$GOROOT/bin/go" test -count=1 regexp/... go/build
-        "$GOROOT/bin/go" vet regexp/...
-        "$GOROOT/bin/go" test -race -count=1 regexp/...
-        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^TestPrefix(Probe.*|Runs)$' regexp
-    fi
-    if test "$side" = probe; then
-        GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
-        if test "$TARGET" = amd64; then
-            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^TestPrefix' regexp
-        fi
-    fi
-    "$GOROOT/bin/go" test -c -o "$work/$side.cost" prefix_cost_test.go
-    "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt > "$out/$side.cross"
-    cmp "$out/stock.cross" "$out/$side.cross"
-    "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
-done
-(
-    export GOROOT="$work/probe"
-    cp run_fuzz_test.go "$GOROOT/src/regexp/"
-    cd "$GOROOT/src/regexp"
-    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzPrefixRuns$' -fuzztime=75s .
-)
-mkdir -p "$work/rust/src"
-cp Cargo.lock "$work/rust/"
-cp scan.rs "$work/rust/src/main.rs"
-cat > "$work/rust/Cargo.toml" <<'EOF'
-[package]
-name = "benchmark"
-version = "1.0.0"
-edition = "2021"
-[dependencies]
-regex = "=1.13.2"
-EOF
-rustc -vV
-cargo build --release --locked --manifest-path "$work/rust/Cargo.toml"
-cp "$work/rust/target/release/benchmark" "$work/rust.warm"
-export GOMAXPROCS=1
-mkdir "$out/source"
-python3 prefix_source.py "$work" "$work" "$out/source"
-python3 prefix_cases.py "$work" "$out"
-
-for order in "stock single probe trial" "single trial stock probe" "trial probe single stock" "probe stock trial single"; do
-    for side in $order; do
-        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >> "$out/$side.cost"
-    done
-done

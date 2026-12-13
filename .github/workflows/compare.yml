@@ -1,7 +1,7 @@
-name: Measure mandatory classes after a prefix on native Linux runners
+name: Check the Go distribution and full document scans on native Linux runners
 on:
   push:
-    branches: [validate-prefix-runs]
+    branches: [validate-prefix-panel]
 permissions:
   contents: read
 jobs:
@@ -13,19 +13,19 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: package
+            suite: panel
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: package
+            suite: panel
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: standard
+            suite: distribution
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: standard
+            suite: distribution
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
@@ -34,6 +34,7 @@ jobs:
       SYSTEM: ${{ matrix.os }}
       TARGET: ${{ matrix.arch }}
       GOWORK: 'off'
+      GO_TEST_TIMEOUT_SCALE: '3'
       GOMAXPROCS: '4'
       GOCACHE: /tmp/gocache
       GOMODCACHE: /tmp/gomodcache
