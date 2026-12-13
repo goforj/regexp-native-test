@@ -47,20 +47,17 @@ cd "$in"
 for tree in "$SOURCE" "$TRIAL"; do
     GOROOT="$tree" "$tree/bin/go" test -count=1 regexp/...
 done
-(
-    export GOROOT="$TRIAL" PATH="$TRIAL/bin:$PATH"
-    for f in oracle exhaustive next; do
-        cp "${f}_test.go" "$TRIAL/src/regexp/extra_${f}_test.go"
-    done
-    go vet regexp/...
-    go test -v -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle|SeparatorExhaustive|MatchWindow|WindowMatch|RunSearch|SearchOracle)$' regexp
-    go test -race -count=1 -run '^Test(InitialClass|ClassRun|RunSearch|WindowMatch|SharedSeparator)$' regexp
-    if [ "$TARGET:$SYSTEM" = amd64:linux ]; then
-        GOARCH=386 CGO_ENABLED=0 go test -count=1 regexp/...
-    fi
-    for f in oracle exhaustive next; do
-        mv "$TRIAL/src/regexp/extra_${f}_test.go" "$work/"
-    done
-)
 bash build.sh
-python3 measure.py
+fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
+for side in stock trial; do
+    GOROOT="$work/$side" "$work/$side/bin/go" test -c -o "$work/$side.cost" cost_test.go
+done
+export GOMAXPROCS=1 CORPUS="$doc/input-text.txt"
+for i in {1..10}; do
+    if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
+    for side in $order; do
+        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=100ms -test.benchmem >>"$out/$side.cost"
+        "$work/$side.density" -test.run='^$' -test.bench='^BenchmarkDensity$/(ip|email)/(high|noise|decoy|late)$' -test.benchtime=130ms >>"$out/$side.retry"
+    done
+done
+python3 corpus.py "$work" "$work/rebar" "$out"

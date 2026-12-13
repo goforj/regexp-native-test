@@ -1,7 +1,7 @@
-name: Compare Go searches with Rust
+name: Measure compilation and the Sherlock corpus
 on:
   push:
-    branches: [compare-runs]
+    branches: [compare-sherlock]
 permissions:
   contents: read
 jobs:
@@ -13,12 +13,6 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-          - runner: macos-15-intel
-            arch: amd64
-            os: darwin
     name: ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
@@ -43,7 +37,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: compare-${{ matrix.os }}-${{ matrix.arch }}
+          name: corpus-${{ matrix.os }}-${{ matrix.arch }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
