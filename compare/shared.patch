@@ -1,0 +1,756 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -222,7 +222,13 @@
+ 
+ 		case syntax.InstRune:
+ 			r, width := i.step(pos)
+-			if !inst.MatchRune(r) {
++			// A single range needs neither the range search nor
++			// the case-folding logic for singleton literals.
++			if len(inst.Rune) == 2 {
++				if r < inst.Rune[0] || r > inst.Rune[1] {
++					goto Next
++				}
++			} else if !inst.MatchRune(r) {
+ 				goto Next
+ 			}
+ 			pos += width
+@@ -448,48 +454,12 @@
+ 	return true
+ }
+ 
+-// stringMatches retains the visited set for a single traversal of s.
+-// A callback can start another independent traversal of the same input.
+-func (re *Regexp) stringMatches(s string, limit int, submatch bool, yield func([]int) bool) {
+-	prog := re.prog
+-	ncap := 2
+-	if submatch {
+-		ncap = prog.NumCap
+-	}
+-	b := newBitState()
+-	defer freeBitState(b)
+-	b.reset(prog, len(s), ncap)
+-	for pos, prevEnd := 0, -1; pos <= len(s); {
+-		var m []int
+-		if re.prog == prog {
+-			m = re.nextBacktrack(b, s, pos)
+-		} else {
+-			// A callback can replace the compiled expression.
+-			m = re.find(nil, nil, s, pos, ncap, nil)
+-		}
+-		if len(m) == 0 {
+-			return
+-		}
+-		// Suppress an empty match immediately after a previous match.
+-		accept := m[1] != pos || m[0] != prevEnd
+-		prevEnd = m[1]
+-		if pos == prevEnd {
+-			in := inputString{str: s}
+-			_, width := in.step(pos)
+-			pos += max(1, width)
+-		} else {
+-			pos = prevEnd
+-		}
+-		if accept {
+-			if submatch {
+-				m = re.pad(m)
+-			}
+-			if !yield(m) || limit == 1 {
+-				return
+-			}
+-			if limit > 0 {
+-				limit--
+-			}
+-		}
+-	}
+-}
++// stringState shares failed visits only within one traversal of immutable input.
++func (re *Regexp) stringState(s string, limit, ncap int) *bitState {
++	if !re.reuseVisits(s, limit) {
++		return nil
++	}
++	back := newBitState()
++	back.reset(re.prog, len(s), ncap)
++	return back
++}
+diff --git a/src/regexp/compile_test.go b/src/regexp/compile_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/compile_test.go
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"slices"
++	"testing"
++)
++
++// TestCompileCaptures checks that Simplify cannot change the numbered slots.
++func TestCompileCaptures(t *testing.T) {
++	for _, tt := range []struct {
++		pattern string
++		names   []string
++	}{
++		{"", []string{""}},
++		{"abc", []string{""}},
++		{"(界)", []string{"", ""}},
++		{"[ab]+", []string{""}},
++		{"a(b){0}", []string{"", ""}},
++		{"(?P<x>a)(b)(?P<x>c){0}", []string{"", "x", "", "x"}},
++		{"(?P<gone>a){0}(?P<kept>b)", []string{"", "gone", "kept"}},
++	} {
++		re := MustCompile(tt.pattern)
++		if re.NumSubexp() != len(tt.names)-1 || !slices.Equal(re.SubexpNames(), tt.names) {
++			t.Errorf("%q got %d subexpressions and names %q, want %q", tt.pattern, re.NumSubexp(), re.SubexpNames(), tt.names)
++		}
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -654,11 +654,6 @@
+ 	}
+ }
+ 
+-// doMatch reports whether either r, b or s match the regexp.
+-func (re *Regexp) doMatch(r io.RuneReader, b []byte, s string) bool {
+-	return re.find(r, b, s, 0, 0, nil) != nil
+-}
+-
+ // find finds the leftmost match in the input, appends the position
+ // of its subexpressions to dstCap and returns dstCap.
+ //
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -106,11 +106,7 @@
+ 				list.addFoldedStart(word[:3], 0, mask)
+ 			} else {
+ 				for k, b := range word[:3] {
+-					list.starts.full[k][b] |= mask
+-					list.starts.tables[k][b&15] |= mask
+-					if k == 0 {
+-						list.starts.tables[3][b>>4] |= mask
+-					}
++					list.starts.sample(k, b, mask)
+ 				}
+ 			}
+ 			mask = mask<<1 | mask>>7
+@@ -143,7 +139,7 @@
+ 			return -1, 0
+ 		}
+ 		end := -1
+-		// The full first-byte table excludes non-ASCII bytes.
++		// The first high-nibble table excludes non-ASCII bytes.
+ 		for j := int(list.first[s[pos]]); j != 0; j = int(list.words[j]) {
+ 			n := int(list.words[j+1])
+ 			if n > len(s)-pos-1 || string(s[pos+1:pos+1+n]) != string(list.words[j+2:j+2+n]) {
+@@ -169,7 +165,7 @@
+ 		if pos < 0 {
+ 			return -1, 0
+ 		}
+-		// The full first-byte table excludes non-ASCII bytes.
++		// The first high-nibble table excludes non-ASCII bytes.
+ 		i := &p.Inst[list.next[s[pos]]]
+ 		at := pos + 1
+ 		for at < len(s) && i.Op == syntax.InstRune1 && s[at] == byte(i.Rune[0]) {
+@@ -191,11 +187,7 @@
+ 		var buf [utf8.UTFMax]byte
+ 		width := utf8.EncodeRune(buf[:], r)
+ 		for k, b := range buf[:min(width, 3-col)] {
+-			list.starts.full[col+k][b] |= mask
+-			list.starts.tables[col+k][b&15] |= mask
+-			if col+k == 0 {
+-				list.starts.tables[3][b>>4] |= mask
+-			}
++			list.starts.sample(col+k, b, mask)
+ 		}
+ 		if col+width < 3 {
+ 			list.addFoldedStart(word[1:], col+width, mask)
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -14,7 +14,7 @@
+ // useLiteralFilter keeps the complete-prefix dispatcher and the literal
+ // helper in agreement on which inputs can use the vector path.
+ func useLiteralFilter(size int, lit string) bool {
+-	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && (lit[0] >= utf8.RuneSelf || !probeLong(lit)) && literalSIMD()
++	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && (!probeLong(lit) || filterLongUTF8 && lit[0] >= utf8.RuneSelf) && literalSIMD()
+ }
+ 
+ // indexComplete limits pair filtering to whole expressions. Prefix
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -8,5 +8,9 @@
+ 
+ import "simd/archsimd"
+ 
++// filterLongUTF8 selects the pair scanner for long non-ASCII literals.
++// On arm64, probing a continuation byte with IndexByte is cheaper.
++const filterLongUTF8 = true
++
+ // literalSIMD requires the AVX2 instructions used by the pair scanner.
+ func literalSIMD() bool { return archsimd.X86.AVX2() }
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -6,5 +6,9 @@
+ 
+ package regexp
+ 
++// filterLongUTF8 selects the pair scanner for long non-ASCII literals.
++// On arm64, probing a continuation byte with IndexByte is cheaper.
++const filterLongUTF8 = false
++
+ // literalSIMD is available on every supported arm64 processor.
+ func literalSIMD() bool { return true }
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+--- a/src/regexp/literal_filter_stub.go
++++ b/src/regexp/literal_filter_stub.go
+@@ -6,6 +6,10 @@
+ 
+ package regexp
+ 
++// filterLongUTF8 selects the pair scanner for long non-ASCII literals.
++// On arm64, probing a continuation byte with IndexByte is cheaper.
++const filterLongUTF8 = false
++
+ // literalSIMD keeps unsupported targets on the portable search.
+ func literalSIMD() bool { return false }
+ 
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+--- a/src/regexp/literal_filter_test.go
++++ b/src/regexp/literal_filter_test.go
+@@ -65,7 +65,7 @@
+ 		{256, "a", false}, {255, "ab", false}, {256, "ab", true},
+ 		{256, "context.Context", true}, {256, strings.Repeat("x", 32), true},
+ 		{256, strings.Repeat("x", 33), false}, {256, strings.Repeat("x", 31) + "y", false},
+-		{256, "世界你好", true},
++		{256, "世界你好", filterLongUTF8},
+ 	} {
+ 		if useLiteralFilter(tc.size, tc.lit) != (tc.want && literalSIMD()) {
+ 			t.Fatalf("size %d literal %q", tc.size, tc.lit)
+diff --git a/src/regexp/packed_starts_test.go b/src/regexp/packed_starts_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/packed_starts_test.go
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestFoldedStarts checks all possible bytes in each sample against
++// the ordinary matcher, including Unicode folds that change width.
++func TestFoldedStarts(t *testing.T) {
++	for _, pattern := range []string{"(?i:error)", "(?i:abc)", "(?i:the)", "(?i:rfc)", "(?i:a.b)", "(?i:ksS)", "(?i:abK)", "(?i:abcK)", "(?i:Ⱥüa)", "(?i:a1b)", "(?i:abc|xyz)", "(?i:" + strings.Repeat("a", 132) + ")"} {
++		re := MustCompile(pattern)
++		ref := *re
++		ref.plan, ref.window = nil, byteWindow{}
++		for _, text := range []string{"error", "ABC", "the", "RFC", "A1b", "Kſs", "abK", "abcK", "ⱥÜA", "xyz", strings.Repeat("a", 132)} {
++			for i := range 3 {
++				in := []byte(text)
++				for c := 0; c < 256; c++ {
++					in[i] = byte(c)
++					s := string(in) + "\xff" + text
++					want := ref.FindStringIndex(s)
++					if !reflect.DeepEqual(re.FindStringIndex(s), want) || !reflect.DeepEqual(re.FindIndex([]byte(s)), want) {
++						t.Fatalf("pattern %q input %q want %v", pattern, s, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/quote_test.go b/src/regexp/quote_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/quote_test.go
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestQuoteMetaBytes covers the entire lookup table, including malformed UTF-8.
++func TestQuoteMetaBytes(t *testing.T) {
++	for n := 0; n <= 255; n++ {
++		s := string([]byte{byte(n)})
++		want := s
++		if strings.IndexByte(`\.+*?()|[]{}^$`, byte(n)) >= 0 {
++			want = "\\" + s
++		}
++		if got := QuoteMeta(s); got != want {
++			t.Fatalf("byte %02x yielded %q, want %q", n, got, want)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -167,8 +167,10 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	maxCap := re.MaxCap()
++	// CapNames includes an entry for the whole match and for
++	// every capture, even those removed by Simplify.
+ 	capNames := re.CapNames()
++	maxCap := len(capNames) - 1
+ 
+ 	original := re
+ 	re = re.Simplify()
+@@ -267,8 +269,8 @@
+ // Pools of *machine for use during (*Regexp).find,
+ // split up by the size of the execution queues.
+ // matchPool[i] machines have queue size matchSize[i].
+-// On a 64-bit system each queue entry is 16 bytes,
+-// so matchPool[0] has 16*2*128 = 4kB queues, etc.
++// Each queue reserves a visit mark and a thread pointer per
++// instruction, or 12 bytes per instruction on a 64-bit system.
+ // The final matchPool is a catch-all for very large queues.
+ var (
+ 	matchSize = [...]int{128, 512, 2048, 16384, 0}
+@@ -547,19 +549,19 @@
+ // MatchReader reports whether the text returned by the [io.RuneReader]
+ // contains any match of the regular expression re.
+ func (re *Regexp) MatchReader(r io.RuneReader) bool {
+-	return re.doMatch(r, nil, "")
++	return re.find(r, nil, "", 0, 0, nil) != nil
+ }
+ 
+ // MatchString reports whether the string s
+ // contains any match of the regular expression re.
+ func (re *Regexp) MatchString(s string) bool {
+-	return re.doMatch(nil, nil, s)
++	return len(s) >= re.minInputLen && re.find(nil, nil, s, 0, 0, nil) != nil
+ }
+ 
+ // Match reports whether the byte slice b
+ // contains any match of the regular expression re.
+ func (re *Regexp) Match(b []byte) bool {
+-	return re.doMatch(nil, b, "")
++	return len(b) >= re.minInputLen && re.find(nil, b, "", 0, 0, nil) != nil
+ }
+ 
+ // MatchReader reports whether the text returned by the [io.RuneReader]
+@@ -731,17 +733,18 @@
+ 	})
+ }
+ 
+-// Bitmap used by func special to check whether a character needs to be escaped.
+-var specialBytes [16]byte
++// specialBytes covers all byte values so QuoteMeta can test a byte
++// without a separate ASCII check.
++var specialBytes [256]bool
+ 
+ // special reports whether byte b needs to be escaped by QuoteMeta.
+ func special(b byte) bool {
+-	return b < utf8.RuneSelf && specialBytes[b%16]&(1<<(b/16)) != 0
++	return specialBytes[b]
+ }
+ 
+ func init() {
+ 	for _, b := range []byte(`\.+*?()|[]{}^$`) {
+-		specialBytes[b%16] |= 1 << (b / 16)
++		specialBytes[b] = true
+ 	}
+ }
+ 
+@@ -796,7 +799,7 @@
+ // The input text is b if non-nil, otherwise s.
+ func (re *Regexp) matches(s string, b []byte, max int, submatch bool) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		if max == 0 {
++		if max == 0 || len(s)+len(b) < re.minInputLen {
+ 			return
+ 		}
+ 		var end int
+@@ -809,9 +812,24 @@
+ 		if submatch {
+ 			ncap = re.prog.NumCap
+ 		}
++		prog := re.prog
++		var back *bitState
++		if len(s) != 0 {
++			back = re.stringState(s, max, ncap)
++		}
+ 		var matches []int
+ 		for pos, prevMatchEnd := 0, -1; pos <= end; {
+-			matches = re.find(nil, b, s, pos, ncap, matches[:0])
++			if back != nil && re.prog != prog {
++				// The callback replaced the program. The visit marks
++				// and the result buffer both belong to the old one.
++				freeBitState(back)
++				back, matches = nil, nil
++			}
++			if back != nil {
++				matches = re.nextBacktrack(back, s, pos)
++			} else {
++				matches = re.find(nil, b, s, pos, ncap, matches[:0])
++			}
+ 			if len(matches) == 0 {
+ 				break
+ 			}
+@@ -848,15 +866,16 @@
+ 				if submatch {
+ 					matches = re.pad(matches)
+ 				}
+-				if !yield(matches) {
+-					return
++				if !yield(matches) || max == 1 {
++					break
+ 				}
+ 				if max > 0 {
+-					if max--; max == 0 {
+-						return
+-					}
++					max--
+ 				}
+ 			}
++		}
++		if back != nil {
++			freeBitState(back)
+ 		}
+ 	}
+ }
+@@ -995,18 +1014,8 @@
+ // allString returns at most n matches for re in s.
+ func (re *Regexp) allString(s string, n int) iter.Seq[string] {
+ 	return func(yield func(string) bool) {
+-		if len(s) < re.minInputLen {
+-			return
+-		}
+-		emit := func(m []int) bool {
+-			return yield(s[m[0]:m[1]])
+-		}
+-		if re.reuseVisits(s, n) {
+-			re.stringMatches(s, n, false, emit)
+-			return
+-		}
+ 		for m := range re.matches(s, nil, n, false) {
+-			if !emit(m) {
++			if !yield(s[m[0]:m[1]]) {
+ 				break
+ 			}
+ 		}
+@@ -1027,18 +1036,8 @@
+ // allStringIndex returns the locations of at most n matches for re in s.
+ func (re *Regexp) allStringIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		if len(s) < re.minInputLen {
+-			return
+-		}
+-		emit := func(m []int) bool {
+-			return yield([]int{m[0], m[1]})
+-		}
+-		if re.reuseVisits(s, n) {
+-			re.stringMatches(s, n, false, emit)
+-			return
+-		}
+ 		for m := range re.matches(s, nil, n, false) {
+-			if !emit(m) {
++			if !yield([]int{m[0], m[1]}) {
+ 				break
+ 			}
+ 		}
+@@ -1067,24 +1066,14 @@
+ // including submatch locations.
+ func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
+ 	return func(yield func([]string) bool) {
+-		if len(s) < re.minInputLen {
+-			return
+-		}
+-		emit := func(m []int) bool {
++		for m := range re.matches(s, nil, n, true) {
+ 			sub := make([]string, len(m)/2)
+ 			for i := range sub {
+ 				if m[2*i] >= 0 {
+ 					sub[i] = s[m[2*i]:m[2*i+1]]
+ 				}
+ 			}
+-			return yield(sub)
+-		}
+-		if re.reuseVisits(s, n) {
+-			re.stringMatches(s, n, true, emit)
+-			return
+-		}
+-		for m := range re.matches(s, nil, n, true) {
+-			if !emit(m) {
++			if !yield(sub) {
+ 				break
+ 			}
+ 		}
+@@ -1107,18 +1096,8 @@
+ // including submatch locations.
+ func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		if len(s) < re.minInputLen {
+-			return
+-		}
+-		emit := func(m []int) bool {
+-			return yield(slices.Clone(m))
+-		}
+-		if re.reuseVisits(s, n) {
+-			re.stringMatches(s, n, true, emit)
+-			return
+-		}
+ 		for m := range re.matches(s, nil, n, true) {
+-			if !emit(m) {
++			if !yield(slices.Clone(m)) {
+ 				break
+ 			}
+ 		}
+@@ -1488,6 +1467,12 @@
+ 			re.plan = a
+ 		}
+ 		return
++	}
++	if original.Op == syntax.OpLiteral && original.Flags&syntax.FoldCase != 0 {
++		if starts := foldedStarts(p, original.Rune); starts != nil {
++			re.plan = starts
++			return
++		}
+ 	}
+ 	if re.minInputLen >= 4 {
+ 		re.window = matchWindow(p, re.minInputLen)
+diff --git a/src/regexp/rune_test.go b/src/regexp/rune_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/rune_test.go
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"testing"
++)
++
++// TestBacktrackRange compares interval endpoints, gaps and invalid UTF-8 with the NFA.
++func TestBacktrackRange(t *testing.T) {
++	for _, pat := range []string{`([a-z]+)`, `([α-ω]+)`, `([\x00-\x7f]+)`, `([\x{fffc}-\x{fffe}]+)`, `([a-bd-z]+)`, `((?i:k)+)`, `.bc(d|e)*$`, `.bc(?:d|e)*$`} {
++		re := MustCompile(pat)
++		re.plan = nil
++		re.window = byteWindow{}
++		ref := *re
++		ref.maxBitStateLen = 0
++		for _, s := range []string{"", "a", "αω", "`abcxyz{", "\x00!\x7f\x80\xff界KKk", "abcddddddeeeededd", "abcdddx"} {
++			want := ref.FindAllStringSubmatchIndex(s, -1)
++			if re.MatchString(s) != (len(want) != 0) || re.Match([]byte(s)) != (len(want) != 0) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), want) {
++				t.Fatalf("%q on %q disagrees with NFA", pat, s)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -19,16 +19,42 @@
+ 	stride int
+ 	run    *syntax.Inst // common class repeated before the fixed leading runes
+ 	skip   int          // maximum fixed runes after the leading run
+-	full   [3][256]byte
+-	tables [4][16]byte // three low nibbles and the first high nibble
++	upper  [2][16]byte  // high nibbles of the last two samples
++	tables [4][16]byte  // three low nibbles and the first high nibble
++}
++
++// foldedStarts handles a single literal without walking alternatives
++// or computing variable byte offsets. As in linearPaths, limit the
++// amount of verification work a candidate can require.
++func foldedStarts(p *syntax.Prog, literal []rune) *startFilter {
++	if len(literal) < 3 || len(literal) > 3+128 {
++		return nil
++	}
++	var f startFilter
++	f.stride = 1
++	pc := uint32(p.Start)
++	for i, r := range literal[:3] {
++		for c := r; ; {
++			if c >= utf8.RuneSelf {
++				return nil
++			}
++			f.sample(i, byte(c), 1)
++			c = unicode.SimpleFold(c)
++			if c == r {
++				break
++			}
++		}
++		f.paths[0][i] = pc
++		pc = p.Inst[pc].Out
++	}
++	return &f
+ }
+ 
+ // compileStarts bounds both the number of alternatives and the work spent
+ // looking through captures and assertions before the first literal.
+ func compileStarts(p *syntax.Prog) *startFilter {
+-	var table [6][256]byte
+ 	var low [6][16]byte
+-	var high [2][16]byte
++	var high [6][16]byte
+ 	stride := 2
+ 	mask, budget := byte(1), 64
+ 	var skip int
+@@ -106,12 +132,9 @@
+ 					if !ok {
+ 						continue
+ 					}
+-					for k := 0; k < width && start+k < len(table); k++ {
+-						table[start+k][enc[k]] |= mask
++					for k := 0; k < width && start+k < len(low); k++ {
+ 						low[start+k][enc[k]&15] |= mask
+-						if start+k < len(high) {
+-							high[start+k][enc[k]>>4] |= mask
+-						}
++						high[start+k][enc[k]>>4] |= mask
+ 					}
+ 					if start+width < len(next) {
+ 						next[start+width] = true
+@@ -139,10 +162,14 @@
+ 	// When every path occupies at least six bytes, sample every
+ 	// second byte to avoid common UTF-8 leading bytes.
+ 	result := startFilter{stride: stride, skip: skip, run: run}
+-	result.tables[3] = high[stride-1]
+-	for j := range result.full {
++	for j := range 3 {
+ 		i := (j+1)*stride - 1
+-		result.full[j], result.tables[j] = table[i], low[i]
++		result.tables[j] = low[i]
++		if j == 0 {
++			result.tables[3] = high[i]
++		} else {
++			result.upper[j-1] = high[i]
++		}
+ 	}
+ 	// The walk visits the lower-priority arm first, so descending
+ 	// mask bits give the original leftmost-first branch order.
+@@ -150,6 +177,24 @@
+ 		result.paths = branches
+ 	}
+ 	return &result
++}
++
++// sample records both nibbles of a possible byte in one column.
++func (f *startFilter) sample(col int, b, mask byte) {
++	f.tables[col][b&15] |= mask
++	if col == 0 {
++		f.tables[3][b>>4] |= mask
++	} else {
++		f.upper[col-1][b>>4] |= mask
++	}
++}
++
++// candidates combines the three low-nibble tables used by the vector
++// search with their high-nibble counterparts. Different spellings can
++// share a bit, so the caller still verifies the entire match.
++func (f *startFilter) candidates(a, b, c byte) byte {
++	return f.tables[0][a&15] & f.tables[1][b&15] & f.tables[2][c&15] &
++		f.tables[3][a>>4] & f.upper[0][b>>4] & f.upper[1][c>>4]
+ }
+ 
+ // nextStart rejects impossible three-byte prefixes without decoding runes.
+@@ -163,7 +208,7 @@
+ 	}
+ 	for ; pos <= len(s)-3*f.stride; pos++ {
+ 		i := pos + f.stride - 1
+-		mask := f.full[0][s[i]] & f.full[1][s[i+f.stride]] & f.full[2][s[i+2*f.stride]]
++		mask := f.candidates(s[i], s[i+f.stride], s[i+2*f.stride])
+ 		if mask != 0 && utf8.RuneStart(s[pos]) {
+ 			return pos, mask
+ 		}
+diff --git a/src/regexp/starts_block.go b/src/regexp/starts_block.go
+--- a/src/regexp/starts_block.go
++++ b/src/regexp/starts_block.go
+@@ -50,7 +50,7 @@
+ 		for ; lanes != 0; lanes &= lanes - 1 {
+ 			k := pos + (bits.TrailingZeros64(lanes) >> startShift)
+ 			j := k + step - 1
+-			mask := f.full[0][s[j]] & f.full[1][s[j+step]] & f.full[2][s[j+2*step]]
++			mask := f.candidates(s[j], s[j+step], s[j+2*step])
+ 			if mask != 0 && utf8.RuneStart(s[k]) {
+ 				return k, mask
+ 			}
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -11,8 +11,8 @@
+ 	"unicode/utf8"
+ )
+ 
+-// portableStart filters several starts using only the low nibbles. The full
+-// masks retain only the branches whose sampled bytes survive.
++// portableStart filters several starts using only the low nibbles. The high
++// nibbles can eliminate more candidates before verification.
+ func portableStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
+ 	var zero simd.Uint8s
+ 	w := zero.Len()
+@@ -39,7 +39,7 @@
+ 		}
+ 		pos += hits.TrailingZeros()
+ 		i := pos + step - 1
+-		mask := f.full[0][s[i]] & f.full[1][s[i+step]] & f.full[2][s[i+2*step]]
++		mask := f.candidates(s[i], s[i+step], s[i+2*step])
+ 		if mask != 0 && utf8.RuneStart(s[pos]) {
+ 			return pos, mask
+ 		}
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -34,7 +34,10 @@
+ 			want, mask := -1, byte(0)
+ 			d := filter.stride
+ 			for k := pos; k <= len(s)-3*d; k++ {
+-				m := filter.full[0][s[k+d-1]] & filter.full[1][s[k+2*d-1]] & filter.full[2][s[k+3*d-1]]
++				a, b, c := s[k+d-1], s[k+2*d-1], s[k+3*d-1]
++				m := filter.tables[0][a%16] & filter.tables[3][a/16]
++				m &= filter.tables[1][b%16] & filter.upper[0][b/16]
++				m &= filter.tables[2][c%16] & filter.upper[1][c/16]
+ 				if m != 0 && utf8.RuneStart(s[k]) {
+ 					want, mask = k, m
+ 					break
+@@ -78,9 +81,8 @@
+ 			f := startFilter{stride: stride}
+ 			want := byte(1 << bit)
+ 			for j, c := range []byte("Abc") {
+-				f.full[j][c], f.tables[j][c&15] = want, want
++				f.sample(j, c, want)
+ 			}
+-			f.tables[3]['A'>>4] = f.full[0]['A']
+ 			for lane := range 64 {
+ 				s := []byte(strings.Repeat("!", 128))
+ 				for pos := lane; pos >= 0; pos -= 3 * stride {
+@@ -111,9 +113,8 @@
+ 	for _, stride := range []int{1, 2} {
+ 		f := startFilter{stride: stride}
+ 		for i, c := range []byte("Abc") {
+-			f.full[i][c], f.tables[i][c&15] = 1, 1
++			f.sample(i, c, 1)
+ 		}
+-		f.tables[3]['A'>>4] = f.full[0]['A']
+ 		for _, pad := range []string{"!", "abc", "a-b-c-", "ABc", "abc!", "xxx"} {
+ 			for n := 0; n < 160; n++ {
+ 				prefix := strings.Repeat(pad, n)

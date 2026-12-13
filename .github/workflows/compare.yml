@@ -1,7 +1,7 @@
-name: Compare regexp queue changes with stock Go and Rust
+name: Compare regexp iteration, compact filters and individual compilation changes
 on:
   push:
-    branches: [validate-search-documents]
+    branches: [validate-search-iteration]
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,14 @@ jobs:
             arch: arm64
             os: linux
             suite: panel
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: timings
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: timings
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

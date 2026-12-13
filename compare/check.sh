@@ -32,11 +32,10 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/priority.patch"
     git -C "$1" apply --whitespace=error "$in/vex.patch"
     git -C "$1" apply --whitespace=error "$in/pair-class.patch"
-    if test "$2" = probe || { test "$SUITE" = standard && test "$2" = trial; }; then
-        git -C "$1" apply --whitespace=error "$in/third.patch"
-    fi
+    git -C "$1" apply --whitespace=error "$in/third.patch"
+    git -C "$1" apply --whitespace=error "$in/queue.patch"
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/queue.patch"
+        git -C "$1" apply --whitespace=error "$in/shared.patch"
     fi
 }
 bootstrap() {
@@ -62,48 +61,11 @@ bootstrap() {
     sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority,vex,pair-class}.patch "$in"/{list_fuzz,range_fuzz,block_guard,gap_fuzz,pair_class_fuzz}_test.go
     sha256sum "$work/stock/src/regexp/backtrack.go"
     sha256sum "$in/"{third.patch,queue.patch,compact.patch,controls.sh,scan_test.go,outside_test.go}
-    if test "$SUITE" = distribution; then
-        apply_combined "$work/stock" probe
-        (cd "$work/stock/src" && bash all.bash)
-        exit 0
-    fi
+    sha256sum "$in/"{shared.patch,capture.patch,timings.sh,gap_test.go,documents.sh}
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = controls; then
+    if test "$SUITE" = timings; then
         cd "$in"
-        source ./controls.sh
-        exit 0
-    fi
-    if test "$SUITE" = standard; then
-        for side in single trial probe; do
-            cp -a "$work/stock" "$work/$side"
-            apply_combined "$work/$side" "$side"
-        done
-        mv "$work/probe" "$work/candidate"
-        # Keep the stock benchmark inventory and avoid linking experimental tests.
-        for side in single trial candidate; do
-          for testfile in "$work/$side/src/regexp/"*_test.go; do
-            test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
-          done
-        done
-        cd "$in"
-        for side in stock single trial candidate; do
-            export GOROOT="$work/$side"
-            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
-            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
-        done
-        export GOMAXPROCS=1
-        python3 prefix_standard.py "$work" "$out/standard"
-        for side in single trial candidate; do
-            "$work/$side.regexp" -test.run='^$' -test.bench='^BenchmarkMatch$/^Hard1$/^32K$' -test.benchtime=2s -test.cpuprofile="$work/$side.prof" > "$out/$side.profile"
-            "$GOROOT/bin/go" tool pprof -top "$work/$side.regexp" "$work/$side.prof" >> "$out/$side.profile"
-            "$GOROOT/bin/go" tool nm -size "$work/$side.regexp" | grep ' T regexp\.' > "$out/$side.symbols"
-        done
-        for side in stock single trial candidate; do
-            "$work/$side.test" -test.run='^$' -test.bench='^BenchmarkEndings$/^TinyHit$' -test.benchtime=3s -test.cpuprofile="$work/$side.tiny.prof" > "$out/$side.tiny"
-            "$GOROOT/bin/go" tool pprof -top "$work/$side.test" "$work/$side.tiny.prof" >> "$out/$side.tiny"
-            "$GOROOT/bin/go" tool objdump -s '^regexp\.\(\*Regexp\)\.find$' "$work/$side.test" > "$out/$side.find"
-        done
-        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
+        source ./timings.sh
         exit 0
     fi
     test "$SUITE" = panel
@@ -122,6 +84,5 @@ bootstrap() {
     python3 prefix_cases.py "$work" "$out/lists"
     python3 prefix_source.py "$work" "$work" "$out/lists/source"
     GOSRC=1 python3 prefix_source.py "$work" "$work" "$out/lists/gosrc"
-    (source ./allocations.sh)
 }
 bootstrap
