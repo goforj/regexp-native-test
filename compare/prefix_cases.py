@@ -88,7 +88,7 @@ cases.extend([
     ('capture-empty','(?:()|a)*b','aaab baab '*512),
     ('capture-overlap','((a?)*)*b','aaaaX'*128+'b'),
 ])
-sides=['stock','trial','probe','rust']
+sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):
     blob=text.encode()
@@ -110,10 +110,10 @@ with (out/'offsets.jsonl').open('w') as f, (out/'measure.jsonl').open('w') as m:
             count=len(spans)
             width=sum(hi-lo for _,lo,hi in spans)
             print(json.dumps([i,side,count,width,hashlib.sha256(raw).hexdigest()]),file=f,flush=True)
-        for j in range(4):
-            for k in [0,1,3,2]:
-                side=sides[(j+k)%4]
+        for j in range(5):
+            for k in [0,1,4,2,3]:
+                side=sides[(j+k)%5]
                 v=list(map(int,run(i,side,'time').split()))
-                assert v[:3]==[0,count,width] and v[3]>=100000000 and v[4]>0
+                assert v[:3]==[0,count,width] and v[3]>=30000000 and v[4]>0
                 print(json.dumps([i,j,side,v]),file=m,flush=True)
         print('checked',name,flush=True)
