@@ -115,6 +115,35 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
  		case *groupSearch:
  			if b != nil {
  				start, end = searchGroups(b, pos, p)
+diff --git a/src/regexp/plans_test.go b/src/regexp/plans_test.go
+--- a/src/regexp/plans_test.go
++++ b/src/regexp/plans_test.go
+@@ -15,13 +15,13 @@
+ // against the ordinary matcher, including starts within malformed input.
+ func TestSearchPlans(t *testing.T) {
+ 	for _, tc := range []struct{ expr, text, plan string }{
+-		{`\b\w{2,4}\b`, "a abcde _xéyz 1234 abcde", "counted"},
+-		{`\b\w+\b`, "é_ab9界\xffword", "counted"},
++		{`\b\w{2,4}\b`, "a abcde _xéyz 1234 abcde", "word"},
++		{`\b\w+\b`, "é_ab9界\xffword", "word"},
+ 		{`[a-z]{2,}`, "x abcde xyz", "counted"},
+ 		{`\pL{2,3}`, "aШa\xc0\x80éπ界Й\xc2\xffñӑ", "counted"},
+ 		{`[^a]{2,4}`, "a\xff\x80a界ñӑ", "counted"},
+ 		{`[a-z]{2,4}?`, "abcdef", "general"},
+-		{`\b[a-z]{1,3}\b`, "ab_ a4 Zb a", "general"},
++		{`\b[a-z]{1,3}\b`, "ab_ a4 Zb a", "word"},
+ 		{`[a-z]{0,4}`, "ab1234", "general"},
+ 		{`(abc)|(abcdef)|xyz`, "abcdef xyz", "paths"},
+ 		{`(abcdef)|(abc)|xyz`, "abcdef xyz", "paths"},
+@@ -40,6 +40,8 @@
+ 		re := MustCompile(tc.expr)
+ 		plan := "general"
+ 		switch p := re.plan.(type) {
++		case *wordSearch:
++			plan = "word"
+ 		case *atomSearch:
+ 			if p.min > 0 {
+ 				plan = "counted"
 diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 --- a/src/regexp/regexp.go
 +++ b/src/regexp/regexp.go
