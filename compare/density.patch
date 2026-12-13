@@ -1,100 +1,118 @@
 --- a/src/regexp/starts.go
 +++ b/src/regexp/starts.go
-@@ -18,14 +18,14 @@
- 	stride int
+@@ -19,13 +19,14 @@
  	loop   bool // repeated consuming instructions can keep many NFA threads active
  	skip   int  // maximum number of runes preceding the literal
--	full   [3][256]byte
+ 	full   [3][256]byte
 -	low    [3][64]byte
 +	low    [3][16]byte
-+	high   [3][16]byte
  }
  
  // compileStarts bounds both the number of alternatives and the work spent
  // looking through captures and assertions before the first literal.
  func compileStarts(p *syntax.Prog) *startFilter {
--	var table [6][256]byte
-+	var low, high [6][16]byte
+ 	var table [6][256]byte
++	var low [6][16]byte
  	stride := 2
  	mask, budget := byte(1), 64
  	var skip int
-@@ -95,8 +95,9 @@
- 					if !ok {
- 						continue
+@@ -97,6 +98,7 @@
  					}
--					for k := 0; k < width && start+k < len(table); k++ {
--						table[start+k][enc[k]] |= mask
-+					for k := 0; k < width && start+k < len(low); k++ {
+ 					for k := 0; k < width && start+k < len(table); k++ {
+ 						table[start+k][enc[k]] |= mask
 +						low[start+k][enc[k]&15] |= mask
-+						high[start+k][enc[k]>>4] |= mask
  					}
  					if start+width < len(next) {
  						next[start+width] = true
-@@ -124,11 +125,10 @@
- 	// When every path occupies at least six bytes, sample every
+@@ -125,10 +127,8 @@
  	// second byte to avoid common UTF-8 leading bytes.
  	result := startFilter{stride: stride, skip: skip}
--	for j := range result.full {
+ 	for j := range result.full {
 -		result.full[j] = table[(j+1)*stride-1]
 -		for c, b := range result.full[j] {
 -			result.low[j][c&15] |= b
 -		}
-+	for j := range result.low {
 +		i := (j+1)*stride - 1
-+		result.low[j] = low[i]
-+		result.high[j] = high[i]
++		result.full[j], result.low[j] = table[i], low[i]
  	}
  	// The walk visits the lower-priority arm first, so descending
  	// mask bits give the original leftmost-first branch order.
-@@ -146,6 +146,14 @@
- 	return &result
+@@ -147,24 +147,29 @@
  }
  
-+// candidates intersects the low and high nibbles independently. A fold
-+// cycle can mix nibbles from different bytes, so the caller must still
-+// verify every surviving path against the original rune instructions.
-+func (f *startFilter) candidates(a, b, c byte) byte {
-+	return f.low[0][a&15] & f.low[1][b&15] & f.low[2][c&15] &
-+		f.high[0][a>>4] & f.high[1][b>>4] & f.high[2][c>>4]
-+}
-+
  // nextStart rejects impossible three-byte prefixes without decoding runes.
- func nextStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int {
+-func nextStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int {
++func nextStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
  	if len(s)-pos >= 64 {
-@@ -153,7 +161,7 @@
+-		pos = vectorStart(s, pos, f)
++		var mask byte
++		pos, mask = vectorStart(s, pos, f)
++		if mask != 0 {
++			return pos, mask
++		}
  	}
  	for ; pos <= len(s)-3*f.stride; pos++ {
  		i := pos + f.stride - 1
 -		if f.full[0][s[i]]&f.full[1][s[i+f.stride]]&f.full[2][s[i+2*f.stride]] != 0 && utf8.RuneStart(s[pos]) {
-+		if f.candidates(s[i], s[i+f.stride], s[i+2*f.stride]) != 0 && utf8.RuneStart(s[pos]) {
- 			return pos
+-			return pos
++		mask := f.full[0][s[i]] & f.full[1][s[i+f.stride]] & f.full[2][s[i+2*f.stride]]
++		if mask != 0 && utf8.RuneStart(s[pos]) {
++			return pos, mask
  		}
  	}
-@@ -230,7 +238,7 @@
+-	return -1
++	return -1, 0
+ }
+ 
+ // earliestStart bounds the start of any branch whose first required
+ // literal occurs at or after the first hit. Count runes, not bytes,
+ // because a leading class may match a multibyte or malformed rune.
+ func earliestStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, int) {
+-	at := nextStart(s, pos, f)
++	at, _ := nextStart(s, pos, f)
+ 	if at < 0 {
+ 		return -1, 0
+ 	}
+@@ -225,12 +230,11 @@
+ // All successful paths have the same start. Longest chooses the furthest end.
+ func searchPaths[S string | []byte](s S, pos int, re *Regexp, f *startFilter) (int, int) {
+ 	for {
+-		pos = nextStart(s, pos, f)
++		var mask byte
++		pos, mask = nextStart(s, pos, f)
+ 		if pos < 0 {
  			return -1, 0
  		}
- 		k := pos + f.stride - 1
+-		k := pos + f.stride - 1
 -		mask := f.full[0][s[k]] & f.full[1][s[k+f.stride]] & f.full[2][s[k+2*f.stride]]
-+		mask := f.candidates(s[k], s[k+f.stride], s[k+2*f.stride])
  		end := -1
  	next:
  		for mask != 0 {
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -7,7 +7,7 @@
+ package regexp
+ 
+ // vectorStart leaves the entire input to the scalar search without SIMD support.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int { return pos }
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) { return pos, 0 }
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
 --- a/src/regexp/starts_simd.go
 +++ b/src/regexp/starts_simd.go
-@@ -11,17 +11,17 @@
- 	"unicode/utf8"
- )
+@@ -13,15 +13,15 @@
  
--// vectorStart filters several starts using only the low nibbles. The full
--// masks exclude false positives before the NFA resumes at a rune boundary.
-+// vectorStart filters several starts using only the low nibbles. The high
-+// nibbles can reject more candidates before rune verification.
- func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int {
+ // vectorStart filters several starts using only the low nibbles. The full
+ // masks exclude false positives before the NFA resumes at a rune boundary.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) int {
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
  	var zero simd.Uint8s
  	w := zero.Len()
 -	if simd.Emulated() || w > len(f.low[0]) {
+-		return pos
 +	if simd.Emulated() || w > 64 {
- 		return pos
++		return pos, 0
  	}
 -	a := simd.LoadUint8s(f.low[0][:])
 -	b := simd.LoadUint8s(f.low[1][:])
@@ -105,15 +123,23 @@
  	low := simd.BroadcastUint8s(15)
  	step := f.stride
  	var buf [68]byte
-@@ -39,7 +39,7 @@
+@@ -39,12 +39,13 @@
  		}
  		pos += hits.TrailingZeros()
  		i := pos + step - 1
 -		if f.full[0][s[i]]&f.full[1][s[i+step]]&f.full[2][s[i+2*step]] != 0 && utf8.RuneStart(s[pos]) {
-+		if f.candidates(s[i], s[i+step], s[i+2*step]) != 0 && utf8.RuneStart(s[pos]) {
- 			break
+-			break
++		mask := f.full[0][s[i]] & f.full[1][s[i+step]] & f.full[2][s[i+2*step]]
++		if mask != 0 && utf8.RuneStart(s[pos]) {
++			return pos, mask
  		}
  		pos++
+ 	}
+-	return pos
++	return pos, 0
+ }
+ 
+ // skipAtom uses the low nibble to select a column of the ASCII bitmap
 --- a/src/regexp/starts_test.go
 +++ b/src/regexp/starts_test.go
 @@ -64,3 +64,25 @@

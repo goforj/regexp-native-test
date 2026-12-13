@@ -1,7 +1,7 @@
-name: Measure regexp candidate mask storage
+name: Check exact regexp mask reuse
 on:
   push:
-    branches: [validate-masks]
+    branches: [validate-reuse]
 permissions:
   contents: read
 jobs:
