@@ -38,41 +38,28 @@ bootstrap() {
     git -C "$work/trial" apply --check "$in/interior.patch"
     git -C "$work/trial" apply "$in/interior.patch"
     git -C "$work/trial" diff --check
-    fetch "$work/doc" mariomka/regex-benchmark 6865dd9b1e7323084fc32d67dea2fafaac8a8b2f
-    export SOURCE="$work/stock" CORPUS="$work/doc/input-text.txt"
+    fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
+    export SOURCE="$work/stock"
+    export RUSTSRC="$work/rebar/benchmarks/haystacks/rust-src-tools-3b0d4813.txt" COVERED="$work/covered.txt"
+    (cd "$SOURCE/src/net/http" && GOROOT="$SOURCE" "$SOURCE/bin/go" tool cover -mode=set server.go) > "$work/full.txt"
+    tail -n +2 "$work/full.txt" > "$COVERED"
 }
-build() (
-    side="$1"
-    export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
-    cd "$in"
-    test "$(go env GOARCH)" = "$TARGET"
-    go version
-    go test -count=1 regexp/...
-    if [ "$side" = trial ]; then
-        cp oracle_test.go "$GOROOT/src/regexp/interior_oracle_test.go"
-        cp exhaustive_test.go "$GOROOT/src/regexp/interior_exhaustive_test.go"
-        go test -v -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle|SeparatorExhaustive)$' regexp
-        go vet regexp/...
-        go test -race -count=1 -run '^Test(InitialClass|ClassRun|ClassOracle)$' regexp
-        if [ "$TARGET:$SYSTEM" = amd64:linux ]; then
-            CGO_ENABLED=0 GOARCH=386 go test -count=1 regexp/...
-        fi
-    fi
-    go test -c -o "$work/$side.scan" scan_test.go
-    go test -c -o "$work/$side.std" regexp
-    "$work/$side.scan" -test.run=TestDigest -test.cpu=1 >"$out/$side.digest"
-    cmp "$out/$side.digest" expected.digest
-)
 bootstrap
-build stock
-build trial
 cd "$in"
+for side in stock trial; do
+    (
+        export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
+        go test -count=1 regexp/...
+        go test -c -o "$work/$side.outside" outside_test.go
+        "$work/$side.outside" -test.run=TestCheck > "$out/$side.digest"
+        cmp "$out/stock.digest" "$out/$side.digest"
+    )
+done
 export GOMAXPROCS=1
 for i in {1..10}; do
     if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
     for side in $order; do
-        "$work/$side.scan" -test.run='^$' -test.bench=. -test.benchtime=120ms >>"$out/$side.bench"
-        "$work/$side.std" -test.run='^$' -test.bench='^Benchmark(Literal|NotLiteral|MatchClass|FindString|FindAllNoMatches)$' -test.benchtime=120ms >>"$out/$side.std"
+        "$work/$side.outside" -test.run='^$' -test.bench=. -test.benchtime=180ms >>"$out/$side.bench"
     done
     echo "completed block $i"
 done
