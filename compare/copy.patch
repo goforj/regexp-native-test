@@ -1,0 +1,234 @@
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -11,9 +11,9 @@
+ 	"unicode/utf8"
+ )
+ 
+-// vectorStart filters several starts using only the low nibbles. The full
++// portableStart filters several starts using only the low nibbles. The full
+ // masks retain only the branches whose sampled bytes survive.
+-func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++func portableStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
+ 	var zero simd.Uint8s
+ 	w := zero.Len()
+ 	if simd.Emulated() || w > 64 {
+diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_simd_amd64.go
+@@ -0,0 +1,61 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable
++
++package regexp
++
++import (
++	"simd/archsimd"
++	"unicode/utf8"
++)
++
++// duplicateStartTable supplies the same 16 choices to both halves of a
++// 256-bit register. A lookup can then stay inside its 128-bit lane.
++func duplicateStartTable(table *[16]byte) archsimd.Uint8x32 {
++	var buf [32]byte
++	copy(buf[:16], table[:])
++	copy(buf[16:], table[:])
++	return archsimd.LoadUint8x32(buf[:])
++}
++
++// vectorStart uses lane-local shuffles because each index is a nibble.
++// The complete byte tables still decide which candidates can proceed.
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++	if !archsimd.X86.AVX2() {
++		return portableStart(s, pos, f)
++	}
++	a := duplicateStartTable(&f.low[0])
++	b := duplicateStartTable(&f.low[1])
++	c := duplicateStartTable(&f.low[2])
++	low := archsimd.BroadcastUint8x32(15)
++	step := f.stride
++	for pos <= len(s)-32-5 {
++		i := pos + step - 1
++		x := archsimd.LoadUint8x32([]byte(s[i : i+32]))
++		i += step
++		y := archsimd.LoadUint8x32([]byte(s[i : i+32]))
++		i += step
++		z := archsimd.LoadUint8x32([]byte(s[i : i+32]))
++		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8())
++		second := b.LookupModOrZeroGrouped(y.And(low).BitsToInt8())
++		third := c.LookupModOrZeroGrouped(z.And(low).BitsToInt8())
++		hits := first.And(second).And(third)
++		if !hits.IsZero() {
++			var mask [32]byte
++			hits.Store(mask[:])
++			for k, bits := range mask {
++				if bits == 0 || !utf8.RuneStart(s[pos+k]) {
++					continue
++				}
++				at := pos + k + step - 1
++				if m := f.full[0][s[at]] & f.full[1][s[at+step]] & f.full[2][s[at+2*step]]; m != 0 {
++					return pos + k, m
++				}
++			}
++		}
++		pos += 32
++	}
++	return pos, 0
++}
+diff --git a/src/regexp/starts_simd_arm64.go b/src/regexp/starts_simd_arm64.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_simd_arm64.go
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable
++
++package regexp
++
++import (
++	"simd"
++	"unicode/utf8"
++)
++
++// vectorStart filters several starts using only the low nibbles. The full
++// masks retain only the branches whose sampled bytes survive.
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++	var zero simd.Uint8s
++	w := zero.Len()
++	if simd.Emulated() || w > 64 {
++		return pos, 0
++	}
++	a, _ := simd.LoadUint8sPart(f.low[0][:])
++	b, _ := simd.LoadUint8sPart(f.low[1][:])
++	c, _ := simd.LoadUint8sPart(f.low[2][:])
++	low := simd.BroadcastUint8s(15)
++	step := f.stride
++	// Each copy covers exactly one vector, so even unaligned windows
++	// need no load across the boundary between two stack stores.
++	var buf [64]byte
++	for pos <= len(s)-w-5 {
++		start := pos + step - 1
++		copy(buf[:w], s[start:start+w])
++		x := simd.LoadUint8s(buf[:])
++		start += step
++		copy(buf[:w], s[start:start+w])
++		y := simd.LoadUint8s(buf[:])
++		start += step
++		copy(buf[:w], s[start:start+w])
++		z := simd.LoadUint8s(buf[:])
++		bits := a.LookupOrZero(x.And(low)).And(b.LookupOrZero(y.And(low))).And(c.LookupOrZero(z.And(low)))
++		hits := bits.NotEqual(zero)
++		if !hits.Any() {
++			pos += w
++			continue
++		}
++		pos += hits.TrailingZeros()
++		i := pos + step - 1
++		mask := f.full[0][s[i]] & f.full[1][s[i+step]] & f.full[2][s[i+2*step]]
++		if mask != 0 && utf8.RuneStart(s[pos]) {
++			return pos, mask
++		}
++		pos++
++	}
++	return pos, 0
++}
+diff --git a/src/regexp/starts_simd_generic.go b/src/regexp/starts_simd_generic.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/starts_simd_generic.go
+@@ -0,0 +1,12 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !amd64 && !arm64
++
++package regexp
++
++// vectorStart keeps the portable version on other targets.
++func vectorStart[S ~string | ~[]byte](s S, pos int, f *startFilter) (int, byte) {
++	return portableStart(s, pos, f)
++}
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/vector_test.go
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"math/rand/v2"
++	"strings"
++	"testing"
++	"unicode/utf8"
++)
++
++// TestVectorStarts compares each possible starting offset with the full
++// byte tables so a lost lane cannot be hidden by a later match.
++func TestVectorStarts(t *testing.T) {
++	rng := rand.New(rand.NewPCG(307, 750))
++	for _, tc := range []struct {
++		expr string
++		hits []string
++	}{
++		{`abc|xyz|pqr`, []string{"abc", "xyz"}},
++		{`(?i:kss|xyz)`, []string{"Kſs", "ksſ", "KSS", "xyz"}},
++		{`夏洛克|约翰华生`, []string{"夏洛克", "约翰华生"}},
++		{`(?i:Шерлок|парк)`, []string{"ПАРК", "шерлок"}},
++		{`😀𐐀x|🙂abc`, []string{"😀𐐀x", "🙂abc"}},
++	} {
++		re := MustCompile(tc.expr)
++		filter := compileStarts(re.prog)
++		if filter == nil {
++			t.Fatalf("missing start filter for %q", tc.expr)
++		}
++		check := func(s string, pos int) {
++			want, mask := -1, byte(0)
++			d := filter.stride
++			for k := pos; k <= len(s)-3*d; k++ {
++				m := filter.full[0][s[k+d-1]] & filter.full[1][s[k+2*d-1]] & filter.full[2][s[k+3*d-1]]
++				if m != 0 && utf8.RuneStart(s[k]) {
++					want, mask = k, m
++					break
++				}
++			}
++			got, bits := nextStart(s, pos, filter)
++			at, b := nextStart([]byte(s), pos, filter)
++			if got != want || at != want || bits != mask || b != mask {
++				t.Fatalf("%q at %d in %q: string=(%d,%x) bytes=(%d,%x) want=(%d,%x)", tc.expr, pos, s, got, bits, at, b, want, mask)
++			}
++		}
++		for _, hit := range tc.hits {
++			for n := 0; n <= 160; n++ {
++				for _, pad := range []string{"!", "\x80", "qrs", "\xff\xc2"} {
++					s := strings.Repeat(pad, n) + hit + strings.Repeat("!", 80)
++					check(s, 0)
++					check(s[:len(s)-80], 0)
++					check(s[:len(s)-81], 0)
++					check(s, min(len(s), n%17))
++				}
++			}
++		}
++		for range 2000 {
++			buf := make([]byte, rng.IntN(257))
++			for i := range buf {
++				buf[i] = byte(rng.Uint32())
++			}
++			if len(buf) > 0 {
++				copy(buf[rng.IntN(len(buf)):], tc.hits[rng.IntN(len(tc.hits))])
++			}
++			check(string(buf), rng.IntN(len(buf)+1))
++		}
++	}
++}

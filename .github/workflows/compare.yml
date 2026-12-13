@@ -1,7 +1,7 @@
-name: Compare vector start filters on native Linux runners
+name: Test lane-local vector filters on native Linux runners
 on:
   push:
-    branches: [validate-vector-start]
+    branches: [validate-vector-lanes]
 permissions:
   contents: read
 jobs:

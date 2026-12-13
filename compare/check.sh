@@ -20,8 +20,8 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/rune.patch"
     case "$2" in
         trial) ;;
-        probe) git -C "$1" apply --whitespace=error "$in/split.patch" ;;
-        shuffle) git -C "$1" apply --whitespace=error "$in/shuffle.patch" ;;
+        probe) git -C "$1" apply --whitespace=error "$in/lanes.patch" ;;
+        shuffle) git -C "$1" apply --whitespace=error "$in/copy.patch" ;;
         *) exit 1 ;;
     esac
 }
@@ -45,7 +45,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,split,shuffle}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,lanes,copy}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     if test "$SUITE" = panel; then
@@ -93,13 +93,17 @@ for side in stock trial probe shuffle; do
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
         "$GOROOT/bin/go" test -race -count=1 regexp/...
+        if test "$TARGET" = amd64; then
+            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(VectorStarts|StartFilter|StartNibbleCollisions)$' regexp
+        fi
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
         "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(VectorStarts|StartFilter|StartNibbleCollisions)$' regexp
     fi
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
-    "$GOROOT/bin/go" build -o "$work/$side.bool" vector.go
+    "$GOROOT/bin/go" build -gcflags=regexp=-m=2 -o "$work/$side.bool" vector.go 2>"$work/$side.log" || { tail -60 "$work/$side.log"; exit 1; }
+    grep -E 'starts_simd_(amd64|arm64).go:' "$work/$side.log" > "$out/$side.compiler" || true
     if test "$side" != stock; then
         "$GOROOT/bin/go" tool objdump -s 'regexp.vectorStart' "$work/$side.bool" > "$out/$side.asm"
     fi
