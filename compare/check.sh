@@ -43,7 +43,11 @@ bootstrap() {
     git -C "$GOROOT" apply --whitespace=error "$in/backtrack.patch"
     "$GOROOT/bin/go" test -v -count=1 -run '^TestBacktrack(Execution|Limit)$' regexp
     "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^(TestBacktrack(Execution|Limit)|FuzzBacktrackPair)$' regexp
-    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzBacktrackPair$' -fuzztime=75s regexp
+    (
+        cd "$GOROOT/src/regexp"
+        test "$("$GOROOT/bin/go" env GOMOD)" = "$GOROOT/src/go.mod"
+        "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzBacktrackPair$' -fuzztime=75s .
+    )
     "$GOROOT/bin/go" build -gcflags=regexp=-m=2 -o "$work/boolean" boolean.go 2>"$work/compile.txt"
     grep 'backtrack.go:' "$work/compile.txt" > "$out/compile.txt"
     grep -e 'backtrackInput.*escape' -e 'can inline.*backtrack' "$out/compile.txt" || true
