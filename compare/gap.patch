@@ -1,0 +1,53 @@
+diff --git a/src/regexp/word.go b/src/regexp/word.go
+--- a/src/regexp/word.go
++++ b/src/regexp/word.go
+@@ -81,7 +81,9 @@
+ func searchWord[S string | []byte](s S, pos int, p *wordSearch) (int, int) {
+ 	for pos < len(s) {
+ 		if p.flags[s[pos]]&wordStart == 0 {
+-			if len(s)-pos >= 64 {
++			// A single separator does not justify setting up a vector search.
++			pos++
++			if len(s)-pos >= 64 && p.flags[s[pos]]&wordStart == 0 {
+ 				pos = skipAtom(s, pos, &p.first, false)
+ 			}
+ 			for pos < len(s) && p.flags[s[pos]]&wordStart == 0 {
+diff --git a/src/regexp/word_min_test.go b/src/regexp/word_min_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/word_min_test.go
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestWordMinimum exercises failed interior bytes that can start another
++// word, invalid encodings, and searches that resume inside a valid word.
++func TestWordMinimum(t *testing.T) {
++	for _, expr := range []string{`\b\w{12,}\b`, `\b\w{1,5}\b`, `\b([a-z]{3,})\b`, `\b[A-Z][a-z]{2,6}?\b`, `\b[a-z][0-9]{2,}\b`, `\b[a-z][0-9]{0}\b`, `\b[0-9]{2,4}\b`, `\b[A-Z_][A-Z0-9_]*\b`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*wordSearch); !ok {
++			t.Fatalf("no word search for %q", expr)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, s := range []string{"", "a", "B Foo BadZ Foo.Abcdefgh Bla", "a b12 a0b12 c3456 z01 2a33", "abcdef abc é界\xff\x80abc\xfe0123 01234", "_A1.B_1 0Abc abXYZ _ 23.55", "one twelve_bytes more twelve_bytesx", strings.Repeat("!", 64) + "abcdefghijkl" + strings.Repeat("-", 66) + "abc", strings.Repeat("a", 130) + " a1.a22 x0_ Abc"} {
++			raw := []byte(s)
++			for pos := 0; pos <= len(s); pos++ {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, 2, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, 2, nil), want) {
++					t.Fatalf("%q in %q at %d, want %v", expr, s, pos, want)
++				}
++			}
++			checkSearch(t, re, s)
++		}
++	}
++}

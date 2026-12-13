@@ -1,7 +1,7 @@
-name: Compare Unicode range skipping on native Linux runners
+name: Compare minimum word lengths on native Linux runners
 on:
   push:
-    branches: [validate-class-ranges]
+    branches: [validate-word-min]
 permissions:
   contents: read
 jobs:

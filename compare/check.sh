@@ -23,10 +23,10 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/runs.patch"
     git -C "$1" apply --whitespace=error "$in/follow.patch"
     if test "$2" != single; then
-        git -C "$1" apply --whitespace=error "$in/delay.patch"
+        git -C "$1" apply --whitespace=error "$in/gap.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/gap-range.patch"
+        git -C "$1" apply --whitespace=error "$in/minimum.patch"
     fi
 }
 bootstrap() {
@@ -49,7 +49,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,gap-range}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,gap,minimum}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in single trial probe; do
@@ -63,30 +63,32 @@ for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
     if test "$side" = trial || test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|ClassLeads|ClassGaps|ClassRangeGaps|StartNibbleCollisions)$' regexp
+        "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|WholeWord|WordMinimum|StartNibbleCollisions)$' regexp
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
         "$GOROOT/bin/go" test -race -count=1 regexp/...
-        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|ClassLeads|ClassGaps|ClassRangeGaps|StartNibbleCollisions)$' regexp
+        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|WholeWord|WordMinimum|StartNibbleCollisions)$' regexp
     fi
     if test "$side" = probe; then
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
         if test "$TARGET" = amd64; then
-            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|ClassLeads|ClassGaps|ClassRangeGaps|Vector|Start)' regexp
+            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|WholeWord|WordMinimum|Vector|Start)' regexp
         fi
     fi
-    "$GOROOT/bin/go" test -c -o "$work/$side.cost" prefix_cost_test.go
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
-    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt lists.txt ordered.txt folded.txt leads.txt > "$out/$side.cross"
+    "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt lists.txt ordered.txt folded.txt leads.txt word-min.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
 done
-(
-    export GOROOT="$work/probe"
-    cp lead_fuzz_test.go "$GOROOT/src/regexp/"
-    cd "$GOROOT/src/regexp"
-    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzClassLeads$' -fuzztime=60s .
-)
+for side in trial probe; do
+    (
+        export GOROOT="$work/$side"
+        cp word_fuzz_test.go "$GOROOT/src/regexp/"
+        cd "$GOROOT/src/regexp"
+        "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzWordMinimum$' -fuzztime=60s .
+    )
+done
+fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
 mkdir -p "$work/rust/src"
 cp Cargo.lock "$work/rust/"
 cp scan.rs "$work/rust/src/main.rs"
@@ -102,10 +104,4 @@ rustc -vV
 cargo build --release --locked --manifest-path "$work/rust/Cargo.toml"
 cp "$work/rust/target/release/benchmark" "$work/rust.warm"
 export GOMAXPROCS=1
-python3 lead_cases.py "$work" "$out"
-
-for order in "stock single probe trial" "single trial stock probe" "trial probe single stock" "probe stock trial single"; do
-    for side in $order; do
-        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >> "$out/$side.cost"
-    done
-done
+python3 word_cases.py "$work" "$out"
