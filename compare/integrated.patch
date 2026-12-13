@@ -641,7 +641,7 @@ diff --git a/src/regexp/exact_test.go b/src/regexp/exact_test.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/exact_test.go
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,164 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -781,6 +781,26 @@ new file mode 100644
 +				want := strings.Index(s, lit)
 +				if indexLiteral(s, lit) != want || indexLiteral([]byte(s), lit) != want {
 +					t.Fatalf("missed %q at %d", lit, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralProbeShift checks mismatches after the leading byte, including
++// offsets inside a multibyte rune and a different byte near the end.
++func TestLiteralProbeShift(t *testing.T) {
++	for _, lit := range []string{"abc", "aba", "aaaaaaaaaaaa", "aabbccddeeff", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "Шерлок Холмс", "夏洛克·福尔摩斯", "a\xffz"} {
++		for i := 1; i < len(lit); i++ {
++			miss := []byte(lit)
++			miss[i] ^= 1
++			for _, gap := range []int{0, 1, 127, 128, 129, 2047, 2048} {
++				for _, end := range []string{"", lit, lit[1:]} {
++					s := strings.Repeat(string(miss), 4) + strings.Repeat("!", gap) + strings.Repeat(string(miss), 97) + end
++					want := strings.Index(s, lit)
++					if indexLiteral(s, lit) != want || indexLiteral([]byte(s), lit) != want {
++						t.Fatalf("literal %q mismatch at %d gap %d, want %d", lit, i, gap, want)
++					}
 +				}
 +			}
 +		}
@@ -968,7 +988,7 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
  }
  
  // clear frees all threads on the thread queue.
-@@ -524,14 +655,129 @@
+@@ -524,14 +655,145 @@
  		dstCap = arrayNoInts[:0:0]
  	}
  
@@ -1032,6 +1052,24 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
 +			} else {
 +				start, end = searchAtom(p, s, pos, ncap == 0)
 +			}
++		case *lineSearch:
++			if b != nil {
++				start, end = searchLine(b, pos, p)
++			} else {
++				start, end = searchLine(s, pos, p)
++			}
++		case *wordSearch:
++			if b != nil {
++				start, end = searchWord(b, pos, p)
++			} else {
++				start, end = searchWord(s, pos, p)
++			}
++		case *groupSearch:
++			if b != nil {
++				start, end = searchGroups(b, pos, p)
++			} else {
++				start, end = searchGroups(s, pos, p)
++			}
 +		case *runSearch:
 +			if re.longest {
 +				goto General
@@ -1045,9 +1083,7 @@ diff --git a/src/regexp/exec.go b/src/regexp/exec.go
 +			if !re.prefixComplete {
 +				goto General
 +			}
-+			// Longer needles may use slower scalar comparisons in
-+			// the native search. Keep their usual cutover policy.
-+			if len(re.prefix) >= 2 && len(re.prefix) <= 11 && len(s)+len(b)-pos >= 128 {
++			if len(re.prefix) >= 2 && len(s)+len(b)-pos >= 128 && (len(re.prefix) <= 11 || probeLong(re.prefix)) {
 +				if b != nil {
 +					start = indexLiteral(b[pos:], re.prefix)
 +				} else {
@@ -1169,6 +1205,206 @@ new file mode 100644
 +	for _, p := range []string{`.*(abc|xyz)`, `.{0,65}(abc|xyz)`, `.abc|.xy`, `.abc|.\w*`, `..a.c`, `(?:abc|xyz)?`} {
 +		if _, ok := MustCompile(p).plan.(*startFilter); ok {
 +			t.Fatalf("unexpected plan for %q", p)
++		}
++	}
++}
+diff --git a/src/regexp/groups.go b/src/regexp/groups.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/groups.go
+@@ -0,0 +1,116 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// groupSearch describes a repeated sequence of disjoint ASCII classes.
++// Only its first class can begin a group and it consumes exactly one byte.
++type groupSearch struct {
++	flags                byteFlags
++	first                [16]byte
++	last, many, optional byte
++	min, max             int
++}
++
++// compileGroups requires a unique parse for each group. Greedy repetition
++// then accepts the longest sequence of whole groups at the earliest start.
++func compileGroups(x *syntax.Regexp) *groupSearch {
++	if x.Op != syntax.OpRepeat || x.Min < 1 || x.Flags&syntax.NonGreedy != 0 {
++		return nil
++	}
++	body := x.Sub[0]
++	if body.Op == syntax.OpCapture {
++		body = body.Sub[0]
++	}
++	if body.Op != syntax.OpConcat || len(body.Sub) < 2 || len(body.Sub) > 8 {
++		return nil
++	}
++	var p groupSearch
++	p.min, p.max = x.Min, x.Max
++	for j, part := range body.Sub {
++		bit := byte(1 << j)
++		if j > 0 && (part.Op == syntax.OpStar || part.Op == syntax.OpPlus) {
++			if part.Flags&syntax.NonGreedy != 0 {
++				return nil
++			}
++			p.many |= bit
++			if part.Op == syntax.OpStar {
++				p.optional |= bit
++			}
++			part = part.Sub[0]
++		}
++		switch part.Op {
++		case syntax.OpLiteral:
++			if len(part.Rune) != 1 || part.Rune[0] >= utf8.RuneSelf || part.Flags&syntax.FoldCase != 0 {
++				return nil
++			}
++			p.flags[part.Rune[0]] |= bit
++		case syntax.OpCharClass:
++			if !p.flags.addRanges(part.Rune, bit) || p.flags[utf8.RuneSelf] != 0 {
++				return nil
++			}
++		default:
++			return nil
++		}
++		p.last = bit
++	}
++	for b, mask := range p.flags[:utf8.RuneSelf] {
++		if mask&(mask-1) != 0 {
++			return nil
++		}
++		if mask == 1 {
++			p.first[b&15] |= 1 << (b >> 4)
++		}
++	}
++	return &p
++}
++
++// searchGroups never revisits a failed prefix. A later group in that
++// prefix would reach the same failure with fewer complete groups.
++func searchGroups[S string | []byte](s S, pos int, p *groupSearch) (int, int) {
++	for len(s)-pos >= p.min {
++		if p.flags[s[pos]] != 1 {
++			if len(s)-pos >= 64 {
++				pos = skipAtom(s, pos, &p.first, false)
++			}
++			for pos < len(s) && p.flags[s[pos]] != 1 {
++				pos++
++			}
++		}
++		start, end, count := pos, pos, 0
++	nextGroup:
++		for pos < len(s) && p.flags[s[pos]] == 1 {
++			pos++
++			for bit := byte(2); ; bit <<= 1 {
++				if pos < len(s) && p.flags[s[pos]] == bit {
++					pos++
++					if p.many&bit != 0 {
++						for pos < len(s) && p.flags[s[pos]] == bit {
++							pos++
++						}
++					}
++				} else if p.optional&bit == 0 {
++					break nextGroup
++				}
++				if bit == p.last {
++					break
++				}
++			}
++			end = pos
++			count++
++			if count == p.max {
++				break
++			}
++		}
++		if count >= p.min {
++			return start, end
++		}
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/groups_test.go b/src/regexp/groups_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/groups_test.go
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestGroupSearch checks incomplete groups, exact limits, captures, and
++// invalid UTF-8 on both sides of the vector search threshold.
++func TestGroupSearch(t *testing.T) {
++	for _, expr := range []string{
++		`(?:[A-Z][a-z]+\s*){2,4}`,
++		`([A-Z][a-z]+\s*){2,}`,
++		`(?:[A-Z]a*b+){1,3}`,
++		`(?:Aa*b+){1,3}`,
++		`(?:[A-Z][a-b]){2}`,
++		`(?:[A-Z]a*b*c*d*e*f*g*){2,5}`,
++		`(?:[A-Z]\x00+){2,5}`,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*groupSearch); !ok {
++			t.Fatalf("no group search for %q", expr)
++		}
++		for _, pad := range []int{0, 15, 31, 63, 64, 65, 256} {
++			for _, text := range []string{"", "Aaa Bbb C", "AaBbbbAAaBa", "AbAbAbAbAbAbAb", "AAAaBbC", "AabcdefgBA", "Z\x00B\x00\x00C", "Aba界Ab\xffAbAb", "AaBb    Cccc Dddd Ea Fbb Gbb", "AbbAbbAa", "AAaabAb"} {
++				checkSearch(t, re, strings.Repeat("!", pad)+text)
++			}
++		}
++	}
++}
++
++// TestGroupStarts enumerates possible restart positions in a failed group.
++func TestGroupStarts(t *testing.T) {
++	for _, expr := range []string{`(?:[AB]a*b+){2,3}`, `(?:[AB]a+b*){1,}`, `(?:[AB]a*b*){2,}`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*groupSearch); !ok {
++			t.Fatalf("no group search for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for v := range 1 << 14 {
++			var buf [7]byte
++			for i := range buf {
++				buf[i] = "Aab!"[(v>>(2*i))&3]
++			}
++			s := string(buf[:])
++			want := ref.FindAllStringIndex(s, -1)
++			if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex(buf[:], -1), want) {
++				t.Fatalf("%q on %q: want %v", expr, s, want)
++			}
++		}
++	}
++}
++
++// TestGroupFallback protects ambiguous, nullable and non-ASCII repetitions.
++func TestGroupFallback(t *testing.T) {
++	for _, expr := range []string{
++		`(?:[AB]a+){0,3}`, `(?:[AB]a+){2,3}?`, `(?:[AB]a+?){2,3}`,
++		`(?:[AB]+a+){2,3}`, `(?:[AB][aA]+){2,3}`, `(?:[AB]a*a+){2,3}`,
++		`(?:[AB][a界]+){2,3}`, `(?:[AB][^x]+){2,3}`, `(?:[AB]界+){2,3}`,
++		`(?:[AB](?i:a)+){2,3}`, `(?:[AB]ab){2,3}`, `(?:[AB].+){2,3}`,
++		`(?:[AB]a*b*c*d*e*f*g*h*){2,3}`, `[AB]{2,3}`,
++	} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*groupSearch); ok {
++			t.Errorf("unexpected group search for %q", expr)
 +		}
 +	}
 +}
@@ -1342,11 +1578,219 @@ new file mode 100644
 +	}
 +	return pos, pos
 +}
+diff --git a/src/regexp/line.go b/src/regexp/line.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/line.go
+@@ -0,0 +1,158 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"bytes"
++	"regexp/syntax"
++	"slices"
++	"strings"
++	"unicode/utf8"
++)
++
++// lineSearch describes a greedy wildcard confined to one line. A leading
++// line anchor may be followed by indentation before the literal prefix.
++type lineSearch struct {
++	prefix, suffix string
++	anchored       bool
++	indent         [utf8.RuneSelf]bool
++}
++
++// lineLiteral limits byte searches to exact literals that cannot span lines.
++// The length bound keeps even a verification at every byte linear.
++func lineLiteral(x *syntax.Regexp) string {
++	if x.Op != syntax.OpLiteral || x.Flags&syntax.FoldCase != 0 || len(x.Rune) > 32 {
++		return ""
++	}
++	for _, c := range x.Rune {
++		if c >= utf8.RuneSelf || c == '\n' {
++			return ""
++		}
++	}
++	return string(x.Rune)
++}
++
++// lineWildcard accepts both dot and the explicit complement of newline.
++// The parser can leave a repeated character class in its original form.
++func lineWildcard(x *syntax.Regexp) bool {
++	if x.Op != syntax.OpStar || x.Flags&syntax.NonGreedy != 0 {
++		return false
++	}
++	body := x.Sub[0]
++	return body.Op == syntax.OpAnyCharNotNL ||
++		body.Op == syntax.OpCharClass && slices.Equal(body.Rune, []rune{0, '\n' - 1, '\n' + 1, utf8.MaxRune})
++}
++
++// compileLine requires the prefix to start outside the indentation class.
++// This makes the end of the indentation unambiguous even on a failed match.
++func compileLine(x *syntax.Regexp) *lineSearch {
++	if x.Op != syntax.OpConcat || len(x.Sub) < 2 || len(x.Sub) > 5 {
++		return nil
++	}
++	sub := x.Sub
++	anchored := sub[0].Op == syntax.OpBeginLine
++	var indent *syntax.Regexp
++	if anchored {
++		sub = sub[1:]
++		if sub[0].Op == syntax.OpStar {
++			indent = sub[0].Sub[0]
++			sub = sub[1:]
++		}
++	}
++	if len(sub) < 2 || len(sub) > 3 || !lineWildcard(sub[1]) {
++		return nil
++	}
++	var p lineSearch
++	p.anchored = anchored
++	p.prefix = lineLiteral(sub[0])
++	if p.prefix == "" {
++		return nil
++	}
++	if len(sub) == 3 {
++		p.suffix = lineLiteral(sub[2])
++		if p.suffix == "" {
++			return nil
++		}
++	}
++	if indent != nil {
++		switch indent.Op {
++		case syntax.OpCharClass:
++			for i := 0; i < len(indent.Rune); i += 2 {
++				lo, hi := indent.Rune[i], indent.Rune[i+1]
++				if hi >= utf8.RuneSelf {
++					return nil
++				}
++				for c := lo; c <= hi; c++ {
++					p.indent[c] = true
++				}
++			}
++		case syntax.OpLiteral:
++			if len(indent.Rune) != 1 || indent.Rune[0] >= utf8.RuneSelf || indent.Flags&syntax.FoldCase != 0 {
++				return nil
++			}
++			p.indent[indent.Rune[0]] = true
++		default:
++			return nil
++		}
++		if p.indent['\n'] || p.indent[p.prefix[0]] {
++			return nil
++		}
++	}
++	return &p
++}
++
++// searchLine finds the first eligible prefix and the last suffix on its
++// line. If no suffix follows this prefix, none can follow a later one on
++// the same line. A successful search leaves no further complete suffix.
++func searchLine[S string | []byte](s S, pos int, p *lineSearch) (int, int) {
++	for pos < len(s) {
++		i := indexLiteral(s[pos:], p.prefix)
++		if i < 0 {
++			break
++		}
++		start := pos + i
++		body := start + len(p.prefix)
++		if p.anchored {
++			for start > pos && s[start-1] < utf8.RuneSelf && p.indent[s[start-1]] {
++				start--
++			}
++			if start > 0 && s[start-1] != '\n' {
++				// An overlapping prefix would have this prefix in its
++				// indentation, and no newline can occur within it.
++				pos = body
++				continue
++			}
++		}
++		var n int
++		switch v := any(s[body:]).(type) {
++		case string:
++			n = strings.IndexByte(v, '\n')
++		case []byte:
++			n = bytes.IndexByte(v, '\n')
++		}
++		end := len(s)
++		if n >= 0 {
++			end = body + n
++		}
++		if p.suffix == "" {
++			return start, end
++		}
++		var last int
++		switch v := any(s[body:end]).(type) {
++		case string:
++			last = strings.LastIndex(v, p.suffix)
++		case []byte:
++			last = bytes.LastIndex(v, []byte(p.suffix))
++		}
++		if last >= 0 {
++			return start, body + last + len(p.suffix)
++		}
++		if end == len(s) {
++			break
++		}
++		pos = end + 1
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/line_test.go b/src/regexp/line_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/line_test.go
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestLineSearch checks both ends of each match when prefixes overlap,
++// a previous line fails, or the search resumes inside the indentation.
++func TestLineSearch(t *testing.T) {
++	for _, expr := range []string{`(?m)^[ \t]*//[^\n]*`, `(?m)^ *#.*`, `(?m)^abc.*abc`, `(?m)^[ab]*xy.*z`, `ab.*ab`, `aaa.*aa`, `if .* != nil \{`, `a.*`, `x.*x`, `(?m)^\x00.*!`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*lineSearch); !ok {
++			t.Errorf("no line search for %q", expr)
++			continue
++		}
++		ref := *re
++		ref.plan = nil
++		for _, s := range []string{"", "a\n#\n #!\r\n\t#\nxyz", "not //x\n\t //\xff🙂\r\n  /// a\n //", "aaaaa\nabcabcabc\nabc\nabcabc", "if a != nil { if b != nil {\nif \n != nil {", "\x00x!y!\nxxy\nab\nababab\nabaaxyxzz", "界a\x80a\xffa\n\n\t// final", strings.Repeat(" ", 129) + "// x\n" + strings.Repeat("if ", 48) + "\n#"} {
++			raw := []byte(s)
++			for pos := 0; pos <= len(s); pos++ {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, 2, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, 2, nil), want) {
++					t.Fatalf("%q in %q at %d, want %v", expr, s, pos, want)
++				}
++			}
++			checkSearch(t, re, s)
++		}
++	}
++	for _, expr := range []string{`ab[^\r\n]*cd`, `ab[^x]*cd`, `ab[^\n]*?cd`, `ab.*?cd`, `(?s)ab.*cd`, `(?i)ab.*cd`, `a.*(?i:b)`, `a.*\nb`, `a\n.*b`, `a.*界`, `(?m)^\s*//.*`, `(?m)^[ab]*abc.*`, `(?m)^[a界]*//.*`, `(?m)^界*//.*`, `(?m)^(?:ab)*//.*`, `(?m)^(x)*//.*`, `(ab).*cd`, `ab.*(cd)`, `ab.*cd.*ef`, `a.*$`, strings.Repeat("a", 33) + ".*b"} {
++		if _, ok := MustCompile(expr).plan.(*lineSearch); ok {
++			t.Errorf("unexpected line search for %q", expr)
++		}
++	}
++}
 diff --git a/src/regexp/literal.go b/src/regexp/literal.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/literal.go
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,129 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -1357,12 +1801,16 @@ new file mode 100644
 +	"bytes"
 +	"internal/bytealg"
 +	"strings"
++	"unicode/utf8"
 +)
 +
 +// indexLiteral switches to the native substring search on frequent false
 +// starts. Probe again after each block so that a dense prefix cannot force
 +// the slower scan over a long suffix with no occurrences of the first byte.
 +func indexLiteral[S string | []byte](s S, lit string) int {
++	if len(lit) > 11 && len(s) >= 128 && probeLong(lit) {
++		return indexLongLiteral(s, lit)
++	}
 +	if len(lit) < 2 || len(lit) > bytealg.MaxLen || len(s) < 128 {
 +		switch v := any(s).(type) {
 +		case string:
@@ -1414,11 +1862,170 @@ new file mode 100644
 +	}
 +	return -1
 +}
++
++// probeLong limits the alternate byte search to a shared UTF-8
++// lead byte or a repeated first byte that differs from the last.
++func probeLong(lit string) bool {
++	return len(lit) > 11 && len(lit) <= 32 && (lit[0] >= utf8.RuneSelf || lit[0] == lit[1] && lit[0] != lit[len(lit)-1])
++}
++
++// indexLongLiteral checks a continuation byte or the last byte of
++// the literal. Frequent misses return to the standard substring search.
++func indexLongLiteral[S string | []byte](s S, lit string) int {
++	pos, offset := 0, 0
++	end := len(s) - len(lit) + 1
++	misses := 0
++	for pos < end {
++		var n int
++		switch v := any(s).(type) {
++		case string:
++			n = strings.IndexByte(v[pos+offset:end+offset], lit[offset])
++		case []byte:
++			n = bytes.IndexByte(v[pos+offset:end+offset], lit[offset])
++		}
++		if n < 0 {
++			return -1
++		}
++		pos += n
++		if string(s[pos:pos+len(lit)]) == lit {
++			return pos
++		}
++		pos++
++		if offset == 0 {
++			// The lead byte may itself be rare on this input.
++			offset = len(lit) - 1
++			if lit[0] >= utf8.RuneSelf {
++				offset = 1
++			}
++			continue
++		}
++		if n >= 128 {
++			misses = 0
++		} else {
++			misses++
++			if misses == 2 {
++				break
++			}
++		}
++	}
++	var n int
++	switch v := any(s).(type) {
++	case string:
++		n = strings.Index(v[pos:], lit)
++	case []byte:
++		n = bytes.Index(v[pos:], []byte(lit))
++	}
++	if n < 0 {
++		return -1
++	}
++	return pos + n
++}
+diff --git a/src/regexp/padding_test.go b/src/regexp/padding_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/padding_test.go
+@@ -0,0 +1,96 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestIteratorPadding checks captures that disappear from the compiled
++// program, including the case where only the whole match remains.
++func TestIteratorPadding(t *testing.T) {
++	const text = "a界a"
++	for _, tc := range []struct {
++		expr string
++		want [][]int
++	}{
++		{`a`, [][]int{{0, 1}, {4, 5}}},
++		{`a(b){0}`, [][]int{{0, 1, -1, -1}, {4, 5, -1, -1}}},
++		{`(a)(b){0}`, [][]int{{0, 1, 0, 1, -1, -1}, {4, 5, 4, 5, -1, -1}}},
++		{`(b){0}`, [][]int{{0, 0, -1, -1}, {1, 1, -1, -1}, {4, 4, -1, -1}, {5, 5, -1, -1}}},
++	} {
++		re := MustCompile(tc.expr)
++		raw := []byte(text)
++		for _, got := range [][][]int{slices.Collect(re.AllStringSubmatchIndex(text)), slices.Collect(re.AllSubmatchIndex(raw))} {
++			if !reflect.DeepEqual(got, tc.want) {
++				t.Fatalf("%q: got %v, want %v", tc.expr, got, tc.want)
++			}
++		}
++		for _, got := range [][][]int{slices.Collect(re.AllStringIndex(text)), slices.Collect(re.AllIndex(raw))} {
++			if len(got) != len(tc.want) {
++				t.Fatalf("%q: got %d matches, want %d", tc.expr, len(got), len(tc.want))
++			}
++			for i, m := range got {
++				if !slices.Equal(m, tc.want[i][:2]) {
++					t.Fatalf("%q: got %v, want %v", tc.expr, m, tc.want[i][:2])
++				}
++			}
++		}
++		words := re.FindAllStringSubmatch(text, -1)
++		bytes := re.FindAllSubmatch(raw, -1)
++		for i, m := range tc.want {
++			if len(words[i]) != len(m)/2 || len(bytes[i]) != len(m)/2 {
++				t.Fatalf("%q: missing submatch in %v or %v", tc.expr, words[i], bytes[i])
++			}
++			for j := range words[i] {
++				lo, hi := m[2*j], m[2*j+1]
++				if lo < 0 {
++					if words[i][j] != "" || bytes[i][j] != nil {
++						t.Fatalf("%q: capture %d should be absent", tc.expr, j)
++					}
++				} else if words[i][j] != text[lo:hi] || string(bytes[i][j]) != text[lo:hi] {
++					t.Fatalf("%q: capture %d should be %q", tc.expr, j, text[lo:hi])
++				}
++			}
++		}
++	}
++}
++
++// BenchmarkIteratorPadding separates the cost of returning captures from
++// the cost of finding the same matches without requesting captures.
++func BenchmarkIteratorPadding(b *testing.B) {
++	for _, tc := range []struct{ name, expr string }{
++		{"Plain", `ab`},
++		{"Capture", `(a)b`},
++		{"Many", `((((((a))))))b`},
++		{"Removed", `ab(c){0}`},
++		{"Trailing", `(a)b(c){0}`},
++	} {
++		re := MustCompile(tc.expr)
++		text := strings.Repeat("ab ", 256)
++		raw := []byte(text)
++		b.Run(tc.name+"/String", func(b *testing.B) {
++			for b.Loop() {
++				for range re.AllString(text) {
++				}
++			}
++		})
++		b.Run(tc.name+"/Index", func(b *testing.B) {
++			for b.Loop() {
++				for range re.AllIndex(raw) {
++				}
++			}
++		})
++		b.Run(tc.name+"/Submatch", func(b *testing.B) {
++			for b.Loop() {
++				for range re.AllStringSubmatchIndex(text) {
++				}
++			}
++		})
++	}
++}
 diff --git a/src/regexp/plans_test.go b/src/regexp/plans_test.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/plans_test.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,82 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -1442,7 +2049,7 @@ new file mode 100644
 +		{`\pL{2,3}`, "aШa\xc0\x80éπ界Й\xc2\xffñӑ", "counted"},
 +		{`[^a]{2,4}`, "a\xff\x80a界ñӑ", "counted"},
 +		{`[a-z]{2,4}?`, "abcdef", "general"},
-+		{`\b[a-z]{1,3}\b`, "ab_ a4 Zb a", "general"},
++		{`\b[a-z]{1,3}\b`, "ab_ a4 Zb a", "word"},
 +		{`[a-z]{0,4}`, "ab1234", "general"},
 +		{`(abc)|(abcdef)|xyz`, "abcdef xyz", "paths"},
 +		{`(abcdef)|(abc)|xyz`, "abcdef xyz", "paths"},
@@ -1461,6 +2068,8 @@ new file mode 100644
 +		re := MustCompile(tc.expr)
 +		plan := "general"
 +		switch p := re.plan.(type) {
++		case *wordSearch:
++			plan = "word"
 +		case *atomSearch:
 +			if p.min > 0 {
 +				plan = "counted"
@@ -1530,11 +2139,15 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  	re = re.Simplify()
  	prog, err := syntax.Compile(re)
  	if err != nil {
-@@ -194,9 +194,23 @@
+@@ -194,8 +194,26 @@
  	if regexp.onepass == nil {
  		regexp.prefix, regexp.prefixComplete = prog.Prefix()
  		regexp.maxBitStateLen = maxBitStateLen(prog)
-+		if suffix := compileSuffix(prog); suffix != nil {
++		if groups := compileGroups(original); groups != nil {
++			regexp.plan = groups
++		} else if line := compileLine(original); line != nil {
++			regexp.plan = line
++		} else if suffix := compileSuffix(prog); suffix != nil {
 +			regexp.plan = suffix
 +		} else if len(regexp.prefix) == 1 {
 +			if d := compileDelimited(original); d != nil {
@@ -1545,16 +2158,15 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 +		}
  	} else {
  		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
- 	}
++	}
 +	if regexp.cond&syntax.EmptyBeginText != 0 && re.Op == syntax.OpConcat && re.Sub[len(re.Sub)-1].Op == syntax.OpEndText {
 +		if n := maxInputLen(re); n >= 0 {
 +			regexp.plan = inputLimit(n)
 +		}
-+	}
+ 	}
  	if regexp.prefix != "" {
  		// TODO(rsc): Remove this allocation by adding
- 		// IndexString to package bytes.
-@@ -209,7 +223,7 @@
+@@ -209,7 +227,7 @@
  	for matchSize[i] != 0 && matchSize[i] < n {
  		i++
  	}
@@ -1563,11 +2175,116 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
  
  	return regexp, nil
  }
-@@ -1379,4 +1393,102 @@
- 	}
+@@ -744,7 +762,7 @@
+ 
+ // matches yields the location of successive matches in the input text.
+ // The input text is b if non-nil, otherwise s.
+-func (re *Regexp) matches(s string, b []byte, max, ncap int) iter.Seq[[]int] {
++func (re *Regexp) matches(s string, b []byte, max int, submatch bool) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+ 		if max == 0 {
+ 			return
+@@ -754,6 +772,10 @@
+ 			end = len(s)
+ 		} else {
+ 			end = len(b)
++		}
++		ncap := 2
++		if submatch {
++			ncap = re.prog.NumCap
+ 		}
+ 		var matches []int
+ 		for pos, prevMatchEnd := 0, -1; pos <= end; {
+@@ -789,7 +811,12 @@
+ 			prevMatchEnd = matches[1]
+ 
+ 			if accept {
+-				if !yield(re.pad(matches)) {
++				// Simplification can remove all captures, so ncap alone
++				// cannot distinguish a request for submatches.
++				if submatch {
++					matches = re.pad(matches)
++				}
++				if !yield(matches) {
+ 					return
+ 				}
+ 				if max > 0 {
+@@ -925,7 +952,7 @@
+ // all returns at most n matches for re in b.
+ func (re *Regexp) all(b []byte, n int) iter.Seq[[]byte] {
+ 	return func(yield func([]byte) bool) {
+-		for m := range re.matches("", b, n, 2) {
++		for m := range re.matches("", b, n, false) {
+ 			if !yield(b[m[0]:m[1]:m[1]]) {
+ 				break
+ 			}
+@@ -936,7 +963,7 @@
+ // allString returns at most n matches for re in s.
+ func (re *Regexp) allString(s string, n int) iter.Seq[string] {
+ 	return func(yield func(string) bool) {
+-		for m := range re.matches(s, nil, n, 2) {
++		for m := range re.matches(s, nil, n, false) {
+ 			if !yield(s[m[0]:m[1]]) {
+ 				break
+ 			}
+@@ -947,7 +974,7 @@
+ // allIndex returns the locations of at most n matches for re in b.
+ func (re *Regexp) allIndex(b []byte, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		for m := range re.matches("", b, n, 2) {
++		for m := range re.matches("", b, n, false) {
+ 			if !yield([]int{m[0], m[1]}) {
+ 				break
+ 			}
+@@ -958,7 +985,7 @@
+ // allStringIndex returns the locations of at most n matches for re in s.
+ func (re *Regexp) allStringIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		for m := range re.matches(s, nil, n, 2) {
++		for m := range re.matches(s, nil, n, false) {
+ 			if !yield([]int{m[0], m[1]}) {
+ 				break
+ 			}
+@@ -970,7 +997,7 @@
+ // including submatch locations.
+ func (re *Regexp) allSubmatch(b []byte, n int) iter.Seq[[][]byte] {
+ 	return func(yield func([][]byte) bool) {
+-		for m := range re.matches("", b, n, re.prog.NumCap) {
++		for m := range re.matches("", b, n, true) {
+ 			sub := make([][]byte, len(m)/2)
+ 			for i := range sub {
+ 				if m[2*i] >= 0 {
+@@ -988,7 +1015,7 @@
+ // including submatch locations.
+ func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
+ 	return func(yield func([]string) bool) {
+-		for m := range re.matches(s, nil, n, re.prog.NumCap) {
++		for m := range re.matches(s, nil, n, true) {
+ 			sub := make([]string, len(m)/2)
+ 			for i := range sub {
+ 				if m[2*i] >= 0 {
+@@ -1006,7 +1033,7 @@
+ // including submatch locations.
+ func (re *Regexp) allSubmatchIndex(b []byte, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		for m := range re.matches("", b, n, re.prog.NumCap) {
++		for m := range re.matches("", b, n, true) {
+ 			if !yield(slices.Clone(m)) {
+ 				break
+ 			}
+@@ -1018,7 +1045,7 @@
+ // including submatch locations.
+ func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+-		for m := range re.matches(s, nil, n, re.prog.NumCap) {
++		for m := range re.matches(s, nil, n, true) {
+ 			if !yield(slices.Clone(m)) {
+ 				break
+ 			}
+@@ -1380,3 +1407,105 @@
  	*re = *newRE
  	return nil
-+}
+ }
 +
 +// initSearch chooses at most one strategy for unanchored searches without a prefix.
 +func (re *Regexp) initSearch(original *syntax.Regexp) {
@@ -1586,6 +2303,10 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 +	}
 +	if a := countedAtom(p, original); a != nil {
 +		re.plan = a
++		return
++	}
++	if word := compileWord(original); word != nil {
++		re.plan = word
 +		return
 +	}
 +	if re.minInputLen < 2 {
@@ -1616,7 +2337,7 @@ diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 +	if lit := trailingLiteral(original); lit != "" {
 +		re.plan = lit
 +	}
- }
++}
 +
 +// inputLimit bounds the size of a match anchored to both ends of the input.
 +type inputLimit int
@@ -2378,7 +3099,7 @@ diff --git a/src/regexp/starts.go b/src/regexp/starts.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/starts.go
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,306 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2388,6 +3109,7 @@ new file mode 100644
 +import (
 +	"math/bits"
 +	"regexp/syntax"
++	"slices"
 +	"unicode"
 +	"unicode/utf8"
 +)
@@ -2397,8 +3119,8 @@ new file mode 100644
 +type startFilter struct {
 +	paths  [8][3]uint32
 +	stride int
-+	loop   bool // repeated consuming instructions can keep many NFA threads active
-+	skip   int  // maximum number of runes preceding the literal
++	run    *syntax.Inst // common class repeated before the fixed leading runes
++	skip   int          // maximum fixed runes after the leading run
 +	full   [3][256]byte
 +	low    [3][16]byte
 +}
@@ -2411,6 +3133,7 @@ new file mode 100644
 +	stride := 2
 +	mask, budget := byte(1), 64
 +	var skip int
++	var run *syntax.Inst
 +	var branches [8][3]uint32
 +	direct := true
 +	var first [8]uint32
@@ -2433,6 +3156,13 @@ new file mode 100644
 +				}
 +			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
 +				if n == 0 && (len(i.Rune) != 1 || i.Rune[0] == utf8.RuneError) {
++					if after, ok := greedyRun(p, pc); ok && len(i.Rune) >= 2 && leading == 0 {
++						if run != nil && !slices.Equal(run.Rune, i.Rune) {
++							return false
++						}
++						run, direct, pc = i, false, after
++						continue
++					}
 +					leading++
 +					skip = max(skip, leading)
 +					break
@@ -2506,7 +3236,7 @@ new file mode 100644
 +	}
 +	// When every path occupies at least six bytes, sample every
 +	// second byte to avoid common UTF-8 leading bytes.
-+	result := startFilter{stride: stride, skip: skip}
++	result := startFilter{stride: stride, skip: skip, run: run}
 +	for j := range result.full {
 +		i := (j+1)*stride - 1
 +		result.full[j], result.low[j] = table[i], low[i]
@@ -2515,14 +3245,6 @@ new file mode 100644
 +	// mask bits give the original leftmost-first branch order.
 +	if direct && skip == 0 && linearPaths(p, &branches) {
 +		result.paths = branches
-+	}
-+	if len(p.Inst) > 64 {
-+		for pc, i := range p.Inst {
-+			if i.Op == syntax.InstAlt && (p.Inst[i.Out].Out == uint32(pc) || p.Inst[i.Arg].Out == uint32(pc)) {
-+				result.loop = true
-+				break
-+			}
-+		}
 +	}
 +	return &result
 +}
@@ -2555,15 +3277,25 @@ new file mode 100644
 +		return -1, 0
 +	}
 +	next := at + 1
-+	for k := 0; k < f.skip && at > pos; k++ {
-+		w := 1
++	// Back up over the maximum fixed prefix first. Extending that
++	// bound over a common class stays monotone in the candidate offset.
++	for k := 0; at > pos && (k < f.skip || f.run != nil); k++ {
++		// Long runs would be decoded twice. Resume the NFA at its
++		// original position and defer the next search past this hit.
++		if k == f.skip+64 {
++			return pos, next
++		}
++		r, w := rune(s[at-1]), 1
 +		if s[at-1] >= utf8.RuneSelf {
 +			switch v := any(s).(type) {
 +			case string:
-+				_, w = utf8.DecodeLastRuneInString(v[pos:at])
++				r, w = utf8.DecodeLastRuneInString(v[pos:at])
 +			case []byte:
-+				_, w = utf8.DecodeLastRune(v[pos:at])
++				r, w = utf8.DecodeLastRune(v[pos:at])
 +			}
++		}
++		if k >= f.skip && !f.run.MatchRune(r) {
++			break
 +		}
 +		at -= w
 +	}
@@ -2678,7 +3410,7 @@ diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/starts_scalar.go
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,13 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2692,14 +3424,11 @@ new file mode 100644
 +
 +// skipAtom leaves the input to the scalar rune matcher.
 +func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
-+
-+// pairStart keeps scalar searches on the standard substring path.
-+func pairStart[S string | []byte](s S, lit string) int { return 0 }
 diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/starts_simd.go
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,82 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2782,47 +3511,11 @@ new file mode 100644
 +	}
 +	return pos
 +}
-+
-+// pairStart skips starts whose first or last byte cannot match. A dense
-+// sequence of false positives returns to the ordinary substring search.
-+func pairStart[S string | []byte](s S, lit string) int {
-+	var buf [64]byte
-+	last := len(lit) - 1
-+	x0 := simd.BroadcastUint8s(lit[0])
-+	x1 := simd.BroadcastUint8s(lit[last])
-+	w := x0.Len()
-+	if simd.Emulated() || w > len(buf) {
-+		return 0
-+	}
-+	pos := 0
-+	misses := 0
-+	for pos <= len(s)-w-last {
-+		copy(buf[:w], s[pos:pos+w])
-+		x := simd.LoadUint8s(buf[:])
-+		copy(buf[:w], s[pos+last:pos+last+w])
-+		y := simd.LoadUint8s(buf[:])
-+		hits := x.Equal(x0).And(y.Equal(x1))
-+		if !hits.Any() {
-+			pos += w
-+			continue
-+		}
-+		pos += hits.TrailingZeros()
-+		if string(s[pos:pos+len(lit)]) == lit {
-+			break
-+		}
-+		pos++
-+		misses++
-+		if misses > 4+pos/32 {
-+			break
-+		}
-+	}
-+	return pos
-+}
 diff --git a/src/regexp/starts_test.go b/src/regexp/starts_test.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/starts_test.go
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,155 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2908,6 +3601,73 @@ new file mode 100644
 +					t.Fatalf("mismatch for %q on %q", expr, s)
 +				}
 +			}
++		}
++	}
++}
++
++// TestLeadingRuns exercises branch priority, captures and assertions when
++// a variable number of runes can precede the first required literal.
++func TestLeadingRuns(t *testing.T) {
++	for _, expr := range []string{
++		`\pL+herloc\pL+|\pL+olme\pL+`,
++		`[ab]+xyz|[ab]+abc`,
++		`([ab]+)xyz|\b[ab]+abc`,
++		`[ab]+.abc|..xyz`,
++		`[ab]*xyz|[ab]+abc`,
++		`[ab]+xyz|xyz`,
++		`[^!]+abc|[^!]+xyz`,
++	} {
++		re := MustCompile(expr)
++		f, ok := re.plan.(*startFilter)
++		if !ok || f.run == nil || f.paths[0][0] != 0 {
++			t.Fatalf("missing leading run for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		ref.maxBitStateLen, re.maxBitStateLen = 0, 0
++		rng := rand.New(rand.NewPCG(17, 71))
++		parts := []string{"", "abc", "ba", "!", "\x80", "aa", "xyz", "abcxyz", "a", "A", "界", "\xff", "a界abc", " ", "Holmes", "Sherlock", "herloc", "olme", "ß"}
++		for j := range 1024 {
++			var text strings.Builder
++			for range 24 {
++				text.WriteString(parts[rng.IntN(len(parts))])
++			}
++			s := text.String()
++			raw := []byte(s)
++			re.longest, ref.longest = j%2 == 0, j%2 == 0
++			pos := rng.IntN(len(s) + 1)
++			for _, n := range []int{0, 2, re.matchcap} {
++				want := ref.find(nil, nil, s, pos, n, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, n, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, n, nil), want) {
++					t.Fatalf("%q at %d in %q, want %v", expr, pos, s, want)
++				}
++			}
++			if j%16 == 0 && !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
++				t.Fatalf("iteration mismatch for %q on %q", expr, s)
++			}
++		}
++	}
++	for _, expr := range []string{`[ab]+xyz|[cd]+abc`, `[ab]+?xyz|[ab]+?abc`, `[ab]+[cd]+abc|[ab]+xyz`} {
++		if f, ok := MustCompile(expr).plan.(*startFilter); ok && f.run != nil {
++			t.Errorf("unsupported leading run for %q", expr)
++		}
++	}
++}
++
++// TestLeadingRunLimit checks that a partial reverse scan cannot trim
++// a valid match or allow the same candidate to be searched again.
++func TestLeadingRunLimit(t *testing.T) {
++	re := MustCompile(`\pL+abc|\pL+xyz`)
++	f := re.plan.(*startFilter)
++	for _, n := range []int{62, 63, 64, 65, 1024} {
++		for _, r := range []string{"a", "Ж", "界"} {
++			prefix := "!" + strings.Repeat(r, n)
++			s := prefix + "xyz"
++			start, next := earliestStart(s, 0, f)
++			if start > 1 || next != len(prefix)+1 || n >= 64 && start != 0 {
++				t.Fatalf("run of %d %s: start %d next %d", n, r, start, next)
++			}
++			checkSearch(t, re, s)
 +		}
 +	}
 +}
@@ -3201,4 +3961,158 @@ new file mode 100644
 +		return nextWindow(in.str, pos, w)
 +	}
 +	return pos
++}
+diff --git a/src/regexp/word.go b/src/regexp/word.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/word.go
+@@ -0,0 +1,105 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// wordSearch matches a whole ASCII word, optionally restricting its first
++// byte to a different class from the rest of the word.
++type wordSearch struct {
++	flags    byteFlags
++	first    [16]byte
++	min, max int
++}
++
++const (
++	wordStart = 1 << iota
++	wordRest
++	wordByte
++)
++
++// compileWord requires both boundaries and a nonempty sequence of word
++// characters. The boundaries fix the end even for a non-greedy repetition.
++func compileWord(x *syntax.Regexp) *wordSearch {
++	sub := x.Sub
++	if x.Op != syntax.OpConcat || len(sub) < 3 || len(sub) > 4 || sub[0].Op != syntax.OpWordBoundary || sub[len(sub)-1].Op != syntax.OpWordBoundary {
++		return nil
++	}
++	tail := sub[len(sub)-2]
++	lo, hi := 1, -1
++	switch tail.Op {
++	case syntax.OpRepeat:
++		lo, hi = tail.Min, tail.Max
++	case syntax.OpPlus:
++	case syntax.OpStar:
++		lo = 0
++	default:
++		return nil
++	}
++	rest := tail.Sub[0]
++	first := rest
++	if len(sub) == 4 {
++		first = sub[1]
++		lo++
++		if hi >= 0 {
++			hi++
++		}
++	}
++	if lo == 0 || first.Op != syntax.OpCharClass || rest.Op != syntax.OpCharClass {
++		return nil
++	}
++	var flags byteFlags
++	if !flags.addRanges(first.Rune, wordStart) || !flags.addRanges(rest.Rune, wordRest) || flags[utf8.RuneSelf] != 0 {
++		return nil
++	}
++	var mask [16]byte
++	for c, f := range flags[:utf8.RuneSelf] {
++		if syntax.IsWordChar(rune(c)) {
++			flags[c] |= wordByte
++		} else if f != 0 {
++			return nil
++		}
++		if f&wordStart != 0 {
++			mask[c&15] |= 1 << (c >> 4)
++		}
++	}
++	return &wordSearch{flags: flags, first: mask, min: lo, max: hi}
++}
++
++// searchWord skips a rejected word in full. No interior byte can have a
++// leading boundary, including when a search resumes partway through a word.
++func searchWord[S string | []byte](s S, pos int, p *wordSearch) (int, int) {
++	for pos < len(s) {
++		if p.flags[s[pos]]&wordStart == 0 {
++			if len(s)-pos >= 64 {
++				pos = skipAtom(s, pos, &p.first, false)
++			}
++			for pos < len(s) && p.flags[s[pos]]&wordStart == 0 {
++				pos++
++			}
++			if pos == len(s) {
++				break
++			}
++		}
++		start := pos
++		pos++
++		if start == 0 || p.flags[s[start-1]]&wordByte == 0 {
++			for pos < len(s) && p.flags[s[pos]]&wordRest != 0 {
++				pos++
++			}
++			n := pos - start
++			if n >= p.min && (p.max < 0 || n <= p.max) && (pos == len(s) || p.flags[s[pos]]&wordByte == 0) {
++				return start, pos
++			}
++		}
++		for pos < len(s) && p.flags[s[pos]]&wordByte != 0 {
++			pos++
++		}
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/word_test.go b/src/regexp/word_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/word_test.go
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestWholeWord compares byte and rune paths at every position, including
++// starts inside a larger word, an invalid encoding or a multibyte rune.
++func TestWholeWord(t *testing.T) {
++	for _, expr := range []string{`\b\w+?\b`, `\b[0-9]{2,5}\b`, `\b[a-zA-Z_][a-zA-Z_0-9]*\b`, `\b[A-Z][a-z]+?\b`, `\b[ab][0-9]{0,3}\b`, `\b[ab][0-9]{1,}\b`, `\b[ab]{1,}\b`, `\b[a-z]{2,4}?\b`, `\b[ab][0-9]{0}\b`} {
++		re := MustCompile(expr)
++		if _, ok := re.plan.(*wordSearch); !ok {
++			t.Fatalf("no word search for %q", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, s := range []string{"", "aa _b a2 2a a12_a 1a 1234.12345.123456", "Abc Abcd aa1. 9 _ \xffAaaßb0界12\x80a", strings.Repeat("!", 127) + "_A9 abc 123", strings.Repeat("a", 150) + "12 10 !"} {
++			raw := []byte(s)
++			for pos := 0; pos <= len(s); pos++ {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, 2, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, 2, nil), want) {
++					t.Fatalf("%q in %q at %d, want %v", expr, s, pos, want)
++				}
++			}
++			checkSearch(t, re, s)
++		}
++	}
++	for _, expr := range []string{`\b[ab]*\b`, `\b[ab]{0,5}\b`, `\b[a-z]+\B`, `[ab]+\b`, `\b[ab][^a]+\b`, `\b[ab!]+\b`, `\b[ab界]+\b`, `\b[a-z][0-9]?\b`, `\b([ab])\w*\b`, `\bA\w*\b`, `\b\w*ABC\b`, `\b[ab]+[xy]+\b`} {
++		if _, ok := MustCompile(expr).plan.(*wordSearch); ok {
++			t.Errorf("unexpected word search for %q", expr)
++		}
++	}
 +}

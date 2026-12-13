@@ -39,6 +39,20 @@ bootstrap() {
         exit 0
     fi
     (cd "$work/stock/src" && ./make.bash)
+    if test "$SUITE" = standard; then
+        cp -a "$work/stock" "$work/candidate"
+        git -C "$work/candidate" apply --whitespace=error "$in/candidate.patch"
+        cd "$in"
+        for side in stock candidate; do
+            export GOROOT="$work/$side"
+            "$GOROOT/bin/go" test -c -o "$work/$side.regexp" regexp
+            "$GOROOT/bin/go" test -c -o "$work/$side.test" ending_test.go
+        done
+        export GOMAXPROCS=1
+        python3 standard.py "$work" "$out/standard"
+        python3 standard_report.py "$out/standard" | tee "$out/standard/report.txt"
+        exit 0
+    fi
     cp -a "$work/stock" "$work/trial"
     export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
     git -C "$TRIAL" apply --check "$in/integrated.patch"
@@ -58,7 +72,7 @@ cd "$in"
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     cp branches_test.go "$GOROOT/src/regexp/supplemental_branches_test.go"
-    "$GOROOT/bin/go" test -count=1 -run '^Test(LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
+    "$GOROOT/bin/go" test -count=1 -run '^Test(WordSet|WholeWord|LineSearch|LeadingRuns|LeadingRunLimit|LiteralProbeShift|IteratorPadding|GroupSearch|GroupStarts|GroupFallback|BranchEquivalence|StartNibbleCollisions|ClassRunChoices|InfixClass|LiteralBlockEdges|LiteralTransition)$' -v regexp
 )
 bash build.sh
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
