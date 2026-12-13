@@ -31,7 +31,7 @@ func FuzzLiteralList(f *testing.F) {
 			arms[i] = QuoteMeta(arms[i])
 		}
 		re := MustCompile(strings.Join(arms, "|"))
-		if _, ok := re.plan.(*literalList); !ok {
+		if _, ok := re.plan.(*directList); !ok {
 			t.Fatalf("missing list for %q", re.String())
 		}
 		re.longest = longest
@@ -82,6 +82,43 @@ func FuzzOrderedList(f *testing.F) {
 			want := ref.FindAllStringIndex(s, -1)
 			if !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) || re.MatchString(s) != (len(want) > 0) {
 				t.Fatalf("%q on %q longest=%t, want %v", expr, s, longest, want)
+			}
+		}
+	})
+}
+
+// FuzzFoldedList exercises byte widths in common prefixes and compares
+// actual text offsets with the reference engine in both priority modes.
+func FuzzFoldedList(f *testing.F) {
+	for _, input := range []string{"ſKY", "Keyſ", "ſKK", "\xc5\x80\xff", "!AKſ", "ſTU", "KEys"} {
+		f.Add(input, "sK", true)
+		f.Add(input, "x", false)
+	}
+	f.Fuzz(func(t *testing.T, input, tail string, reverse bool) {
+		if len(input) > 384 || len(tail) > 64 {
+			t.Skip()
+		}
+		const alpha = "sSkKabcXYZ!09"
+		suffix := []byte(tail + "s")
+		for i, c := range suffix {
+			suffix[i] = alpha[int(c)%len(alpha)]
+		}
+		a, b := "(sky)", "(sky"+string(suffix)+")"
+		if reverse {
+			a, b = b, a
+		}
+		re := MustCompile("(?i:" + a + "|" + b + "|key|mask|ark|aks|kss|!ks|xyz|abc|def|tuv|stu|kks)")
+		if _, ok := re.plan.(*foldedList); !ok {
+			t.Fatalf("no folded plan for %q", re.String())
+		}
+		ref := *re
+		ref.plan, ref.maxBitStateLen = nil, 0
+		s := input + "ſKy" + string(suffix) + "\xff" + input + "ſtuKeY"
+		for _, longest := range []bool{false, true} {
+			re.longest, ref.longest = longest, longest
+			want := ref.FindAllStringIndex(s, -1)
+			if !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || re.MatchString(s) != (len(want) > 0) {
+				t.Fatalf("%q longest=%t on %q, want %v", re.String(), longest, s, want)
 			}
 		}
 	})

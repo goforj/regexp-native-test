@@ -74,6 +74,20 @@ cases.extend([
     ('keywords','break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var','const continue return func case struct '*512),
     ('over-capacity','abc(?:de|fg){6}'+rest,'abcde'*2048),
 ])
+fold='(?i:break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var)'
+special='(?i:key|keys|ask|ark|sky|skid|mask|aks|kss|sss|kks|!k!|stu|value|end)'
+cases.extend([
+    ('fold-1MiB',fold,'the quick brown fox '*52429+'ReTURN'),
+    ('fold-miss',fold,'the quick brown fox '*2048),
+    ('fold-dense',fold,'CONST Continue ReTURN func caſe ſtruct '*512),
+    ('fold-width',special,'ſKy maſK ſſſ KKſ Keyſ aſK '*512),
+    ('fold-prefix',special,'KEYSkeys sKID skY! '*1024),
+    ('fold-partial',special,'Kez ſKx ſſX KŦſ ẞ Σ '*1024),
+    ('captured-end','.bc(d|e)*$', 'abcddddddeeeededd'),
+    ('capture-dense','(a|ab)(b*)','abbb ax '*1024),
+    ('capture-empty','(?:()|a)*b','aaab baab '*512),
+    ('capture-overlap','((a?)*)*b','aaaaX'*128+'b'),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):

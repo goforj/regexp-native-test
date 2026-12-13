@@ -40,6 +40,9 @@ cases=[
     ('short-first', 'Read|ReadFull|Write|WriteString|Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|Serve|ServeHTTP'),
     ('diagnostics', 'assert|assign|break|check|convert|continue|declaration|error|invalid|lookup|missing|panic|recover|return|unknown|unreachable'),
     ('folded-list', '(?i:break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var)'),
+    ('fold-headers', '(?i:Accept|Authorization|Cache-Control|Content-Type|Date|ETag|Host|Location|Origin|Referer|Server|User-Agent|Vary)'),
+    ('fold-methods', '(?i:Append|Close|Dial|Error|Flush|Get|Hijack|Listen|New|Parse|ReadFull|Read|ServeHTTP|Serve|WriteString|Write)'),
+    ('fold-diagnostics', '(?i:assert|assign|break|check|convert|continue|declaration|error|invalid|lookup|missing|panic|recover|return|unknown|unreachable)'),
 ]
 if extra:cases=cases[16:]
 names=['stock','single','trial','probe','rust']

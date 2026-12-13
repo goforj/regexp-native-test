@@ -1,0 +1,62 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -307,6 +307,12 @@
+ 			// Otherwise, continue on in hope of a longer match.
+ 			goto Next
+ 		}
++		// An unused capture is an unconditional edge. Bypass one
++		// before marking its successor, keeping a visited state on
++		// every cycle even for chains of empty captures.
++		if next := &re.prog.Inst[pc]; next.Op == syntax.InstCapture && next.Arg >= uint32(len(b.cap)) {
++			pc = next.Out
++		}
+ 		if b.shouldVisit(pc, pos) {
+ 			continue
+ 		}
+diff --git a/src/regexp/skipcapture_test.go b/src/regexp/skipcapture_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/skipcapture_test.go
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestSkipCapture compares the memoized interpreter with the NFA.
++// Nested groups allow the same path to include live and unused slots.
++func TestSkipCapture(t *testing.T) {
++	for _, expr := range []string{".bc(d|e)*$", "((a?)*)*b", "(?:()|a)*a", "(a|ab)(b*)", "x(()(()))y", "(((a|)*)*?)b", "((a?)*)+?$", "(a*)(b?)(a*)", "(?:x|(a))(b)", "((α)|(界))*x", "(x?)(?:()|((x?)*))*!"} {
++		re := MustCompile(expr)
++		re.onepass, re.plan = nil, nil
++		ref := *re
++		ref.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, s := range []string{"", "abcddddddeeeededd", "aba", "aab", "xy", "aaax", "α界x", "\xffαb", "x!", "xxb", "b", strings.Repeat("a", 160) + "!"} {
++				if len(s) >= re.maxBitStateLen {
++					t.Fatalf("no backtracking for %q", expr)
++				}
++				for _, ncap := range []int{0, 2, 4, re.matchcap} {
++					if ncap > re.matchcap {
++						continue
++					}
++					want := ref.find(nil, nil, s, 0, ncap, nil)
++					for _, got := range [][]int{re.find(nil, nil, s, 0, ncap, nil), re.find(nil, []byte(s), "", 0, ncap, nil)} {
++						if !reflect.DeepEqual(got, want) {
++							t.Fatalf("%q longest=%t on %q ncap=%d got %v want %v", expr, longest, s, ncap, got, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}

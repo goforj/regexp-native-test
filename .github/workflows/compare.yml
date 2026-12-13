@@ -1,7 +1,7 @@
-name: Compare ordered keyword alternatives on native Linux runners
+name: Compare folded keyword lists and unused captures on native Linux runners
 on:
   push:
-    branches: [validate-ordered-list]
+    branches: [validate-fold-list]
 permissions:
   contents: read
 jobs:
