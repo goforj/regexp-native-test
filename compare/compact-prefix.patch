@@ -1,0 +1,133 @@
+diff --git a/src/regexp/density_test.go b/src/regexp/density_test.go
+--- a/src/regexp/density_test.go
++++ b/src/regexp/density_test.go
+@@ -15,8 +15,8 @@
+ func TestFactoredPrefix(t *testing.T) {
+ 	for _, expr := range []string{`cat|cow`, `c(?:ow|at)`, `Sherlock|Street`, `a(?:bd|cc)`, `x(?:β.|a+z)`, `c(?:a.*z|ow)`} {
+ 		re := MustCompile(expr)
+-		p, ok := re.plan.(*prefixProbe)
+-		if !ok || len(p.literal) != 1 {
++		_, ok := re.plan.(branchPrefix)
++		if !ok || len(re.prefix) != 1 {
+ 			t.Fatalf("missing probe for %s", expr)
+ 		}
+ 		ref := *re
+@@ -31,7 +31,7 @@
+ 			}
+ 		}
+ 	}
+-	for _, expr := range []string{`x.`, `x`, `x[ab]`, `x(?:ab|)`, `x(?:ab|[0-9])`, `x(?:[0-9]|ab)`} {
++	for _, expr := range []string{`a+b+`, `a+?b+`, `x.`, `x`, `x[ab]`, `x(?:ab|)`, `x(?:ab|[0-9])`, `x(?:[0-9]|ab)`} {
+ 		if p := compileProbe(MustCompile(expr)); p != nil {
+ 			t.Fatalf("unexpected probe for %s", expr)
+ 		}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -673,16 +673,20 @@
+ 	if r == nil && ncap <= 2 && (re.plan != nil || re.prefixComplete) {
+ 		var start, end int
+ 		switch p := re.plan.(type) {
+-		case *prefixProbe:
++		case *prefixProbe, branchPrefix:
+ 			if re.longest {
+ 				goto General
+ 			}
+ 
++			probe, ok := p.(*prefixProbe)
++			if !ok {
++				probe = &prefixProbe{literal: re.prefix, pc: uint32(p.(branchPrefix))}
++			}
+ 			var done bool
+ 			if b != nil {
+-				start, end, done = searchProbe(re, p, b, pos)
+-			} else {
+-				start, end, done = searchProbe(re, p, s, pos)
++				start, end, done = searchProbe(re, probe, b, pos)
++			} else {
++				start, end, done = searchProbe(re, probe, s, pos)
+ 			}
+ 			if !done {
+ 				pos = start
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -20,9 +20,13 @@
+ 	extend  bool
+ }
+ 
++// branchPrefix holds the instruction following a one-byte prefix.
++// The Regexp already owns that byte and neither arm needs a class table.
++type branchPrefix uint32
++
+ // compileProbe accepts only exact ASCII bytes. Each occurrence starts
+ // on a rune boundary even when the surrounding input is malformed.
+-func compileProbe(re *Regexp) *prefixProbe {
++func compileProbe(re *Regexp) any {
+ 	if re.prefixComplete || re.cond&syntax.EmptyBeginText != 0 {
+ 		return nil
+ 	}
+@@ -50,11 +54,20 @@
+ 		// A factored alternative such as cat|cow leaves just c in
+ 		// the prefix. Only try a single byte when each arm starts
+ 		// with another exact rune. Exclude empty arms.
++		if n == 0 || len(re.prefix) != 1 {
++			return nil
++		}
+ 		branch := &re.prog.Inst[pc]
+-		if n == 0 || len(re.prefix) != 1 || branch.Op != syntax.InstAlt ||
+-			re.prog.Inst[branch.Out].Op != syntax.InstRune1 || re.prog.Inst[branch.Arg].Op != syntax.InstRune1 {
+-			return nil
+-		}
++		if branch.Op != syntax.InstAlt {
++			return nil
++		}
++		// A repetition such as a+b+ can also start with an alternate.
++		// Retrying its loop at every a can exhaust the verification budget.
++		a, b := &re.prog.Inst[branch.Out], &re.prog.Inst[branch.Arg]
++		if a.Op != syntax.InstRune1 || b.Op != syntax.InstRune1 || a.Out == pc || b.Out == pc {
++			return nil
++		}
++		return branchPrefix(pc)
+ 	}
+ 	p := &prefixProbe{pc: pc}
+ 	if len(re.prefix) >= n {
+diff --git a/src/regexp/probe_test.go b/src/regexp/probe_test.go
+--- a/src/regexp/probe_test.go
++++ b/src/regexp/probe_test.go
+@@ -44,7 +44,7 @@
+ func TestPrefixProbeBounds(t *testing.T) {
+ 	for _, expr := range []string{`ab[0-9b]+X`, `ab[0-9b]{200}X`, `ab(?:[0-9]?)*X`} {
+ 		re := MustCompile(expr)
+-		p := compileProbe(re)
++		p, _ := compileProbe(re).(*prefixProbe)
+ 		if p == nil {
+ 			t.Fatal(expr)
+ 		}
+@@ -67,7 +67,7 @@
+ // TestPrefixProbeOverlap ensures a failed prefix does not hide its own suffix.
+ func TestPrefixProbeOverlap(t *testing.T) {
+ 	re := MustCompile(`aa[bc]`)
+-	p := compileProbe(re)
++	p, _ := compileProbe(re).(*prefixProbe)
+ 	if p == nil {
+ 		t.Fatal("missing prefix")
+ 	}
+@@ -94,7 +94,7 @@
+ 		`ab[0-9]+(?:90)?`, `ab[0-9]+Σ`, `ab[\x00-\x1f]+x`, `ab[0-9]([0-9]+)?`,
+ 	} {
+ 		re := MustCompile(expr)
+-		p := compileProbe(re)
++		p, _ := compileProbe(re).(*prefixProbe)
+ 		if p == nil || p.count == 0 {
+ 			t.Fatalf("missing class in %q", expr)
+ 		}
+@@ -120,7 +120,7 @@
+ 		}
+ 	}
+ 	for _, expr := range []string{`ab[ab]+`, `ab[^b]+`, `ab[αβ]+`, `ab(?i:k)`, `ab[0-9]?`} {
+-		if p := compileProbe(MustCompile(expr)); p == nil || p.count != 0 {
++		if p, _ := compileProbe(MustCompile(expr)).(*prefixProbe); p == nil || p.count != 0 {
+ 			t.Fatal(expr)
+ 		}
+ 	}

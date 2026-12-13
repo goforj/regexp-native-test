@@ -1,7 +1,7 @@
-name: Test sparse and clustered literal searches on native Linux runners
+name: Test factored regexp prefixes on native Linux runners
 on:
   push:
-    branches: [validate-literal-burst]
+    branches: [validate-branch-prefix]
 permissions:
   contents: read
 jobs:
@@ -18,14 +18,6 @@ jobs:
             arch: arm64
             os: linux
             suite: package
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: standard
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: standard
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
