@@ -25,10 +25,10 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/delay.patch"
     git -C "$1" apply --whitespace=error "$in/reuse.patch"
     if test "$2" != single; then
-        git -C "$1" apply --whitespace=error "$in/branch-prefix.patch"
+        git -C "$1" apply --whitespace=error "$in/filter.patch"
     fi
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/compact-prefix.patch"
+        git -C "$1" apply --whitespace=error "$in/unroll.patch"
     fi
 }
 bootstrap() {
@@ -51,7 +51,7 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,branch-prefix,compact-prefix}.patch
+    sha256sum "$in"/{candidate,backtrack,increment,rune,narrow,prefix,runs,follow,delay,reuse,filter,unroll}.patch
     sha256sum "$work/stock/src/regexp/backtrack.go"
     (cd "$work/stock/src" && ./make.bash)
     for side in single trial probe; do
@@ -66,11 +66,11 @@ for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
     if test "$side" = trial || test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 -v -run '^Test(FactoredPrefix|PrefixProbe.*|PrefixRuns|Literal.*|StartFilter|VectorStarts)$' regexp
+        "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|Literal.*|StartFilter|VectorStarts)$' regexp
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
         "$GOROOT/bin/go" test -race -count=1 regexp/...
-        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(FactoredPrefix|PrefixProbe.*|PrefixRuns|Literal.*|StartFilter|VectorStarts)$' regexp
+        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|Literal.*|StartFilter|VectorStarts)$' regexp
     fi
     if test "$side" = probe; then
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
@@ -78,17 +78,21 @@ for side in stock single trial probe; do
             GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|Literal)' regexp
         fi
     fi
-    "$GOROOT/bin/go" test -c -o "$work/$side.cost" prefix_cost_test.go
+    "$GOROOT/bin/go" test -c -o "$work/$side.cost" needle_test.go
     "$GOROOT/bin/go" build -o "$work/$side.cross" cross.go
     "$work/$side.cross" patterns.txt extra.txt gaps.txt short.txt endings.txt finalrunes.txt vector.txt prefix.txt runs.txt shared.txt density.txt branch.txt burst.txt > "$out/$side.cross"
     cmp "$out/stock.cross" "$out/$side.cross"
     "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
+    if test "$side" = trial || test "$side" = probe; then
+        "$GOROOT/bin/go" tool objdump -s 'regexp\.(scanLiteral|filterLiteral)' "$work/$side.warm" > "$out/$side.loop"
+    fi
 done
 (
     export GOROOT="$work/probe"
-    cp branch_fuzz_test.go "$GOROOT/src/regexp/"
+    cp needle_fuzz_test.go "$GOROOT/src/regexp/"
     cd "$GOROOT/src/regexp"
-    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzFactoredPrefix$' -fuzztime=30s .
+    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzLiteralDensity$' -fuzztime=25s .
+    "$GOROOT/bin/go" test -count=1 -parallel=2 -run '^$' -fuzz '^FuzzLiteralClusters$' -fuzztime=25s .
 )
 mkdir -p "$work/rust/src"
 cp Cargo.lock "$work/rust/"
@@ -108,10 +112,14 @@ export GOMAXPROCS=1
 fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
 mkdir "$out/literals"
 python3 literals.py "$work" "$work/rebar" "$out/literals"
+for suite in source gosrc; do
+    mkdir "$out/$suite"
+    python3 vector_source.py "$work" "$work/rebar" "$out/$suite" "$suite"
+done
 export BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
 
 for order in "stock single probe trial" "single trial stock probe" "trial probe single stock" "probe stock trial single"; do
     for side in $order; do
-        "$work/$side.cost" -test.run='^$' -test.bench='PrefixCost/(Loop|Same|BranchCapture|BranchUnicode|Factored|Asset|Literal|Class)$' -test.benchtime=60ms -test.benchmem >> "$out/$side.cost"
+        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=40ms -test.benchmem >> "$out/$side.cost"
     done
 done

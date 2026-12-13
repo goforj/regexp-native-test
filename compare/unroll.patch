@@ -1,0 +1,53 @@
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -22,13 +22,16 @@
+ 	a := archsimd.BroadcastUint8x32(lit[0])
+ 	z := archsimd.BroadcastUint8x32(lit[off])
+ 	last := -1
+-	for pos <= end-32 {
++	for pos <= end-64 {
+ 		x := archsimd.LoadUint8x32(b[pos:])
+ 		y := archsimd.LoadUint8x32(b[pos+off:])
+ 		first := x.Equal(a).And(y.Equal(z))
+-		hits := uint64(first.ToBits())
++		u := archsimd.LoadUint8x32(b[pos+32:])
++		v := archsimd.LoadUint8x32(b[pos+off+32:])
++		second := u.Equal(a).And(v.Equal(z))
++		hits := uint64(first.ToBits()) | uint64(second.ToBits())<<32
+ 		if hits == 0 {
+-			pos += 32
++			pos += 64
+ 			continue
+ 		}
+ 		pos += bits.TrailingZeros64(hits)
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -22,15 +22,22 @@
+ 	a := simd.BroadcastUint8s(lit[0])
+ 	z := simd.BroadcastUint8s(lit[off])
+ 	last := -1
+-	for pos <= end-16 {
++	for pos <= end-32 {
+ 		x := simd.LoadUint8s(b[pos:])
+ 		y := simd.LoadUint8s(b[pos+off:])
+ 		first := x.Equal(a).And(y.Equal(z))
+-		if !first.Any() {
+-			pos += 16
++		u := simd.LoadUint8s(b[pos+16:])
++		v := simd.LoadUint8s(b[pos+off+16:])
++		second := u.Equal(a).And(v.Equal(z))
++		if !first.Or(second).Any() {
++			pos += 32
+ 			continue
+ 		}
+-		pos += first.TrailingZeros()
++		if first.Any() {
++			pos += first.TrailingZeros()
++		} else {
++			pos += 16 + second.TrailingZeros()
++		}
+ 		if string(b[pos:pos+len(lit)]) == lit {
+ 			return pos, true
+ 		}

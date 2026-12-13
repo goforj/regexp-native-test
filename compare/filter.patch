@@ -1,0 +1,234 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -11,10 +11,27 @@
+ 	"unicode/utf8"
+ )
+ 
+-// indexLiteral switches to the native substring search on frequent false
++// indexLiteral filters candidate starts using two exact bytes. Keep
++// short inputs and long needles on the ordinary substring search.
++func indexLiteral[S string | []byte](s S, lit string) int {
++	if len(s) >= 256 && len(lit) >= 2 && len(lit) <= 32 && literalSIMD() {
++		at, done := filterLiteral(s, lit)
++		if done {
++			return at
++		}
++		i := indexLiteralFallback(s[at:], lit)
++		if i < 0 {
++			return -1
++		}
++		return at + i
++	}
++	return indexLiteralFallback(s, lit)
++}
++
++// indexLiteralFallback switches to the native substring search on frequent false
+ // starts. Probe again after each block so that a dense prefix cannot force
+ // the slower scan over a long suffix with no occurrences of the first byte.
+-func indexLiteral[S string | []byte](s S, lit string) int {
++func indexLiteralFallback[S string | []byte](s S, lit string) int {
+ 	if len(lit) > 11 && len(s) >= 128 && probeLong(lit) {
+ 		return indexLongLiteral(s, lit)
+ 	}
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter.go
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && (amd64 || arm64)
++
++package regexp
++
++import (
++	"bytes"
++	"unsafe"
++)
++
++// filterLiteral returns a match, or the earliest start still to examine.
++// Only the read-only search below can see the string's backing bytes.
++func filterLiteral[S string | []byte](s S, lit string) (int, bool) {
++	var b []byte
++	switch v := any(s).(type) {
++	case string:
++		b = unsafe.Slice(unsafe.StringData(v), len(v))
++	case []byte:
++		b = v
++	}
++	end := len(b) - len(lit) + 1
++	i := bytes.IndexByte(b[:end], lit[0])
++	if i < 0 || string(b[i:i+len(lit)]) == lit {
++		return i, true
++	}
++	// An isolated first byte is already a good filter.
++	if i >= 512 {
++		return i + 1, false
++	}
++	off := len(lit) - 1
++	for off > 1 && lit[off] == lit[0] {
++		off--
++	}
++	return scanLiteral(b, lit, i+1, off, end)
++}
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_amd64.go
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable
++
++package regexp
++
++import (
++	"math/bits"
++	"simd/archsimd"
++)
++
++// literalSIMD checks the vector operations required by scanLiteral.
++func literalSIMD() bool {
++	return archsimd.X86.AVX2()
++}
++
++// scanLiteral tests only complete windows. Two close pair collisions
++// leave the remaining search to the existing dense-input algorithm.
++func scanLiteral(b []byte, lit string, pos, off, end int) (int, bool) {
++	a := archsimd.BroadcastUint8x32(lit[0])
++	z := archsimd.BroadcastUint8x32(lit[off])
++	last := -1
++	for pos <= end-32 {
++		x := archsimd.LoadUint8x32(b[pos:])
++		y := archsimd.LoadUint8x32(b[pos+off:])
++		first := x.Equal(a).And(y.Equal(z))
++		hits := uint64(first.ToBits())
++		if hits == 0 {
++			pos += 32
++			continue
++		}
++		pos += bits.TrailingZeros64(hits)
++		if string(b[pos:pos+len(lit)]) == lit {
++			return pos, true
++		}
++		if last >= 0 && pos-last < 128 {
++			return pos + 1, false
++		}
++		last = pos
++		pos++
++	}
++	return pos, false
++}
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_arm64.go
+@@ -0,0 +1,44 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable
++
++package regexp
++
++import (
++	"simd"
++)
++
++// literalSIMD checks the vector operations required by scanLiteral.
++func literalSIMD() bool {
++	var v simd.Uint8s
++	return !simd.Emulated() && v.Len() == 16
++}
++
++// scanLiteral tests only complete windows. Two close pair collisions
++// leave the remaining search to the existing dense-input algorithm.
++func scanLiteral(b []byte, lit string, pos, off, end int) (int, bool) {
++	a := simd.BroadcastUint8s(lit[0])
++	z := simd.BroadcastUint8s(lit[off])
++	last := -1
++	for pos <= end-16 {
++		x := simd.LoadUint8s(b[pos:])
++		y := simd.LoadUint8s(b[pos+off:])
++		first := x.Equal(a).And(y.Equal(z))
++		if !first.Any() {
++			pos += 16
++			continue
++		}
++		pos += first.TrailingZeros()
++		if string(b[pos:pos+len(lit)]) == lit {
++			return pos, true
++		}
++		if last >= 0 && pos-last < 128 {
++			return pos + 1, false
++		}
++		last = pos
++		pos++
++	}
++	return pos, false
++}
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_stub.go
+@@ -0,0 +1,13 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !goexperiment.simdstable || (!amd64 && !arm64)
++
++package regexp
++
++// literalSIMD keeps unsupported targets on the portable search.
++func literalSIMD() bool { return false }
++
++// filterLiteral leaves every candidate for the ordinary search.
++func filterLiteral[S string | []byte](s S, lit string) (int, bool) { return 0, false }
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_test.go
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++)
++
++// TestLiteralFilter checks unaligned ends, candidates straddling two
++// windows, and restarting after two partial matches. Input bytes include
++// deliberately invalid UTF-8 because the filter compares bytes only.
++func TestLiteralFilter(t *testing.T) {
++	for _, lit := range []string{"ab", "aaa", "aba", "a\x00a", "a\xffb", "界語", strings.Repeat("a", 31) + "b", strings.Repeat("a", 32), strings.Repeat("a", 33)} {
++		partial := lit[:1] + strings.Repeat("!", len(lit)-2) + lit[len(lit)-1:]
++		for _, lead := range []int{0, 1, 15, 31, 511, 512, 513} {
++			for _, gap := range []int{0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 127, 128, 129} {
++				start := strings.Repeat("!", lead) + lit[:1] + "!" + strings.Repeat("!", gap)
++				for _, before := range []string{start, start + partial + partial, start + strings.Repeat("!", 256)} {
++					for _, tail := range []string{"", lit, lit + strings.Repeat("!", 256), strings.Repeat("!", 512)} {
++						input := before + tail
++						want := strings.Index(input, lit)
++						buf := []byte("!" + input)
++						raw := buf[1:len(buf):len(buf)]
++						if i, j := indexLiteral(input, lit), indexLiteral(raw, lit); i != want || j != want || !bytes.Equal(raw, []byte(input)) {
++							t.Fatalf("literal %q length %d lead %d gap %d string %d bytes %d want %d", lit, len(input), lead, gap, i, j, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}

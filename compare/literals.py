@@ -58,8 +58,6 @@ add('wide-period','abc',('ab'+'!'*150)*1024+'abc')
 add('half-miss','abcd',('abce'*1024+'!'*4096)*24)
 add('punctuation','::end',(':tag: :xyz: ::enX '*256+'!'*4096)*12+'::end')
 add('partial-utf8','界文字',('界文書'*512+'!'*1000)*32+'界文字')
-# Keep the branch and repetition cases, plus the known literal regressions.
-cases=[(group,c) for group,c in cases if c['name'].startswith(('prefix-', 'loop-')) or c['name'] in ('extra-prefixes','name-alt1','no-match-uncommon','literal-never-match-rare','twain','the-lower')]
 names=['stock','single','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:
@@ -97,7 +95,8 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
     if len(sys.argv)>4:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for i,c in enumerate(cases):
-            for j in range(15):
+            target=checks[i][0] in ('sherlock/no-match-uncommon','folly/literal-never-match-rare','leipzig/twain','sherlock/the-lower','generated/interleaved','generated/late-dense','generated/early-burst')
+            for j in range(15 if target else 5):
                 a=(i+j)%5
                 for e in names[a:]+names[:a]:
                     v=list(map(int,run(i,e,'time').split()))

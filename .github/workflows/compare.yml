@@ -1,7 +1,7 @@
-name: Test factored regexp prefixes on native Linux runners
+name: Test regexp SIMD literal filters on native Linux runners
 on:
   push:
-    branches: [validate-branch-prefix]
+    branches: [validate-literal-vector]
 permissions:
   contents: read
 jobs:
