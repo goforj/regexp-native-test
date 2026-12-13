@@ -25,6 +25,10 @@ func BenchmarkLiteralProbe(b *testing.B) {
 		{"delayedDense", "abc", strings.Repeat("z", 32) + strings.Repeat("abd", 4096)},
 		{"offsetDense", "abc", strings.Repeat("z", 100) + strings.Repeat("abd", 4096) + "abc"},
 		{"denseAfterSparse", "abc", "abd" + strings.Repeat("z", 32) + strings.Repeat("abd", 4096)},
+		{"sparseAfterDense", "abc", "abdabd" + strings.Repeat("z", 32768)},
+		{"sparseAfterDenseLate", "abc", "abdabd" + strings.Repeat("z", 32768) + "abc"},
+		{"denseTail", "abc", strings.Repeat("z", 4096) + strings.Repeat("abd", 4096)},
+		{"partialEnd", "abc", strings.Repeat("z", 125) + "aad"},
 		{"overlap", "aaa", strings.Repeat("aab", 4096)},
 		{"periodic", "abc", strings.Repeat("axy12345", 4096)},
 		{"sparse", "abc", strings.Repeat("field,", 4096)},
@@ -32,6 +36,9 @@ func BenchmarkLiteralProbe(b *testing.B) {
 		{"commonMiss", "aqj", book},
 		{"frequentMiss", "aei", book},
 		{"rareMiss", "zqj", book},
+		{"tenCommon", "aeaeaeaeae", book},
+		{"tenRare", "ZQZQZQZQZQ", book},
+		{"five", "quuxy", book},
 		{"long", "Sherlock Holmes", book},
 	} {
 		re := regexp.MustCompile(tc.lit)

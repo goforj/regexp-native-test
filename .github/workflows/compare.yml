@@ -1,7 +1,7 @@
-name: Compare literal search density
+name: Test native substring search after false starts
 on:
   push:
-    branches: [validate-literal]
+    branches: [validate-bytealg]
 permissions:
   contents: read
 jobs:

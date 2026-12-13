@@ -1,44 +1,143 @@
---- a/src/regexp/literal.go
-+++ b/src/regexp/literal.go
-@@ -15,8 +15,8 @@
- 	pos := 0
- 	if len(lit) >= 2 && len(lit) <= 64 && len(s) >= 128 {
- 		end := len(s) - len(lit) + 1
-+		var delta int
- 		for range 2 {
--			var delta int
- 			switch v := any(s).(type) {
- 			case string:
- 				delta = strings.IndexByte(v[pos:end], lit[0])
-@@ -32,7 +32,9 @@
- 			}
- 			pos++
- 		}
--		if pos <= 128 {
-+		// Closely spaced false starts favor Index's dense search.
-+		// Measure the gap independently of any leading non-matches.
-+		if delta >= 8 && pos <= 128 {
- 			pos += pairStart(s[pos:], lit)
- 		}
- 	}
 --- a/src/regexp/exact_test.go
 +++ b/src/regexp/exact_test.go
-@@ -105,3 +105,18 @@
+@@ -105,3 +105,25 @@
  		}
  	}
  }
 +
-+// TestLiteralProbeDensity exercises both sides of the dense-search cutoff
-+// with a match immediately after the second false start and at the end.
-+func TestLiteralProbeDensity(t *testing.T) {
-+	for _, gap := range []int{0, 1, 4, 5, 6, 7, 8, 121, 122, 123, 124, 125} {
-+		prefix := "abd" + strings.Repeat("z", gap) + "abd"
-+		for _, tail := range []string{"abc" + strings.Repeat("abd", 64), strings.Repeat("abd", 64) + "abc", strings.Repeat("abd", 64)} {
-+			s := prefix + tail
-+			want := strings.Index(s, "abc")
-+			if indexLiteral(s, "abc") != want || indexLiteral([]byte(s), "abc") != want {
-+				t.Fatalf("wrong literal index at gap %d, want %d", gap, want)
++// TestLiteralTransition compares the native search and the ordinary
++// substring search across changes in the spacing of failed starts.
++func TestLiteralTransition(t *testing.T) {
++	for _, n := range []int{2, 3, 4, 8, 11, 12, 16, 31, 32, 33, 63, 64} {
++		lit := "a" + strings.Repeat("b", n-1)
++		miss := lit[:n-1] + "x"
++		for _, gap := range []int{0, 1, 8, 32, 123, 124, 125, 126, 127, 128, 129, 1024} {
++			pad := strings.Repeat("z", gap)
++			long := strings.Repeat(miss, 80)
++			for _, text := range []string{pad + miss + miss, miss + pad + long, long + pad, miss + miss + strings.Repeat("z", 2048)} {
++				for _, tail := range []string{"", lit, lit[1:]} {
++					s := text + tail
++					want := strings.Index(s, lit)
++					if indexLiteral(s, lit) != want || indexLiteral([]byte(s), lit) != want {
++						t.Fatalf("literal length %d gap %d text length %d, want %d", n, gap, len(s), want)
++					}
++				}
 +			}
 +		}
 +	}
 +}
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -727,7 +727,7 @@
+ 			if !re.prefixComplete {
+ 				goto General
+ 			}
+-			if len(re.prefix) >= 2 && len(re.prefix) <= 4 && len(s)+len(b)-pos >= 128 {
++			if len(re.prefix) >= 2 && len(re.prefix) <= 11 && len(s)+len(b)-pos >= 128 {
+ 				if b != nil {
+ 					start = indexLiteral(b[pos:], re.prefix)
+ 				} else {
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -6,14 +6,17 @@
+ 
+ import (
+ 	"bytes"
++	"internal/bytealg"
+ 	"strings"
+ )
+ 
+-// indexLiteral uses a second byte to filter repeated false starts on a
+-// short literal. A rare first byte needs only the ordinary byte search.
++// indexLiteral switches to the native substring search when the first
++// byte produces repeated false starts. This avoids searching one byte
++// at a time when the initial byte is common but the literal is rare.
+ func indexLiteral[S string | []byte](s S, lit string) int {
+ 	pos := 0
+-	if len(lit) >= 2 && len(lit) <= 64 && len(s) >= 128 {
++	dense := false
++	if len(lit) >= 2 && len(lit) <= bytealg.MaxLen && len(s) >= 128 {
+ 		end := len(s) - len(lit) + 1
+ 		for range 2 {
+ 			var delta int
+@@ -32,16 +35,25 @@
+ 			}
+ 			pos++
+ 		}
+-		if pos <= 128 {
+-			pos += pairStart(s[pos:], lit)
++		if pos == end {
++			return -1
+ 		}
++		dense = pos <= 128
+ 	}
+ 	var n int
+ 	switch v := any(s).(type) {
+ 	case string:
+-		n = strings.Index(v[pos:], lit)
++		if dense {
++			n = bytealg.IndexString(v[pos:], lit)
++		} else {
++			n = strings.Index(v[pos:], lit)
++		}
+ 	case []byte:
+-		n = bytes.Index(v[pos:], []byte(lit))
++		if dense {
++			n = bytealg.Index(v[pos:], []byte(lit))
++		} else {
++			n = bytes.Index(v[pos:], []byte(lit))
++		}
+ 	}
+ 	if n < 0 {
+ 		return -1
+--- a/src/regexp/starts_scalar.go
++++ b/src/regexp/starts_scalar.go
+@@ -11,6 +11,3 @@
+ 
+ // skipAtom leaves the input to the scalar rune matcher.
+ func skipAtom[S string | []byte](s S, pos int, ascii *[16]byte, decode bool) int { return pos }
+-
+-// pairStart keeps scalar searches on the standard substring path.
+-func pairStart[S string | []byte](s S, lit string) int { return 0 }
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -79,39 +79,3 @@
+ 	}
+ 	return pos
+ }
+-
+-// pairStart skips starts whose first or last byte cannot match. A dense
+-// sequence of false positives returns to the ordinary substring search.
+-func pairStart[S string | []byte](s S, lit string) int {
+-	var buf [64]byte
+-	last := len(lit) - 1
+-	x0 := simd.BroadcastUint8s(lit[0])
+-	x1 := simd.BroadcastUint8s(lit[last])
+-	w := x0.Len()
+-	if simd.Emulated() || w > len(buf) {
+-		return 0
+-	}
+-	pos := 0
+-	misses := 0
+-	for pos <= len(s)-w-last {
+-		copy(buf[:w], s[pos:pos+w])
+-		x := simd.LoadUint8s(buf[:])
+-		copy(buf[:w], s[pos+last:pos+last+w])
+-		y := simd.LoadUint8s(buf[:])
+-		hits := x.Equal(x0).And(y.Equal(x1))
+-		if !hits.Any() {
+-			pos += w
+-			continue
+-		}
+-		pos += hits.TrailingZeros()
+-		if string(s[pos:pos+len(lit)]) == lit {
+-			break
+-		}
+-		pos++
+-		misses++
+-		if misses > 4+pos/32 {
+-			break
+-		}
+-	}
+-	return pos
+-}

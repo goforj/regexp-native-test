@@ -50,7 +50,7 @@ for side in stock trial probe; do
     export GOROOT="$work/$side"
     "$GOROOT/bin/go" test -c -o "$work/$side.test" probe_test.go
     if test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 regexp/...
+        "$GOROOT/bin/go" test -count=1 regexp/... go/build
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     fi
 done
