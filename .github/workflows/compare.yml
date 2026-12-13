@@ -1,7 +1,7 @@
-name: Compare Unicode class searches on native Linux runners
+name: Check delayed Unicode class filtering on native Linux runners
 on:
   push:
-    branches: [validate-class-leads]
+    branches: [validate-class-delay]
 permissions:
   contents: read
 jobs:

@@ -63,16 +63,16 @@ for side in stock single trial probe; do
     export GOROOT="$work/$side"
     echo "testing $side"
     if test "$side" = trial || test "$side" = probe; then
-        "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|ClassLeads|StartNibbleCollisions)$' regexp
+        "$GOROOT/bin/go" test -count=1 -v -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|ClassLeads|ClassGaps|StartNibbleCollisions)$' regexp
         "$GOROOT/bin/go" test -count=1 regexp/... go/build
         "$GOROOT/bin/go" vet regexp/...
         "$GOROOT/bin/go" test -race -count=1 regexp/...
-        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|ClassLeads|StartNibbleCollisions)$' regexp
+        "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(PrefixProbe.*|PrefixRuns|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|StartFilter|VectorStarts|ClassLeads|ClassGaps|StartNibbleCollisions)$' regexp
     fi
     if test "$side" = probe; then
         GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
         if test "$TARGET" = amd64; then
-            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|ClassLeads|Vector|Start)' regexp
+            GODEBUG=cpu.avx2=off "$GOROOT/bin/go" test -count=1 -run '^Test(Prefix|LiteralList|OrderedList|ListLimits|ListDispatch|FoldedList|ClassLeads|ClassGaps|Vector|Start)' regexp
         fi
     fi
     "$GOROOT/bin/go" test -c -o "$work/$side.cost" prefix_cost_test.go

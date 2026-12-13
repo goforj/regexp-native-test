@@ -41,34 +41,74 @@ diff --git a/src/regexp/atom.go b/src/regexp/atom.go
  }
  
  // newAtom stores the ASCII portion of a character class by nibble.
-@@ -107,6 +132,13 @@
+@@ -74,6 +99,44 @@
+ 		}
  	}
- 	for pos < len(s) {
- 		c := s[pos]
-+		if a.leads && (c < 0xc2 || a.ascii[c&15]&(1<<((c>>4)-12)) == 0) {
-+			if start >= 0 {
-+				break
-+			}
+ 	return a
++}
++
++// searchClass rejects impossible starts before decoding a non-ASCII
++// class. Once a run starts, only complete runes can extend the match.
++func searchClass[S string | []byte](a *atomSearch, s S, pos int, exists bool) (int, int) {
++	for pos < len(s) {
++		c := s[pos]
++		if c < 0xc2 || a.ascii[c&15]&(1<<((c>>4)-12)) == 0 {
 +			pos++
 +			continue
 +		}
- 		width := 1
- 		ok := false
- 		if c < utf8.RuneSelf {
-@@ -132,7 +164,7 @@
- 			break
- 		}
- 		pos += width
--		if !a.repeat && width == 1 && len(s)-pos >= 32 && s[pos] < utf8.RuneSelf {
-+		if !a.leads && !a.repeat && width == 1 && len(s)-pos >= 32 && s[pos] < utf8.RuneSelf {
- 			pos = skipAtom(s, pos, &a.ascii, true)
- 		}
- 	}
++		r, w := classRune(s, pos)
++		if !a.inst.MatchRune(r) {
++			pos += w
++			continue
++		}
++		start := pos
++		pos += w
++		if a.repeat && !exists {
++			for pos < len(s) && s[pos] >= 0xc2 {
++				r, w := classRune(s, pos)
++				if !a.inst.MatchRune(r) {
++					break
++				}
++				pos += w
++			}
++		}
++		return start, pos
++	}
++	return -1, pos
++}
++
++// classRune avoids converting a potentially long suffix between input types.
++func classRune[S string | []byte](s S, pos int) (rune, int) {
++	if text, ok := any(s).(string); ok {
++		return utf8.DecodeRuneInString(text[pos:])
++	}
++	return utf8.DecodeRune(any(s).([]byte)[pos:])
+ }
+ 
+ // searchAtom returns the first eligible rune or its maximal greedy run.
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -779,7 +779,13 @@
+ 				start = suffixStart(re.prog, p, s, pos)
+ 			}
+ 		case *atomSearch:
+-			if b != nil {
++			if p.leads {
++				if b != nil {
++					start, end = searchClass(p, b, pos, ncap == 0)
++				} else {
++					start, end = searchClass(p, s, pos, ncap == 0)
++				}
++			} else if b != nil {
+ 				start, end = searchAtom(p, b, pos, ncap == 0)
+ 			} else {
+ 				start, end = searchAtom(p, s, pos, ncap == 0)
 diff --git a/src/regexp/lead_test.go b/src/regexp/lead_test.go
 new file mode 100644
 --- /dev/null
 +++ b/src/regexp/lead_test.go
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,64 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -106,6 +146,28 @@ new file mode 100644
 +				want := ref.FindAllStringIndex(s, -1)
 +				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
 +					t.Fatalf("%s on %q: want %v", tc.expr, s, want)
++				}
++			}
++		}
++	}
++}
++
++// TestClassGaps checks a rejected lead immediately before a gap, then a
++// valid run straddling possible scalar and vector boundaries.
++func TestClassGaps(t *testing.T) {
++	re := MustCompile(`\p{Greek}+`)
++	ref := *re
++	ref.plan, ref.maxBitStateLen = nil, 0
++	for _, start := range []string{"", "α", "βγ", "\u0380", "\xce\xff"} {
++		for _, gap := range []int{0, 1, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 71, 72, 73, 128, 129} {
++			for _, suffix := range []string{"", "λδ", "λ\xffδ", "\xf4\x8f\xbf\xbfλ", "\xe2\xceβ", "α" + strings.Repeat("界", 32)} {
++				s := strings.Repeat(start+strings.Repeat("!", gap)+suffix, 3)
++				for _, longest := range []bool{false, true} {
++					re.longest, ref.longest = longest, longest
++					want := ref.FindAllStringIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) || re.MatchString(s) != (len(want) > 0) || re.Match([]byte(s)) != (len(want) > 0) {
++						t.Fatalf("%q longest=%t: want %v", s, longest, want)
++					}
 +				}
 +			}
 +		}

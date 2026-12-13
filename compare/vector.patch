@@ -1,16 +1,29 @@
 diff --git a/src/regexp/atom.go b/src/regexp/atom.go
 --- a/src/regexp/atom.go
 +++ b/src/regexp/atom.go
-@@ -137,6 +137,9 @@
- 				break
- 			}
+@@ -104,15 +104,22 @@
+ // searchClass rejects impossible starts before decoding a non-ASCII
+ // class. Once a run starts, only complete runes can extend the match.
+ func searchClass[S string | []byte](a *atomSearch, s S, pos int, exists bool) (int, int) {
++	last := pos
+ 	for pos < len(s) {
+ 		c := s[pos]
+ 		if c < 0xc2 || a.ascii[c&15]&(1<<((c>>4)-12)) == 0 {
  			pos++
-+			if len(s)-pos >= 64 {
++			// Short gaps between matches rarely repay vector setup.
++			if pos-last >= 8 && len(s)-pos >= 64 {
 +				pos = skipLeads(s, pos, &a.ascii)
++				last = pos
 +			}
  			continue
  		}
- 		width := 1
+ 		r, w := classRune(s, pos)
+ 		if !a.inst.MatchRune(r) {
+ 			pos += w
++			last = pos
+ 			continue
+ 		}
+ 		start := pos
 diff --git a/src/regexp/starts_scalar.go b/src/regexp/starts_scalar.go
 --- a/src/regexp/starts_scalar.go
 +++ b/src/regexp/starts_scalar.go

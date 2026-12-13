@@ -38,6 +38,22 @@ cases=[
     ('mixed-control','[aα]+','abc αβγ '*8192),
     ('empty-control',r'\p{Greek}*','abc αβ '*1024),
 ]
+root=work/'stock'
+files=sorted(p for p in (root/'src/go').rglob('*.go') if not p.name.endswith('_test.go') and 'testdata' not in p.parts)
+source=b'\n'.join(p.read_bytes() for p in files)
+assert len(files)==158 and len(source)==1705541
+assert hashlib.sha256(source).hexdigest()=='feefb0529608ebd93570ec5929e1d9530f8640b8d75939cfb6c2ba1dd93dc6d1'
+(out/'go-files.txt').write_text(''.join(p.relative_to(root).as_posix()+'\n' for p in files))
+for name,expr in [('greek',greek),('han',han),('cyrillic',r'\p{Cyrillic}+'),('two',r'[\x{80}-\x{7ff}]+'),('any',r'[\x{80}-\x{10ffff}]+'),('ascii','[A-Z]+')]:
+    cases.append(('source-'+name,expr,source.decode()))
+for gap in (1,7,8,9,16,32,64,256):
+    cases.append(('gap-'+str(gap),greek,('Ω'+'!'*gap)*4096))
+cases.extend([
+    ('shared-lead',greek,('\u0380'+'!'*6+'α')*8192),
+    ('miss-then-dense',greek,'!'*262144+'αβγ'*65536),
+    ('dense-then-miss',greek,'αβγ'*65536+'!'*262144),
+    ('no-leading-match',han,'ΒΓΔ'*65536),
+])
 sides=['stock','single','trial','probe','rust']
 manifest=[]
 for i,(name,expr,text) in enumerate(cases):
@@ -60,7 +76,7 @@ with (out/'offsets.jsonl').open('w') as f, (out/'measure.jsonl').open('w') as m:
             count=len(spans)
             width=sum(hi-lo for _,lo,hi in spans)
             print(json.dumps([i,side,count,width,hashlib.sha256(raw).hexdigest()]),file=f,flush=True)
-        for j in range(15 if i in (0,9,10,11,24) else 5):
+        for j in range(15 if i in (0,9,10,11,24,30,37,38) else 5):
             for k in [0,1,4,2,3]:
                 side=sides[(j+k)%5]
                 v=list(map(int,run(i,side,'time').split()))
