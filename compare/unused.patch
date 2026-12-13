@@ -1,0 +1,27 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -253,16 +253,17 @@
+ 			pc = inst.Out
+ 
+ 		case syntax.InstCapture:
++			// Only a requested slot can have a pending restore.
++			if inst.Arg >= uint32(len(b.cap)) {
++				pc = inst.Out
++				break
++			}
+ 			if arg {
+-				// Finished inst.Out; restore the old value.
+ 				b.cap[inst.Arg] = pos
+ 				goto Next
+ 			}
+-			if inst.Arg < uint32(len(b.cap)) {
+-				// Restore this slot if the continuation fails.
+-				b.resume(pc, b.cap[inst.Arg])
+-				b.cap[inst.Arg] = pos
+-			}
++			b.resume(pc, b.cap[inst.Arg])
++			b.cap[inst.Arg] = pos
+ 			pc = inst.Out
+ 
+ 		case syntax.InstEmptyWidth:

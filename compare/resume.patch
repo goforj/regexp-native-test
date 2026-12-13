@@ -1,0 +1,77 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -122,13 +122,17 @@
+ 	return true
+ }
+ 
+-// push pushes (pc, pos, arg) onto the job stack if it should be
+-// visited.
+-func (b *bitState) push(re *Regexp, pc uint32, pos int, arg bool) {
+-	// Only check shouldVisit when arg is false.
+-	// When arg is true, we are continuing a previous visit.
+-	if re.prog.Inst[pc].Op != syntax.InstFail && (arg || b.shouldVisit(pc, pos)) {
+-		b.jobs = append(b.jobs, job{pc: pc, arg: arg, pos: pos})
++// resume saves the second arm of an alternation or a capture restore.
++// The interpreter has already visited this instruction. The saved
++// position for a capture may be a previous value, including -1.
++func (b *bitState) resume(pc uint32, pos int) {
++	b.jobs = append(b.jobs, job{pc: pc, arg: true, pos: pos})
++}
++
++// push saves a new state only if it can still lead to a match.
++func (b *bitState) push(re *Regexp, pc uint32, pos int) {
++	if re.prog.Inst[pc].Op != syntax.InstFail && b.shouldVisit(pc, pos) {
++		b.jobs = append(b.jobs, job{pc: pc, pos: pos})
+ 	}
+ }
+ 
+@@ -191,21 +195,15 @@
+ 		case syntax.InstFail:
+ 			panic("unexpected InstFail")
+ 		case syntax.InstAlt:
+-			// Cannot just
+-			//   b.push(inst.Out, pos, false)
+-			//   b.push(inst.Arg, pos, false)
+-			// If during the processing of inst.Out, we encounter
+-			// inst.Arg via another path, we want to process it then.
+-			// Pushing it here will inhibit that. Instead, re-push
+-			// inst with arg==true as a reminder to push inst.Arg out
+-			// later.
++			// Defer the second arm without marking it visited. The
++			// first arm may reach it first, at higher priority.
+ 			if arg {
+ 				// Finished inst.Out; try inst.Arg.
+ 				arg = false
+ 				pc = inst.Arg
+ 				break
+ 			}
+-			b.push(re, pc, pos, true)
++			b.resume(pc, pos)
+ 			pc = inst.Out
+ 
+ 		case syntax.InstAltMatch:
+@@ -213,12 +211,12 @@
+ 			switch re.prog.Inst[inst.Out].Op {
+ 			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+ 				// inst.Arg is the match.
+-				b.push(re, inst.Arg, pos, false)
++				b.push(re, inst.Arg, pos)
+ 				pc = inst.Arg
+ 				pos = b.end
+ 			default:
+ 				// inst.Out is the match - non-greedy
+-				b.push(re, inst.Out, b.end, false)
++				b.push(re, inst.Out, b.end)
+ 				pc = inst.Out
+ 			}
+ 
+@@ -262,7 +260,7 @@
+ 			}
+ 			if inst.Arg < uint32(len(b.cap)) {
+ 				// Restore this slot if the continuation fails.
+-				b.push(re, pc, b.cap[inst.Arg], true)
++				b.resume(pc, b.cap[inst.Arg])
+ 				b.cap[inst.Arg] = pos
+ 			}
+ 			pc = inst.Out

@@ -1,7 +1,7 @@
-name: Compare folded keyword lists and unused captures on native Linux runners
+name: Compare backtracking continuations and capture handling on native Linux runners
 on:
   push:
-    branches: [validate-fold-list]
+    branches: [validate-resume-capture]
 permissions:
   contents: read
 jobs:
@@ -10,14 +10,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: package
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: package
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
