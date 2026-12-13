@@ -1,40 +1,25 @@
-diff --git a/src/regexp/word.go b/src/regexp/word.go
---- a/src/regexp/word.go
-+++ b/src/regexp/word.go
-@@ -79,7 +79,7 @@
- // searchWord skips a rejected word in full. No interior byte can have a
- // leading boundary, including when a search resumes partway through a word.
- func searchWord[S string | []byte](s S, pos int, p *wordSearch) (int, int) {
--	for pos < len(s) {
-+	for pos <= len(s)-p.min {
- 		if p.flags[s[pos]]&wordStart == 0 {
- 			// A single separator does not justify setting up a vector search.
- 			pos++
-@@ -89,12 +89,25 @@
- 			for pos < len(s) && p.flags[s[pos]]&wordStart == 0 {
- 				pos++
- 			}
--			if pos == len(s) {
-+			if pos > len(s)-p.min {
- 				break
- 			}
- 		}
-+		// A failed interior byte rules out every earlier start in the
-+		// window. It can itself start a word if the first class differs.
-+		i := pos + p.min - 1
-+		for i > pos && p.flags[s[i]]&wordRest != 0 {
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -261,12 +261,18 @@
+ 	}
+ 	for pos <= len(s)-minLen {
+ 
+-		if !asciiWord[s[pos]] {
+-			pos++
++		// The last separator in the required prefix rules out all
++		// possible starts through that separator.
++		i := pos + minLen - 1
++		for i >= pos && asciiWord[s[i]] {
 +			i--
 +		}
-+		if i > pos {
-+			pos = i
-+			if p.flags[s[i]]&wordStart == 0 {
-+				pos++
-+			}
-+			continue
-+		}
++		if i >= pos {
++			pos = i + 1
+ 			continue
+ 		}
  		start := pos
 -		pos++
-+		pos += p.min
- 		if start == 0 || p.flags[s[start-1]]&wordByte == 0 {
- 			for pos < len(s) && p.flags[s[pos]]&wordRest != 0 {
- 				pos++
++		pos += minLen
+ 
+ 		for pos < len(s) && asciiWord[s[pos]] {
+ 			pos++

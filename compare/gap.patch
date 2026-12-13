@@ -1,17 +1,72 @@
-diff --git a/src/regexp/word.go b/src/regexp/word.go
---- a/src/regexp/word.go
-+++ b/src/regexp/word.go
-@@ -81,7 +81,9 @@
- func searchWord[S string | []byte](s S, pos int, p *wordSearch) (int, int) {
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -199,10 +199,8 @@
+ // searchCounted reads each maximal class run once. A bounded repetition
+ // can end in the middle of a run unless it requires a word boundary.
+ func searchCounted[S string | []byte](a *atomSearch, s S, pos int, exists bool) (int, int) {
+-	if a.word && pos > 0 && syntax.IsWordChar(rune(s[pos-1])) {
+-		for pos < len(s) && syntax.IsWordChar(rune(s[pos])) {
+-			pos++
+-		}
++	if a.word {
++		return searchWhole(s, pos, a.min, a.max)
+ 	}
+ 	start, n := pos, 0
  	for pos < len(s) {
- 		if p.flags[s[pos]]&wordStart == 0 {
--			if len(s)-pos >= 64 {
-+			// A single separator does not justify setting up a vector search.
-+			pos++
-+			if len(s)-pos >= 64 && p.flags[s[pos]]&wordStart == 0 {
- 				pos = skipAtom(s, pos, &p.first, false)
+@@ -227,7 +225,7 @@
+ 		if ok {
+ 			n++
+ 			pos += w
+-			if !a.word && (n == a.max || exists && n >= a.min) {
++			if n == a.max || exists && n >= a.min {
+ 				return start, pos
  			}
- 			for pos < len(s) && p.flags[s[pos]]&wordStart == 0 {
+ 			continue
+@@ -243,3 +241,43 @@
+ 	}
+ 	return -1, 0
+ }
++
++// asciiWord matches the ASCII boundary definition even on malformed input.
++// Continuation bytes and every non-ASCII leading byte are non-word bytes.
++var asciiWord = func() (table [256]bool) {
++	for i := range table {
++		table[i] = syntax.IsWordChar(rune(i))
++	}
++	return
++}()
++
++// searchWhole considers only maximal word runs. A search resumed in the
++// middle of a run cannot match until the next boundary.
++func searchWhole[S string | []byte](s S, pos, minLen, maxLen int) (int, int) {
++	if pos > 0 && asciiWord[s[pos-1]] {
++		for pos < len(s) && asciiWord[s[pos]] {
++			pos++
++		}
++	}
++	for pos <= len(s)-minLen {
++
++		if !asciiWord[s[pos]] {
++			pos++
++			continue
++		}
++		start := pos
++		pos++
++
++		for pos < len(s) && asciiWord[s[pos]] {
++			pos++
++		}
++		if pos-start >= minLen && (maxLen < 0 || pos-start <= maxLen) {
++			return start, pos
++		}
++		if pos == len(s) {
++			break
++		}
++		pos++
++	}
++	return -1, 0
++}
 diff --git a/src/regexp/word_min_test.go b/src/regexp/word_min_test.go
 new file mode 100644
 --- /dev/null
@@ -29,13 +84,13 @@ new file mode 100644
 +	"testing"
 +)
 +
-+// TestWordMinimum exercises failed interior bytes that can start another
-+// word, invalid encodings, and searches that resume inside a valid word.
++// TestWordMinimum compares exact, bounded and unbounded whole words
++// at every byte offset, including malformed text and multibyte runes.
 +func TestWordMinimum(t *testing.T) {
-+	for _, expr := range []string{`\b\w{12,}\b`, `\b\w{1,5}\b`, `\b([a-z]{3,})\b`, `\b[A-Z][a-z]{2,6}?\b`, `\b[a-z][0-9]{2,}\b`, `\b[a-z][0-9]{0}\b`, `\b[0-9]{2,4}\b`, `\b[A-Z_][A-Z0-9_]*\b`} {
++	for _, expr := range []string{`\b\w{12,}\b`, `\b\w{1,5}\b`, `\b\w+\b`, `\b\w{3}\b`, `\b\w{2,5}\b`, `\b[0-9A-Z_a-z]{2,}\b`} {
 +		re := MustCompile(expr)
-+		if _, ok := re.plan.(*wordSearch); !ok {
-+			t.Fatalf("no word search for %q", expr)
++		if a, ok := re.plan.(*atomSearch); !ok || !a.word {
++			t.Fatalf("missing counted word plan for %q: %T", expr, re.plan)
 +		}
 +		ref := *re
 +		ref.plan, ref.maxBitStateLen = nil, 0
