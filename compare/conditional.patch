@@ -1,0 +1,103 @@
+diff --git a/src/regexp/starts_simd_amd64.go b/src/regexp/starts_simd_amd64.go
+--- a/src/regexp/starts_simd_amd64.go
++++ b/src/regexp/starts_simd_amd64.go
+@@ -43,16 +43,17 @@
+ 		y := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+ 		i += step
+ 		z := archsimd.LoadUint8x32([]byte(s[i : i+32]))
+-		// Mask after shifting to discard bits from adjacent bytes.
+-		upper := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
+-		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8()).And(hi.LookupModOrZeroGrouped(upper.BitsToInt8()))
++		first := a.LookupModOrZeroGrouped(x.And(low).BitsToInt8())
+ 		second := b.LookupModOrZeroGrouped(y.And(low).BitsToInt8())
+ 		third := c.LookupModOrZeroGrouped(z.And(low).BitsToInt8())
+ 		hits := first.And(second).And(third)
+ 		if !hits.IsZero() {
++			// Empty blocks need no fourth lookup. Mask off bits shifted
++			// into the upper nibble from an adjacent byte.
++			upper := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
+ 			// Visit nonzero lanes in input order, including lanes whose
+ 			// only surviving branch occupies a low bit.
+-			lanes := ^hits.Equal(archsimd.Uint8x32{}).ToBits()
++			lanes := ^hits.And(hi.LookupModOrZeroGrouped(upper.BitsToInt8())).Equal(archsimd.Uint8x32{}).ToBits()
+ 			for ; lanes != 0; lanes &= lanes - 1 {
+ 				k := bits.TrailingZeros32(lanes)
+ 				if !utf8.RuneStart(s[pos+k]) {
+@@ -89,16 +90,17 @@
+ 		i += step
+ 		copy(buf[:], s[i:i+16])
+ 		z := archsimd.LoadUint8x16(buf[:])
+-		// Mask after shifting to discard bits from adjacent bytes.
+-		upper := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
+-		first := a.LookupModOrZero(x.And(low).BitsToInt8()).And(hi.LookupModOrZero(upper.BitsToInt8()))
++		first := a.LookupModOrZero(x.And(low).BitsToInt8())
+ 		second := b.LookupModOrZero(y.And(low).BitsToInt8())
+ 		third := c.LookupModOrZero(z.And(low).BitsToInt8())
+ 		hits := first.And(second).And(third)
+ 		if !hits.IsZero() {
++			// Empty blocks need no fourth lookup. Mask off bits shifted
++			// into the upper nibble from an adjacent byte.
++			upper := x.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
+ 			// Visit nonzero lanes in input order, including lanes whose
+ 			// only surviving branch occupies a low bit.
+-			lanes := ^hits.Equal(archsimd.Uint8x16{}).ToBits()
++			lanes := ^hits.And(hi.LookupModOrZero(upper.BitsToInt8())).Equal(archsimd.Uint8x16{}).ToBits()
+ 			for ; lanes != 0; lanes &= lanes - 1 {
+ 				k := bits.TrailingZeros16(lanes)
+ 				if !utf8.RuneStart(s[pos+k]) {
+diff --git a/src/regexp/starts_simd_arm64.go b/src/regexp/starts_simd_arm64.go
+--- a/src/regexp/starts_simd_arm64.go
++++ b/src/regexp/starts_simd_arm64.go
+@@ -35,11 +35,14 @@
+ 		copy(buf[:w], s[start:start+w])
+ 		v := simd.LoadUint8s(buf[:])
+ 		x := v.And(low)
+-		// Mask after shifting to discard bits from adjacent bytes.
++		bits := a.LookupOrZero(x).And(b.LookupOrZero(x).LookupOrZero(one)).And(c.LookupOrZero(x).LookupOrZero(two))
++		if !bits.NotEqual(zero).Any() {
++			pos += w - 2*step
++			continue
++		}
++		// Only blocks with a possible start need a fourth lookup.
+ 		upper := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(low)
+-		first := a.LookupOrZero(x).And(hi.LookupOrZero(upper))
+-		bits := first.And(b.LookupOrZero(x).LookupOrZero(one)).And(c.LookupOrZero(x).LookupOrZero(two))
+-		hits := bits.NotEqual(zero)
++		hits := bits.And(hi.LookupOrZero(upper)).NotEqual(zero)
+ 		if !hits.Any() {
+ 			pos += w - 2*step
+ 			continue
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -104,3 +104,30 @@
+ 		}
+ 	}
+ }
++
++// TestEmptyBlocks checks both ways to reject an entire vector and the
++// first possible match in the overlapping tail of the next window.
++func TestEmptyBlocks(t *testing.T) {
++	for _, stride := range []int{1, 2} {
++		f := startFilter{stride: stride}
++		for i, c := range []byte("Abc") {
++			f.full[i][c], f.low[i][c&15] = 1, 1
++		}
++		f.setHigh()
++		for _, pad := range []string{"!", "abc", "a-b-c-", "ABc", "abc!", "xxx"} {
++			for n := 0; n < 160; n++ {
++				prefix := strings.Repeat(pad, n)
++				end := "Abc"
++				if stride == 2 {
++					end = "-A-b-c"
++				}
++				s := prefix + end + strings.Repeat("!", 96)
++				i, m := nextStart(s, 0, &f)
++				j, k := nextStart([]byte(s), 0, &f)
++				if i != len(prefix) || j != i || m != 1 || k != 1 {
++					t.Fatalf("stride=%d pad=%q n=%d: string=(%d,%x) bytes=(%d,%x)", stride, pad, n, i, m, j, k)
++				}
++			}
++		}
++	}
++}

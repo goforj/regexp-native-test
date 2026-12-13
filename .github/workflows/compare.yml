@@ -1,7 +1,7 @@
-name: Compare SIMD start filters on native Linux runners
+name: Check conditional SIMD lookups on native Linux runners
 on:
   push:
-    branches: [validate-start-nibbles]
+    branches: [validate-conditional-nibble]
 permissions:
   contents: read
 jobs:
@@ -12,6 +12,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: amd64
+            os: linux
+            suite: package
+          - runner: ubuntu-24.04-arm
+            arch: arm64
             os: linux
             suite: package
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
