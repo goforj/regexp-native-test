@@ -33,41 +33,30 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    if test "$SUITE" = distribution; then
-        git -C "$work/stock" apply --whitespace=error "$in/search.patch"
-        (cd "$work/stock/src" && bash all.bash)
-        exit 0
-    fi
     (cd "$work/stock/src" && ./make.bash)
     cp -a "$work/stock" "$work/trial"
     export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
     git -C "$TRIAL" apply --check "$in/search.patch"
     git -C "$TRIAL" apply "$in/search.patch"
     git -C "$TRIAL" diff --check
-    fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
-    rustc -vV
+    cp -a "$TRIAL" "$work/probe"
+    git -C "$work/probe" apply --whitespace=error "$in/density.patch"
+    fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
 }
 bootstrap
 cd "$in"
-for tree in "$SOURCE" "$TRIAL"; do
-    GOROOT="$tree" "$tree/bin/go" test -count=1 regexp/...
+export BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
+for side in stock trial probe; do
+    export GOROOT="$work/$side"
+    "$GOROOT/bin/go" test -c -o "$work/$side.test" probe_test.go
+    if test "$side" = probe; then
+        "$GOROOT/bin/go" test -count=1 regexp/...
+        GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
+    fi
 done
-GOROOT="$TRIAL" "$TRIAL/bin/go" test -race -count=1 regexp/...
-GOROOT="$TRIAL" GOEXPERIMENT=nosimdstable "$TRIAL/bin/go" test -count=1 regexp/...
-cp branches_test.go "$TRIAL/src/regexp/supplemental_branches_test.go"
-GOROOT="$TRIAL" "$TRIAL/bin/go" test -count=1 -run '^TestBranchEquivalence$' -v regexp
-bash build.sh
-fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
-for side in stock trial; do
-    GOROOT="$work/$side" "$work/$side/bin/go" test -c -o "$work/$side.cost" construction_test.go
-done
-export GOMAXPROCS=1 CORPUS="$doc/input-text.txt"
-python3 measure.py
-for i in {1..6}; do
-    if (( i%2 )); then order="stock trial"; else order="trial stock"; fi
-    for side in $order; do
-        "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"
+export GOMAXPROCS=1
+for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
+    for side in $sequence; do
+        "$work/$side.test" -test.bench=. -test.benchtime=80ms -test.benchmem >> "$out/$side.txt"
     done
 done
-python3 recheck.py "$work" "$work/rebar" "$out"
-python3 followup.py "$work" "$work/rebar" "$out"

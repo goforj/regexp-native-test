@@ -1,0 +1,50 @@
+// Package probe checks literal searches on repetitive and ordinary documents.
+package probe
+
+import (
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// BenchmarkLiteralProbe compares immediate hits and sparse and dense misses
+// using identical byte offsets on all three implementations.
+func BenchmarkLiteralProbe(b *testing.B) {
+	data, err := os.ReadFile(os.Getenv("BOOK"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	book := string(data)
+	for _, tc := range []struct{ name, lit, text string }{
+		{"early", "abc", "abc"},
+		{"tiny", "abc", "no"},
+		{"dense", "abc", strings.Repeat("abd", 4096)},
+		{"denseLate", "abc", strings.Repeat("abd", 4096) + "abc"},
+		{"delayedDense", "abc", strings.Repeat("z", 32) + strings.Repeat("abd", 4096)},
+		{"overlap", "aaa", strings.Repeat("aab", 4096)},
+		{"periodic", "abc", strings.Repeat("axy12345", 4096)},
+		{"sparse", "abc", strings.Repeat("field,", 4096)},
+		{"natural", "the", book},
+		{"commonMiss", "aqj", book},
+		{"frequentMiss", "aei", book},
+		{"rareMiss", "zqj", book},
+		{"long", "Sherlock Holmes", book},
+	} {
+		re := regexp.MustCompile(tc.lit)
+		start := strings.Index(tc.text, tc.lit)
+		var want []int
+		if start >= 0 {
+			want = []int{start, start + len(tc.lit)}
+		}
+		if !slices.Equal(want, re.FindStringIndex(tc.text)) || !slices.Equal(want, re.FindIndex([]byte(tc.text))) {
+			b.Fatalf("%s wrong offset, want %v", tc.name, want)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				re.MatchString(tc.text)
+			}
+		})
+	}
+}
