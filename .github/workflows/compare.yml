@@ -1,7 +1,7 @@
-name: Test regexp block filtering across the Go distribution and document searches
+name: Compare bounded regexp searches across Go and Rust
 on:
   push:
-    branches: [validate-blocks-panel]
+    branches: [validate-gap-window]
 permissions:
   contents: read
 jobs:
@@ -13,27 +13,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: panel
+            suite: window
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: panel
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: distribution
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: distribution
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: standard
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: standard
+            suite: window
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
@@ -55,7 +39,7 @@ jobs:
           go-version: '1.27.0'
           cache: false
       - name: Test and compare on pinned Go sources
-        run: bash compare/check.sh
+        run: bash compare/window.sh
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

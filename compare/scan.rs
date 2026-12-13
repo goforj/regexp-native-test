@@ -23,7 +23,7 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
         for i in 1.. {
             assert_eq!(scan(),(n,total));
             let elapsed=start.elapsed();
-            if elapsed>=Duration::from_millis(100){
+            if elapsed>=Duration::from_millis(45){
                 println!("{} {} {} {} {}",id,n,total,elapsed.as_nanos(),i);
                 break
             }

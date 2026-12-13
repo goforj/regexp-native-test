@@ -33,6 +33,18 @@ cases=[
     ('rare-start',expr[20],('xyz'*3600+'abcxyz')*16),
     ('rare-end',expr[20],('abc'*3600+'xyz')*16),
     ('long-single',expr[3],('begin'+'x'*12000+'end\n'+'row\n'*5)*10),
+    ('adjacent-miss-tail',expr[3],'beginendend'+'z'*131072),
+    ('early-tail',expr[3],'beginend'+'z'*131072),
+    ('long-adjacent',expr[3],('begin'+'Z'*4200+'end\n')*128),
+    ('later-start',expr[3],('begin\n\nend'+'w'*5000+'begin end\n'+'row\n'*4)*20),
+    ('line-limit',expr[3],('begin'+'line\n'*3+'end\n'+'line\n'*4)*1000),
+    ('max-bound',r'abc(?:\s*.+\s*){0,128}xyz',('abc'+'p xyz q xyz\n'*130)*8),
+    ('unicode-lazy',expr[18],('abc 界 🌐 abc xyz xyz\n'+'row\n'*6)*300),
+    ('lazy-lines',expr[4],('begin x end\nend\n'+'row\n'*5)*400),
+    ('empty-lazy',expr[4],('beginendend'+'w'*1024)*80),
+    ('sparse-overlap',expr[6],'a'*20+'X'*131072+'aa\n'),
+    ('padded-chunks',expr[3],('begin'+' '*5000+'end\n'+'row\n'*5)*64),
+    ('alternating',expr[9],('abc'+'x'*5000+'xyz\n'+'row\n'*3)*24),
 ]
 names=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
@@ -60,10 +72,11 @@ with tempfile.TemporaryDirectory(dir=b) as tmp:
     if len(sys.argv)>4:sys.exit(0)
     with (out/'measure.jsonl').open('w') as log:
         for i,c in enumerate(cases):
-            for j in range(4):
+            for j in range(8):
                 a=(i+j)%4
-                for e in names[a:]+names[:a]:
+                for step in (0,1,3,2):
+                    e=names[(a+step)%4]
                     v=list(map(int,run(i,e,'time').split()))
-                    assert v[:3]==[0,*checks[i][5:7]] and v[3]>=100000000 and v[4]>0
+                    assert v[:3]==[0,*checks[i][5:7]] and v[3]>=45000000 and v[4]>0
                     print(json.dumps([i,j,e,v]),file=log,flush=True)
             if (i+1)%5==0:print('completed',i+1,flush=True)

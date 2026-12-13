@@ -46,7 +46,7 @@ func main() {
 			if n != count || total != sum {
 				os.Exit(1)
 			}
-			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+			if elapsed := time.Since(start); elapsed >= 45*time.Millisecond {
 				fmt.Println(id, n, total, elapsed.Nanoseconds(), i)
 				break
 			}
