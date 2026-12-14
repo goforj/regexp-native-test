@@ -1,0 +1,546 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -18,6 +18,7 @@
+ 	lo, hi int
+ 	mid    byte
+ 	native bool
++	binary bool
+ }
+ 
+ // useLiteralFilter keeps the complete-prefix dispatcher and the literal
+@@ -46,6 +47,21 @@
+ 	return indexLiteral(s, lit)
+ }
+ 
++// indexNative uses the standard substring search on the remaining candidates.
++func indexNative[S string | []byte](s S, lit string, pos int) int {
++	var n int
++	switch v := any(s[pos:]).(type) {
++	case string:
++		n = strings.Index(v, lit)
++	case []byte:
++		n = bytes.Index(v, []byte(lit))
++	}
++	if n < 0 {
++		return -1
++	}
++	return pos + n
++}
++
+ // indexLiteral switches to the native substring search on frequent false
+ // starts. Probe again after each block so that a dense prefix cannot force
+ // the slower scan over a long suffix with no occurrences of the first byte.
+@@ -54,47 +70,41 @@
+ 		return indexLongLiteral(s, lit)
+ 	}
+ 	if len(lit) < 2 || len(lit) > bytealg.MaxLen || len(s) < 128 {
+-		switch v := any(s).(type) {
+-		case string:
+-			return strings.Index(v, lit)
+-		case []byte:
+-			return bytes.Index(v, []byte(lit))
+-		}
++		return indexNative(s, lit, 0)
+ 	}
+ 	end := len(s) - len(lit) + 1
+ 	pos, off, misses := 0, 0, 0
+-	probe := true
++	size := 2048
+ 	for pos < end {
+-		delta := runByteIndex(s[pos+off:end+off], lit[off])
++		var delta int
++		switch v := any(s[pos+off : end+off]).(type) {
++		case string:
++			delta = strings.IndexByte(v, lit[off])
++		case []byte:
++			delta = bytes.IndexByte(v, lit[off])
++		}
+ 		if delta < 0 {
+ 			return -1
+ 		}
+ 		pos += delta
+-		if s[pos+1] == lit[1] && string(s[pos:pos+len(lit)]) == lit {
++		if s[pos+len(lit)-1] == lit[len(lit)-1] && s[pos+1] == lit[1] && string(s[pos:pos+len(lit)]) == lit {
+ 			return pos
+ 		}
+-		// Try another necessary byte when the leading one keeps missing.
+-		// Two close misses switch back to the original lead.
++		// Two nearby misses suggest the alternate byte is also common.
+ 		if off != 0 {
+ 			if delta < 64 && misses != 0 {
+-				off = 0
+-				probe = false
++				return indexNative(s, lit, pos+1)
+ 			}
+-		} else if probe && (delta >= 64 || misses == 1) {
+-			off = len(lit) - 1
+-			for off > 1 && s[pos+off] == lit[off] {
+-				off--
++		} else if delta >= 64 || misses == 1 {
++			// Look for a different byte that rules out this false start.
++			for j := len(lit) - 1; j > 0; j-- {
++				if lit[j] != lit[0] && s[pos+j] != lit[j] {
++					off = j
++					break
++				}
+ 			}
+-			// An alignment covering this byte must put an equal byte
+-			// of the literal here. Skip only the intervening starts.
+-			bad := s[pos+off]
+-			shift := off
+-			for shift > 0 && lit[shift-1] != bad {
+-				shift--
+-			}
+-			pos += off - shift
+-			if lit[off] == lit[0] {
+-				off = 0
++			if off == 0 && delta >= 64 {
++				return indexNative(s, lit, pos+1)
+ 			}
+ 		}
+ 		pos++
+@@ -103,11 +113,11 @@
+ 			continue
+ 		}
+ 		misses++
+-		if misses < 3 || pos >= end {
++		if misses < 4 || pos >= end {
+ 			continue
+ 		}
+-		// Dense failures favor a native substring search.
+-		next := pos + min(end-pos, 8192)
++		// The final candidate needs len(lit)-1 bytes beyond this block.
++		next := pos + min(end-pos, size)
+ 		block := s[pos : next+(len(lit)-1)]
+ 		switch v := any(block).(type) {
+ 		case string:
+@@ -119,7 +129,9 @@
+ 			return pos + delta
+ 		}
+ 		pos = next
+-		off, misses = 0, 0
++		// After a dense block, one more close miss justifies a larger one.
++		size = min(size*8, 32768)
++		off, misses = 0, 3
+ 	}
+ 	return -1
+ }
+@@ -173,15 +185,5 @@
+ 			}
+ 		}
+ 	}
+-	var n int
+-	switch v := any(s).(type) {
+-	case string:
+-		n = strings.Index(v[pos:], lit)
+-	case []byte:
+-		n = bytes.Index(v[pos:], []byte(lit))
+-	}
+-	if n < 0 {
+-		return -1
+-	}
+-	return pos + n
++	return indexNative(s, lit, pos)
+ }
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -52,6 +52,11 @@
+ 	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
+ 	}
++	repeated := strings.IndexByte(lit[1:], lit[0]) >= 0
++	shortGap, block := 768, 4096
++	if repeated {
++		shortGap, block = 8192, 32768
++	}
+ 	if i >= 512 || end >= 4096 {
+ 		// A different byte in the literal can skip repeated false
+ 		// starts. Always compare the whole literal before accepting.
+@@ -64,7 +69,7 @@
+ 		}
+ 		// A single close pair can occur even in a sparse input.
+ 		// Switch only after two consecutive short gaps.
+-		near := probe == 0 && i < 768
++		near := probe == 0 && i < shortGap
+ 		for {
+ 			n := literalLead(s[i+1+probe:end+probe], lit[probe])
+ 			if n < 0 {
+@@ -74,7 +79,7 @@
+ 			if s[i+len(lit)-1] == lit[len(lit)-1] && string(s[i:i+len(lit)]) == lit {
+ 				return i, true
+ 			}
+-			if near && n < 768 {
++			if near && n < shortGap {
+ 				// A byte that distinguished one miss can be much
+ 				// more frequent than the first byte. Recheck the
+ 				// original probe once before switching to pairs.
+@@ -85,7 +90,7 @@
+ 				}
+ 				break
+ 			}
+-			near = n < 768
++			near = n < shortGap
+ 		}
+ 	}
+ 	off := len(lit) - 1
+@@ -108,18 +113,20 @@
+ 			off--
+ 		}
+ 	}
++	previous := 0
+ 	last, close := -1, 0
+ 	pos := i + 1
+ 	for end-pos >= 64 {
+ 		// Recheck the density between blocks. A cluster near the start
+ 		// should not force a pair scan over a long sparse suffix.
+-		stop := pos + min(4096, end-pos)
++		stop := pos + min(block, end-pos)
++		lo, hi := min(previous, off), max(previous, off)
+ 		var delta int
+-		switch v := any(s[pos : stop+off]).(type) {
++		switch v := any(s[pos+lo : stop+hi]).(type) {
+ 		case string:
+-			delta = pairString(v, off, lit[0], lit[off])
++			delta = pairString(v, hi-lo, lit[lo], lit[hi])
+ 		case []byte:
+-			delta = pairBytes(v, off, lit[0], lit[off])
++			delta = pairBytes(v, hi-lo, lit[lo], lit[hi])
+ 		}
+ 		if delta < 0 {
+ 			n := literalLead(s[stop:end], lit[0])
+@@ -133,24 +140,34 @@
+ 		if string(s[pos:pos+len(lit)]) == lit {
+ 			return pos, true
+ 		}
+-		// A pair can be common even when the literal is rare.
+-		// Select another byte that rejects this false positive.
+-		if len(lit) > 2 {
++		// Keep the last probe and pair it with a byte that failed.
++		// Always pairing with the leading byte can alternate between
++		// two common pairs on successive near misses.
++		if s[pos] != lit[0] {
++			previous = 0
++		} else if len(lit) > 2 {
+ 			for j := 1; j < len(lit); j++ {
+ 				n := off + j
+ 				if n >= len(lit) {
+ 					n -= len(lit) - 1
+ 				}
+ 				if s[pos+n] != lit[n] && lit[n] != lit[0] {
++					previous = 0
++					if repeated {
++						previous = off
++					}
+ 					off = n
+ 					break
+ 				}
+ 			}
+ 		}
+-		if last >= 0 && pos-last < 32 {
++		if last >= 0 && (pos-last < 32 || pos-last < 4096 && almostLiteral(s[pos:], lit)) {
+ 			close++
+ 			if close == 4 {
+-				return pos + 1, false
++				if pos >= 8192 {
++					return pos + 1, false
++				}
++				return indexNative(s, lit, pos+1), true
+ 			}
+ 		} else {
+ 			close = 0
+@@ -199,7 +216,9 @@
+ 		limit = 7
+ 	}
+ 	if distinct >= 2 && distinct <= limit && len(lit) <= bytealg.MaxLen {
++		var differing byte
+ 		for i := 0; i < len(lit); i++ {
++			differing |= lit[i] ^ lit[0]
+ 			if !present[lit[i]] {
+ 				return literalSample{}
+ 			}
+@@ -220,7 +239,9 @@
+ 				}
+ 			}
+ 		}
+-		return literalSample{hi: len(lit) - 1, native: true}
++		// If the low bit distinguishes the two bytes, it can reject
++		// candidates cheaply. A later block may have a larger alphabet.
++		return literalSample{hi: len(lit) - 1, native: true, binary: distinct == 2 && differing&1 != 0}
+ 	}
+ 	if distinct < 8 {
+ 		return literalSample{}
+@@ -311,7 +332,7 @@
+ 			}
+ 			return -1
+ 		}
+-		return denseIndex(s, lit)
++		return denseIndex(s, lit, sample.binary)
+ 	}
+ 	end := len(s) - len(lit) + 1
+ 	if len(s) >= len(lit) && s[:len(lit)] == lit {
+@@ -344,10 +365,13 @@
+ 		pos++
+ 		// Short literals are cheap to verify in bulk. Switch earlier
+ 		// if the sampled filters keep returning false positives.
+-		if delta < 8 || len(lit) < 8 && delta < 128 {
++		if delta < 8 || len(lit) < 8 && delta < 128 || delta < 64 && pos < 8192 && s[pos-1] == lit[0] {
+ 			close++
+ 			if close == 4 {
+-				break
++				if pos >= 8192 || s[pos-1] != lit[0] {
++					break
++				}
++				return indexNative(s, lit, pos)
+ 			}
+ 		} else {
+ 			close = 0
+@@ -368,16 +392,16 @@
+ 
+ // denseIndex checks both ends before comparing the rest of the literal.
+ // Repeated close candidates return to the native substring search.
+-func denseIndex(s, lit string) int {
++func denseIndex(s, lit string, binary bool) int {
+ 	end := len(s) - len(lit) + 1
+ 	i, close := 0, 0
+ 	for end-i >= wordLanes {
+-		n := wordEnds(s[i:], lit)
++		n := wordCandidate(s[i:], lit, binary)
+ 		if n < 0 {
+ 			return -1
+ 		}
+ 		i += n
+-		if len(lit) == 8 || s[i:i+len(lit)] == lit {
++		if s[i:i+len(lit)] == lit {
+ 			return i
+ 		}
+ 		i++
+@@ -399,3 +423,13 @@
+ 	}
+ 	return n + i
+ }
++
++// almostLiteral checks for repeated matches of all but one byte.
++func almostLiteral[S string | []byte](s S, lit string) bool {
++	for j := 0; j < len(lit); j++ {
++		if s[j] != lit[j] {
++			return string(s[j+1:len(lit)]) == lit[j+1:]
++		}
++	}
++	return true
++}
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -17,3 +17,8 @@
+ 
+ // literalSIMD requires the AVX2 instructions used by the pair scanner.
+ func literalSIMD() bool { return archsimd.X86.AVX2() }
++
++// wordCandidate uses the full four-byte comparisons on amd64.
++func wordCandidate(s, lit string, binary bool) int {
++	return wordEnds(s, lit)
++}
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -15,3 +15,17 @@
+ 
+ // literalSIMD is available on every supported arm64 processor.
+ func literalSIMD() bool { return true }
++
++// bitEnds locates the first candidate with matching low bits in the
++// first and last four bytes. Its caller verifies the entire literal.
++//
++//go:noescape
++func bitEnds(s, lit string) int
++
++// wordCandidate uses a low-bit filter only for a two-byte alphabet.
++func wordCandidate(s, lit string, binary bool) int {
++	if binary {
++		return bitEnds(s, lit)
++	}
++	return wordEnds(s, lit)
++}
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+--- a/src/regexp/literal_filter_test.go
++++ b/src/regexp/literal_filter_test.go
+@@ -108,3 +108,28 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralBlocks checks the earliest start across dense search blocks,
++// including a final short block and a change of probe in the middle of a rune.
++func TestLiteralBlocks(t *testing.T) {
++	for _, lit := range []string{"aa", "aaaa", "abac", "aabaa", "界語", "a\xffa", "a\x00b", strings.Repeat("a", 31) + "b"} {
++		miss := lit[:len(lit)-1] + "!"
++		for _, n := range []int{127, 128, 129, 2048, 16384 + 2048, 32768 + 16384 + 2048} {
++			for _, fill := range []string{miss, lit[:1] + "!", "!"} {
++				s := strings.Repeat(fill, n/len(fill)+32)
++				for _, offset := range []int{-1, 0, 1, 4, 5, 7, 16} {
++					prefix := s[:n+offset]
++					for _, tail := range []string{lit, lit[:len(lit)-1], strings.Repeat("-", 65) + lit + "!", lit[1:] + lit} {
++						text := prefix + tail
++						buf := []byte("!" + text + "!")
++						raw := buf[1 : 1+len(text) : 1+len(text)]
++						want := strings.Index(text, lit)
++						if a, b := indexLiteral(text, lit), indexLiteral(raw, lit); a != want || b != want || string(raw) != text {
++							t.Fatalf("literal %q prefix %d fill %q tail %q got %d and %d want %d", lit, len(prefix), fill, tail, a, b, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -359,3 +359,63 @@
+ 	MOVD $-1, R0
+ 	MOVD R0, ret+32(FP)
+ 	RET
++
++TEXT ·bitEnds(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD lit_base+16(FP), R2
++	MOVD lit_len+24(FP), R3
++	MOVD R0, R8
++	SUB R3, R1
++	SUB $15, R1
++	ADD R0, R1, R9
++	SUB $4, R3
++	MOVWU (R2)(R3), R4
++	MOVWU (R2), R5
++	ORR R4<<32, R5, R4
++	// Gather the low bits into one byte in increasing address order.
++	AND $0x0101010101010101, R4
++	MOVD $0x0102040810204080, R5
++	MUL R5, R4
++	LSR $56, R4
++	VDUP R4, V0.B16
++	PCALIGN $16
++packed:
++	ADD R3, R0, R6
++	FMOVQ 0(R0), F1
++	FMOVQ 1(R0), F2
++	FMOVQ 2(R0), F3
++	FMOVQ 3(R0), F4
++	FMOVQ 0(R6), F5
++	FMOVQ 1(R6), F6
++	FMOVQ 2(R6), F7
++	FMOVQ 3(R6), F8
++	// Each lane packs the same eight low bits as the literal.
++	VSLI $1, V2.B16, V1.B16
++	VSLI $1, V4.B16, V3.B16
++	VSLI $1, V6.B16, V5.B16
++	VSLI $1, V8.B16, V7.B16
++	VSLI $2, V3.B16, V1.B16
++	VSLI $2, V7.B16, V5.B16
++	VSLI $4, V5.B16, V1.B16
++	VCMEQ V0.B16, V1.B16, V1.B16
++	VSHRN $4, V1.H8, V1.B8
++	VMOV V1.D[0], R5
++	CBNZ R5, hit
++	CMP R9, R0
++	BEQ miss
++	ADD $16, R0
++	CMP R9, R0
++	CSEL LS, R0, R9, R0
++	B packed
++hit:
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, ret+32(FP)
++	RET
++miss:
++	MOVD $-1, R0
++	MOVD R0, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -433,7 +433,7 @@
+ 			}
+ 		}
+ 		for _, text := range []string{lit, strings.Repeat(lit, 64), strings.Repeat("abcd0123", 128) + lit, strings.Repeat("abcd"+strings.Repeat("x", size-8)+"0123", 128) + lit, strings.Repeat("x", 50) + lit + lit} {
+-			if got, want := denseIndex(text, lit), strings.Index(text, lit); got != want {
++			if got, want := denseIndex(text, lit, false), strings.Index(text, lit); got != want {
+ 				t.Fatalf("size %d, input %d, got %d, want %d", size, len(text), got, want)
+ 			}
+ 		}
+@@ -475,3 +475,69 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralPairChange makes the first and last bytes occur together
++// at a false start just after a different pair has failed. A subsequent
++// match may straddle a block or end at the final byte.
++func TestLiteralPairChange(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, tc := range []struct{ lit, block string }{
++		{"afab", "afaxbbbb"},
++		{"abaac", "abaabaccc"},
++		{"abac", "abaxc"},
++		{"a\x00a\xff", "a\x00ax\xff\xff"},
++		{"界語", "界誤"},
++	} {
++		for _, n := range []int{63, 64, 65, 255, 256, 257, 2047, 2048, 2049, 4095, 4096, 4097, 16383, 16384, 16385, 32767, 32768, 32769} {
++			prefix := strings.Repeat(tc.block, n/len(tc.block)+1)[:n]
++			for _, tail := range []string{tc.lit, tc.lit[1:], tc.lit + "!", strings.Repeat("!", n) + tc.lit} {
++				s := prefix + tail
++				want := strings.Index(s, tc.lit)
++				b := []byte("-" + s)
++				if i, j := indexComplete(s, tc.lit), indexComplete(b[1:], tc.lit); i != want || j != want {
++					t.Fatalf("literal %q prefix length %d total %d got %d and %d want %d", tc.lit, n, len(s), i, j, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralBinary covers every low-bit pattern, all alignments in a
++// vector, and a near match with equal low bits but different bytes.
++func TestLiteralBinary(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for mask := 0; mask < 256; mask++ {
++		var ends [8]byte
++		for j := range ends {
++			ends[j] = '0' + byte(mask>>j&1)
++		}
++		for _, width := range []int{8, 9, 16, 24, 32} {
++			lit := string(ends[:4]) + strings.Repeat("0", width-8) + string(ends[4:])
++			bad := []byte(lit)
++			bad[width-1] ^= 2
++			for _, gap := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65} {
++				before := strings.Repeat("!", gap) + string(bad) + "!"
++				for _, s := range []string{before, before + lit, before + lit + strings.Repeat("!", 64)} {
++					if got, want := denseIndex(s, lit, true), strings.Index(s, lit); got != want {
++						t.Fatalf("mask %02x width %d gap %d length %d got %d want %d", mask, width, gap, len(s), got, want)
++					}
++				}
++			}
++		}
++	}
++	for _, tc := range []struct {
++		s, lit string
++		binary bool
++	}{
++		{"01", "01101001", true}, {"02", "02202002", false}, {"012", "01101001", false},
++	} {
++		text := strings.Repeat(tc.s, 32768)
++		if got := samplePair(text, tc.lit); got.binary != tc.binary {
++			t.Fatalf("alphabet %q literal %q got %+v want binary %v", tc.s, tc.lit, got, tc.binary)
++		}
++	}
++}
