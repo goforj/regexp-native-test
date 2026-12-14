@@ -9441,6 +9441,115 @@ new file mode 100644
 +		}
 +	}
 +}
+diff --git a/src/regexp/syntax/assertions_test.go b/src/regexp/syntax/assertions_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/syntax/assertions_test.go
+@@ -0,0 +1,104 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syntax
++
++import (
++	"strings"
++	"testing"
++	"unicode"
++)
++
++// TestAssertionPairs covers both sides of a word boundary and keeps
++// negative sentinels distinct from non-ASCII input.
++func TestAssertionPairs(t *testing.T) {
++	runes := []rune{-1, -2, -1 << 31, 128, 0x3b1, 0xfffd, 0x10ffff, 1<<31 - 1}
++	for r := rune(0); r < 128; r++ {
++		runes = append(runes, r)
++	}
++	for _, left := range runes {
++		for _, right := range runes {
++			var want EmptyOp
++			if left < 0 {
++				want |= EmptyBeginText | EmptyBeginLine
++			}
++			if left == '\n' {
++				want |= EmptyBeginLine
++			}
++			if right < 0 {
++				want |= EmptyEndText | EmptyEndLine
++			}
++			if right == '\n' {
++				want |= EmptyEndLine
++			}
++			if IsWordChar(left) != IsWordChar(right) {
++				want |= EmptyWordBoundary
++			} else {
++				want |= EmptyNoWordBoundary
++			}
++			if got := EmptyOpContext(left, right); got != want {
++				t.Fatalf("context(%U,%U) = %x, want %x", left, right, got, want)
++			}
++		}
++	}
++}
++
++// TestRenderedRunes covers metacharacters, forced hyphens, printable
++// non-ASCII runes and numeric escapes at each encoding boundary.
++func TestRenderedRunes(t *testing.T) {
++	for r := rune(0); r <= unicode.MaxRune; r++ {
++		if r >= 0xd800 && r <= 0xdfff {
++			continue
++		}
++		var b strings.Builder
++		escape(&b, r, false)
++		if unicode.IsPrint(r) {
++			want := string(r)
++			if strings.ContainsRune(meta, r) {
++				want = "\\" + want
++			}
++			if b.String() != want {
++				t.Fatalf("%U has spelling %q, want %q", r, b.String(), want)
++			}
++		}
++	}
++	for _, tc := range []struct {
++		r     rune
++		force bool
++		want  string
++	}{
++		{'-', true, `\-`}, {'界', true, `\界`}, {'\n', false, `\n`}, {0, false, `\x00`}, {0x7f, false, `\x7f`},
++		{0x200b, false, `\x{200b}`}, {0x10ffff, false, `\x{10ffff}`},
++	} {
++		var b strings.Builder
++		escape(&b, tc.r, tc.force)
++		if b.String() != tc.want {
++			t.Fatalf("%U escaped as %q, want %q", tc.r, b.String(), tc.want)
++		}
++	}
++}
++
++// TestWordMembership keeps the expected ASCII set independent of the
++// lookup used for both context and the public predicate.
++func TestWordMembership(t *testing.T) {
++	for r := rune(-1); r <= unicode.MaxRune; r++ {
++		want := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++		if IsWordChar(r) != want {
++			t.Fatalf("word character %U, want %v", r, want)
++		}
++	}
++}
++
++// TestFoldBudget checks long runs of uncased characters on both sides
++// of the limit, including classes whose complement is cheaper to scan.
++func TestFoldBudget(t *testing.T) {
++	for _, n := range []rune{99, 100, 101, 1024} {
++		for _, ranges := range [][]rune{{0x4e00, 0x4e00 + n - 1}, {0, 0x4dff, 0x4e00 + n, unicode.MaxRune}} {
++			re := &Regexp{Op: OpCharClass, Rune: ranges}
++			if charClassIsFoldSensitive(re) != (n > 100) {
++				t.Fatalf("%v, size %d", ranges, n)
++			}
++		}
++	}
++}
 diff --git a/src/regexp/syntax/batch_test.go b/src/regexp/syntax/batch_test.go
 new file mode 100644
 --- /dev/null
@@ -9898,6 +10007,173 @@ diff --git a/src/regexp/syntax/parse.go b/src/regexp/syntax/parse.go
  			if c, t, err = nextRune(t); err != nil {
  				return nil, err
  			}
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -79,36 +79,39 @@
+ // at the end of the text.
+ func EmptyOpContext(r1, r2 rune) EmptyOp {
+ 	var op EmptyOp = EmptyNoWordBoundary
+-	var boundary byte
+-	switch {
+-	case IsWordChar(r1):
+-		boundary = 1
+-	case r1 == '\n':
+-		op |= EmptyBeginLine
+-	case r1 < 0:
+-		op |= EmptyBeginText | EmptyBeginLine
+-	}
+-	switch {
+-	case IsWordChar(r2):
+-		boundary ^= 1
+-	case r2 == '\n':
+-		op |= EmptyEndLine
+-	case r2 < 0:
+-		op |= EmptyEndText | EmptyEndLine
+-	}
+-	if boundary != 0 { // IsWordChar(r1) != IsWordChar(r2)
+-		op ^= (EmptyWordBoundary | EmptyNoWordBoundary)
++	if uint32(r1) < utf8.RuneSelf {
++		op ^= contextBits[r1].left
++	} else if r1 < 0 {
++		op |= EmptyBeginLine | EmptyBeginText
++	}
++	if uint32(r2) < utf8.RuneSelf {
++		op ^= contextBits[r2].right
++	} else if r2 < 0 {
++		op |= EmptyEndLine | EmptyEndText
+ 	}
+ 	return op
+ }
++
++// contextBits holds the zero-width assertions contributed by each
++// adjacent ASCII rune. A word character on both sides cancels out.
++var contextBits = func() [utf8.RuneSelf]struct{ left, right EmptyOp } {
++	var bits [utf8.RuneSelf]struct{ left, right EmptyOp }
++	bits['\n'].left = EmptyBeginLine
++	bits['\n'].right = EmptyEndLine
++	for r := range bits {
++		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' {
++			bits[r].left = EmptyWordBoundary | EmptyNoWordBoundary
++			bits[r].right = EmptyWordBoundary | EmptyNoWordBoundary
++		}
++	}
++	return bits
++}()
+ 
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	return uint32(r) < utf8.RuneSelf && contextBits[r].left&EmptyWordBoundary != 0
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
+diff --git a/src/regexp/syntax/regexp.go b/src/regexp/syntax/regexp.go
+--- a/src/regexp/syntax/regexp.go
++++ b/src/regexp/syntax/regexp.go
+@@ -218,7 +218,8 @@
+ // ranges. For performance reasons, it may return true even for
+ // non-fold-sensitive OpCharClass nodes.
+ func charClassIsFoldSensitive(re *Regexp) bool {
+-	// Avoid degenerate cases by capping total iterations.
++	// Charge each range before checking its runes. If it exceeds the
++	// limit, either a fold or the limit itself would return true.
+ 	const maxIter = 100
+ 	var iter int
+ 	if includesMostFoldableRunes(re) {
+@@ -237,11 +238,14 @@
+ 			if i < len(re.Rune) {
+ 				hi = min(hi, re.Rune[i]-1)
+ 			}
++			if lo > hi {
++				continue
++			}
++			iter += int(hi-lo) + 1
++			if iter > maxIter {
++				return true
++			}
+ 			for r := lo; r <= hi; r++ {
+-				iter++
+-				if iter > maxIter {
+-					return true
+-				}
+ 				// For each rune, we only need to check one rune that it folds
+ 				// to, not everything *those* runes fold to. If the class is
+ 				// fold-sensitive, then iteration will eventually find a rune
+@@ -258,11 +262,14 @@
+ 	for i := 0; i < len(re.Rune); i += 2 {
+ 		lo := max(minFold, re.Rune[i])
+ 		hi := min(maxFold, re.Rune[i+1])
++		if lo > hi {
++			continue
++		}
++		iter += int(hi-lo) + 1
++		if iter > maxIter {
++			return true
++		}
+ 		for r := lo; r <= hi; r++ {
+-			iter++
+-			if iter > maxIter {
+-				return true
+-			}
+ 			// As above, we only need to check one rune here.
+ 			if f := unicode.SimpleFold(r); f != r && !(lo <= f && f <= hi) && !inCharClass(f, re.Rune) {
+ 				return true
+@@ -476,8 +483,15 @@
+ const meta = `\.+*?()|[]{}^$`
+ 
+ func escape(b *strings.Builder, r rune, force bool) {
++	if ' ' <= r && r <= '~' {
++		if force || strings.IndexByte(meta, byte(r)) >= 0 {
++			b.WriteByte('\\')
++		}
++		b.WriteByte(byte(r))
++		return
++	}
+ 	if unicode.IsPrint(r) {
+-		if strings.ContainsRune(meta, r) || force {
++		if force {
+ 			b.WriteRune('\\')
+ 		}
+ 		b.WriteRune(r)
+@@ -498,18 +512,24 @@
+ 	case '\v':
+ 		b.WriteString(`\v`)
+ 	default:
+-		if r < 0x100 {
++		if 0 <= r && r < 0x100 {
++			const hex = "0123456789abcdef"
+ 			b.WriteString(`\x`)
+-			s := strconv.FormatInt(int64(r), 16)
+-			if len(s) == 1 {
+-				b.WriteRune('0')
+-			}
+-			b.WriteString(s)
++			b.WriteByte(hex[r>>4])
++			b.WriteByte(hex[r&15])
+ 			break
+ 		}
+-		b.WriteString(`\x{`)
+-		b.WriteString(strconv.FormatInt(int64(r), 16))
+-		b.WriteString(`}`)
++		if r < 0 {
++			b.WriteString(`\x`)
++			b.WriteString(strconv.FormatInt(int64(r), 16))
++			break
++		}
++		// Write the entire escape at once so an empty builder
++		// doesn't grow twice for a six-digit code point.
++		var buf [12]byte
++		v := append(buf[:0], `\x{`...)
++		v = strconv.AppendUint(v, uint64(r), 16)
++		b.Write(append(v, '}'))
+ 	}
+ }
+ 
 diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
 new file mode 100644
 --- /dev/null

@@ -16,7 +16,7 @@ for side in stock proposed trim candidate; do
             go test -count=1 regexp/...
             go vet regexp/...
             go test -count=1 -race -run '^Test(FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue)' -v regexp
-            go test -count=1 -v -run '^Test(DirectRepeat|NestedUnaryCompile|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership|MaxInsts|RepeatInstructions)' regexp/...
+            go test -count=1 -v -run '^Test(DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership|MaxInsts|RepeatInstructions)' regexp/...
             for t in direct_test.go batch_test.go; do
                 if test -f "$GOROOT/src/regexp/syntax/$t"; then mv "$GOROOT/src/regexp/syntax/$t" "$work/$side-$t"; fi
             done
@@ -24,6 +24,7 @@ for side in stock proposed trim candidate; do
                 test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
             done
         fi
+        cp used_test.go "$GOROOT/src/regexp/syntax/used_test.go"
         go test -c -o "$work/$side.stdsyntax" regexp/syntax
         go test -c -o "$work/$side.flatten" flatten_test.go
         go test -c -o "$work/$side.parse" parse_test.go
