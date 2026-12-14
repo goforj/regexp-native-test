@@ -1,0 +1,206 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -159,11 +159,12 @@
+ 	return pos, false
+ }
+ 
+-// tripleString returns the first of at least 64 starts matching bytes
+-// a, b and c at offsets 0, 1 and off, or -1 if there is none.
++// anchorString finds the first start with bytes a, b, c and d at
++// offsets 0, 1, off and off-1. The caller supplies at least 64 starts
++// and verifies the remaining bytes of the literal.
+ //
+ //go:noescape
+-func tripleString(s string, off int, a, b, c byte) int
++func anchorString(s string, off int, a, b, c, d byte) int
+ 
+ // samplePair checks the density of the first byte before spending
+ // time estimating which pair can reject the most candidate positions.
+@@ -233,7 +234,7 @@
+ 		stop := pos + min(8192, end-pos)
+ 		var delta int
+ 		if lo == 0 && hi == len(lit)-1 && hi > 1 {
+-			delta = tripleString(s[pos:stop+hi], hi, lit[0], lit[1], lit[hi])
++			delta = anchorString(s[pos:stop+hi], hi, lit[0], lit[1], lit[hi], lit[hi-1])
+ 		} else {
+ 			delta = pairString(s[pos+lo:stop+hi], hi-lo, lit[lo], lit[hi])
+ 		}
+diff --git a/src/regexp/literal_pair_amd64.s b/src/regexp/literal_pair_amd64.s
+--- a/src/regexp/literal_pair_amd64.s
++++ b/src/regexp/literal_pair_amd64.s
+@@ -112,9 +112,9 @@
+ 	MOVQ AX, (R11)
+ 	RET
+ 
+-// tripleString checks 64 starts per iteration. Overlap the last block
+-// so all three loads stay within the input.
+-TEXT ·tripleString(SB),NOSPLIT,$0-40
++// anchorString checks 64 starts per iteration. Overlap the last block
++// so all loads stay within the input.
++TEXT ·anchorString(SB),NOSPLIT,$0-40
+ 	MOVQ s_base+0(FP), DI
+ 	MOVQ s_len+8(FP), CX
+ 	MOVQ off+16(FP), DX
+@@ -130,8 +130,9 @@
+ 	VPBROADCASTB X0, Y0
+ 	VPBROADCASTB X1, Y1
+ 	VPBROADCASTB X2, Y2
++	VPBROADCASTB d+27(FP), Y10
+ 	PCALIGN $16
+-triple:
++anchors:
+ 	VPCMPEQB (DI), Y0, Y3
+ 	VPCMPEQB 32(DI), Y0, Y4
+ 	VPCMPEQB 1(DI), Y1, Y5
+@@ -146,17 +147,24 @@
+ 	VPMOVMSKB Y9, AX
+ 	TESTL AX, AX
+ 	JNE hit
++advance:
+ 	CMPQ DI, R9
+ 	JAE absent
+ 	ADDQ $64, DI
+ 	CMPQ DI, R9
+ 	CMOVQHI R9, DI
+-	JMP triple
++	JMP anchors
+ hit:
++	// Reject spurious matches before returning to the full comparison.
++	VPCMPEQB -1(DI)(DX*1), Y10, Y5
++	VPCMPEQB 31(DI)(DX*1), Y10, Y6
++	VPAND Y5, Y3, Y3
++	VPAND Y6, Y4, Y4
+ 	VPMOVMSKB Y3, AX
+ 	VPMOVMSKB Y4, BX
+ 	SHLQ $32, BX
+ 	ORQ BX, AX
++	JE advance
+ 	BSFQ AX, AX
+ 	SUBQ R8, DI
+ 	ADDQ DI, AX
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -179,15 +179,16 @@
+ 	MOVD R0, (R11)
+ 	RET
+ 
+-// tripleString checks 64 starts per iteration. The first, second and
+-// last byte of the literal must all match before a full comparison.
+-TEXT ·tripleString(SB),NOSPLIT,$0-40
++// anchorString checks 64 starts per iteration. Compare both ends of each
++// literal before returning a candidate for a full comparison.
++TEXT ·anchorString(SB),NOSPLIT,$0-40
+ 	MOVD s_base+0(FP), R0
+ 	MOVD s_len+8(FP), R1
+ 	MOVD off+16(FP), R2
+ 	MOVBU a+24(FP), R3
+ 	MOVBU b+25(FP), R4
+ 	MOVBU c+26(FP), R5
++	MOVBU d+27(FP), R6
+ 	MOVD R0, R8
+ 	SUB R2, R1
+ 	SUB $64, R1
+@@ -195,8 +196,9 @@
+ 	VDUP R3, V0.B16
+ 	VDUP R4, V1.B16
+ 	VDUP R5, V2.B16
+-	PCALIGN $16
+-triple:
++	VDUP R6, V3.B16
++	PCALIGN $16
++anchors:
+ 	ADD $1, R0, R3
+ 	ADD R2, R0, R4
+ 	FLDPQ (R0), (F4, F5)
+@@ -231,20 +233,39 @@
+ 	VSHRN $4, V18.H8, V18.B8
+ 	VMOV V18.D[0], R6
+ 	CBNZ R6, hit
++advance:
++	ADD $64, R0
++	CMP R9, R0
++	BLS anchors
++	// Recheck the final 64 starts without loading past the last byte.
++	SUB $64, R0
+ 	CMP R9, R0
+ 	BHS absent
+-	ADD $64, R0
+-	CMP R9, R0
+-	CSEL HI, R9, R0, R0
+-	B triple
++	MOVD R9, R0
++	B anchors
+ hit:
++	// Check the penultimate byte only in blocks with a possible match.
++	SUB $1, R4, R4
++	FLDPQ (R4), (F8, F9)
++	FLDPQ 32(R4), (F10, F11)
++	VCMEQ V3.B16, V8.B16, V8.B16
++	VCMEQ V3.B16, V9.B16, V9.B16
++	VCMEQ V3.B16, V10.B16, V10.B16
++	VCMEQ V3.B16, V11.B16, V11.B16
++	VAND V4.B16, V8.B16, V4.B16
++	VAND V5.B16, V9.B16, V5.B16
++	VAND V6.B16, V10.B16, V6.B16
++	VAND V7.B16, V11.B16, V7.B16
++	VORR V4.B16, V5.B16, V16.B16
++	VORR V6.B16, V7.B16, V17.B16
+ 	VSHRN $4, V16.H8, V16.B8
+ 	VMOV V16.D[0], R6
+ 	CBNZ R6, half
++	VSHRN $4, V17.H8, V17.B8
++	VMOV V17.D[0], R6
++	CBZ R6, advance
+ 	ADD $32, R0
+ 	VMOV V6.B16, V4.B16
+-	VSHRN $4, V17.H8, V17.B8
+-	VMOV V17.D[0], R6
+ half:
+ 	VSHRN $4, V4.H8, V4.B8
+ 	VMOV V4.D[0], R5
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -262,15 +262,38 @@
+ 	for off := 2; off <= 31; off++ {
+ 		for n := 64; n <= 195; n++ {
+ 			s := bytes.Repeat([]byte{'a'}, n+off)
+-			if tripleString(string(s), off, 'a', 'a', 'b') != -1 {
++			if anchorString(string(s), off, 'a', 'a', 'b', 'a') != -1 {
+ 				t.Fatal("unexpected match")
+ 			}
+ 			for pos := n - 1; pos >= 0; pos-- {
+ 				s[pos+off] = 'b'
+-				if got := tripleString(string(s), off, 'a', 'a', 'b'); got != pos {
++				if got := anchorString(string(s), off, 'a', 'a', 'b', 'a'); got != pos {
+ 					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
+ 				}
+ 			}
+ 		}
+ 	}
+ }
++
++// TestLiteralFourthByte checks that a false candidate in either half
++// of the block cannot hide a later match, including in the last block.
++func TestLiteralFourthByte(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for off := 3; off <= 31; off++ {
++		for n := 64; n <= 194; n++ {
++			s := bytes.Repeat([]byte{'a'}, n+off)
++			if got := anchorString(string(s), off, 'a', 'a', 'a', 'b'); got != -1 {
++				t.Fatalf("off %d n %d got %d with no match", off, n, got)
++			}
++			for pos := 0; pos < n; pos++ {
++				s[pos+off-1] = 'b'
++				if got := anchorString(string(s), off, 'a', 'a', 'a', 'b'); got != pos {
++					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
++				}
++				s[pos+off-1] = 'a'
++			}
++		}
++	}
++}
