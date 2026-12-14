@@ -1,0 +1,41 @@
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -681,18 +681,15 @@
+ 	})
+ }
+ 
+-// Bitmap used by func special to check whether a character needs to be escaped.
+-var specialBytes [16]byte
++// specialBytes covers every input byte, including invalid UTF-8.
++var specialBytes = [256]bool{
++	'\\': true, '.': true, '+': true, '*': true, '?': true, '(': true, ')': true,
++	'|': true, '[': true, ']': true, '{': true, '}': true, '^': true, '$': true,
++}
+ 
+ // special reports whether byte b needs to be escaped by QuoteMeta.
+ func special(b byte) bool {
+-	return b < utf8.RuneSelf && specialBytes[b%16]&(1<<(b/16)) != 0
+-}
+-
+-func init() {
+-	for _, b := range []byte(`\.+*?()|[]{}^$`) {
+-		specialBytes[b%16] |= 1 << (b / 16)
+-	}
++	return specialBytes[b]
+ }
+ 
+ // QuoteMeta returns a string that escapes all regular expression metacharacters
+@@ -713,8 +710,10 @@
+ 
+ 	b := make([]byte, 2*len(s)-i)
+ 	copy(b, s[:i])
+-	j := i
+-	for ; i < len(s); i++ {
++	// The first scan already established that s[i] needs escaping.
++	b[i], b[i+1] = '\\', s[i]
++	j := i + 2
++	for i++; i < len(s); i++ {
+ 		if special(s[i]) {
+ 			b[j] = '\\'
+ 			j++

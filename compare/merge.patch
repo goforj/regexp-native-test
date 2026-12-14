@@ -1,0 +1,29 @@
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -704,19 +704,15 @@
+ 	})
+ }
+ 
+-// specialBytes covers all byte values so QuoteMeta can test a byte
+-// without a separate ASCII check.
+-var specialBytes [256 / strconv.IntSize]uint
++// specialBytes covers every input byte, including invalid UTF-8.
++var specialBytes = [256]bool{
++	'\\': true, '.': true, '+': true, '*': true, '?': true, '(': true, ')': true,
++	'|': true, '[': true, ']': true, '{': true, '}': true, '^': true, '$': true,
++}
+ 
+ // special reports whether byte b needs to be escaped by QuoteMeta.
+ func special(b byte) bool {
+-	return specialBytes[b/strconv.IntSize]&(1<<(b%strconv.IntSize)) != 0
+-}
+-
+-func init() {
+-	for _, b := range []byte(`\.+*?()|[]{}^$`) {
+-		specialBytes[b/strconv.IntSize] |= 1 << (b % strconv.IntSize)
+-	}
++	return specialBytes[b]
+ }
+ 
+ // QuoteMeta returns a string that escapes all regular expression metacharacters
