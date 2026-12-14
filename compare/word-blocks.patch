@@ -1,0 +1,158 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -63,6 +63,11 @@
+ 		probe := 0
+ 		for j := len(lit) - 1; j > 0; j-- {
+ 			if lit[j] != lit[0] && s[i+j] != lit[j] {
++				// A repeated byte may occur in every failed candidate
++				// at another offset. Prefer a unique leading byte.
++				if !repeated && (strings.IndexByte(lit[:j], lit[j]) >= 0 || strings.IndexByte(lit[j+1:], lit[j]) >= 0) {
++					continue
++				}
+ 				probe = j
+ 				break
+ 			}
+@@ -164,10 +169,10 @@
+ 		if last >= 0 && (pos-last < 32 || pos-last < 4096 && almostLiteral(s[pos:], lit)) {
+ 			close++
+ 			if close == 4 {
+-				if pos >= 8192 {
++				if pos >= 8192 && (repeated || pos-last < 64) {
+ 					return pos + 1, false
+ 				}
+-				return indexNative(s, lit, pos+1), true
++				return finishLiteral(s, lit, pos+1, pos-last), true
+ 			}
+ 		} else {
+ 			close = 0
+@@ -176,6 +181,48 @@
+ 		pos++
+ 	}
+ 	return pos, false
++}
++
++// finishLiteral checks overlapping words for short literals after
++// repeated misses. Longer literals still require full verification.
++func finishLiteral[S string | []byte](s S, lit string, pos, gap int) int {
++	if v, ok := any(s).(string); ok && gap < 256 && len(lit) >= 4 && len(lit) <= 8 && len(lit) <= bytealg.MaxLen {
++		return indexWords(v, lit, pos)
++	}
++	return indexNative(s, lit, pos)
++}
++
++// indexWords compares the first and last four bytes in blocks.
++// A cluster of near matches can end abruptly, so look for a
++// necessary byte between blocks to skip a sparse suffix.
++func indexWords(s, lit string, pos int) int {
++	end := len(s) - len(lit) + 1
++	size := 512
++	probe := 0
++	for probe < len(lit)-1 && lit[probe] == lit[0] {
++		probe++
++	}
++	for end-pos >= wordLanes {
++		stop := pos + min(end-pos, size)
++		n := wordEnds(s[pos:stop+(len(lit)-1)], lit)
++		if n >= 0 {
++			return pos + n
++		}
++		if stop == end {
++			return -1
++		}
++		n = literalLead(s[stop+probe:end+probe], lit[probe])
++		if n < 0 {
++			return -1
++		}
++		pos = stop + n
++		if n < 64 {
++			size = min(size*2, 4096)
++		} else {
++			size = 512
++		}
++	}
++	return indexNative(s, lit, pos)
+ }
+ 
+ // anchorString finds the first start with bytes a, b, c and d at
+@@ -317,10 +364,14 @@
+ 		}
+ 		// Short literals can overlap the end of a block. Keep every
+ 		// incomplete start, then skip to the next possible lead byte.
++		if len(lit) >= 4 && len(lit) < 8 {
++			return indexWords(s, lit, 0)
++		}
+ 		if len(lit) < 8 {
+ 			for pos := 0; pos <= len(s)-len(lit); {
+ 				end := pos + min(len(s)-pos, 4096)
+-				if i := bytealg.IndexString(s[pos:end], lit); i >= 0 {
++				i := bytealg.IndexString(s[pos:end], lit)
++				if i >= 0 {
+ 					return pos + i
+ 				}
+ 				pos = end - len(lit) + 1
+@@ -371,7 +422,7 @@
+ 				if pos >= 8192 || s[pos-1] != lit[0] {
+ 					break
+ 				}
+-				return indexNative(s, lit, pos)
++				return finishLiteral(s, lit, pos, delta)
+ 			}
+ 		} else {
+ 			close = 0
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -541,3 +541,52 @@
+ 		}
+ 	}
+ }
++
++// TestOverlappingWords checks exact coverage when the first and last
++// four bytes overlap and the last candidate straddles a block boundary.
++func TestOverlappingWords(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for size := 4; size <= 8; size++ {
++		for _, lit := range []string{"abacdeff"[:size], strings.Repeat("a", size), "ab\x00\xffabcd"[:size]} {
++			for starts := wordLanes; starts <= wordLanes*3; starts++ {
++				buf := make([]byte, starts+size-1)
++				for pos := 0; pos < starts; pos++ {
++					clear(buf)
++					copy(buf[pos:], lit)
++					if got := wordEnds(string(buf), lit); got != pos {
++						t.Fatalf("width %d, starts %d, position %d, got %d", size, starts, pos, got)
++					}
++					for j := 0; j < size; j++ {
++						buf[pos+j] ^= 1
++						s := string(buf)
++						if got, want := wordEnds(s, lit), strings.Index(s, lit); got != want {
++							t.Fatalf("width %d, starts %d, position %d, byte %d, got %d, want %d", size, starts, pos, j, got, want)
++						}
++						buf[pos+j] ^= 1
++					}
++				}
++			}
++			partial := lit[:size-1] + "!"
++			for _, boundary := range []int{wordLanes, 256, 512, 1024, 1536, 2048, 4096, 8192, 32768} {
++				for shift := -size; shift <= size; shift++ {
++					n := boundary + shift
++					before := strings.Repeat(partial, 1+n/size)[:n]
++					for _, tail := range []string{"", lit, strings.Repeat("-", 8192), strings.Repeat("-", 8192) + lit + lit} {
++						s := before + tail
++						for _, skip := range []int{0, min(len(s), 1), n} {
++							want := strings.Index(s[skip:], lit)
++							if want >= 0 {
++								want += skip
++							}
++							if got := indexWords(s, lit, skip); got != want {
++								t.Fatalf("width %d, position %d, skip %d, got %d, want %d", size, n, skip, got, want)
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++}
