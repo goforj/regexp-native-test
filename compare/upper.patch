@@ -1,0 +1,89 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -79,36 +79,63 @@
+ // at the end of the text.
+ func EmptyOpContext(r1, r2 rune) EmptyOp {
+ 	var op EmptyOp = EmptyNoWordBoundary
+-	var boundary byte
+-	switch {
+-	case IsWordChar(r1):
+-		boundary = 1
+-	case r1 == '\n':
+-		op |= EmptyBeginLine
+-	case r1 < 0:
+-		op |= EmptyBeginText | EmptyBeginLine
+-	}
+-	switch {
+-	case IsWordChar(r2):
+-		boundary ^= 1
+-	case r2 == '\n':
+-		op |= EmptyEndLine
+-	case r2 < 0:
+-		op |= EmptyEndText | EmptyEndLine
+-	}
+-	if boundary != 0 { // IsWordChar(r1) != IsWordChar(r2)
+-		op ^= (EmptyWordBoundary | EmptyNoWordBoundary)
++	if uint32(r1) < utf8.RuneSelf {
++		op ^= contextBits[uint32(r1)] &^ EmptyEndLine
++	} else if r1 < 0 {
++		op |= EmptyBeginLine | EmptyBeginText
++	}
++	if uint32(r2) < utf8.RuneSelf {
++		op ^= contextBits[uint32(r2)] &^ EmptyBeginLine
++	} else if r2 < 0 {
++		op |= EmptyEndLine | EmptyEndText
+ 	}
+ 	return op
+ }
++
++// wordToggle swaps the two word-boundary assertions. Two adjacent
++// word characters contribute the same bits and cancel out.
++const wordToggle = EmptyWordBoundary | EmptyNoWordBoundary
++
++// contextBits records the contribution of one ASCII rune.
++var contextBits = [utf8.RuneSelf]EmptyOp{
++	'\n': EmptyBeginLine | EmptyEndLine,
++	'0':  wordToggle, '1': wordToggle, '2': wordToggle, '3': wordToggle,
++	'4': wordToggle, '5': wordToggle, '6': wordToggle, '7': wordToggle,
++	'8': wordToggle, '9': wordToggle,
++	'A': wordToggle, 'B': wordToggle, 'C': wordToggle, 'D': wordToggle,
++	'E': wordToggle, 'F': wordToggle, 'G': wordToggle, 'H': wordToggle,
++	'I': wordToggle, 'J': wordToggle, 'K': wordToggle, 'L': wordToggle,
++	'M': wordToggle, 'N': wordToggle, 'O': wordToggle, 'P': wordToggle,
++	'Q': wordToggle, 'R': wordToggle, 'S': wordToggle, 'T': wordToggle,
++	'U': wordToggle, 'V': wordToggle, 'W': wordToggle, 'X': wordToggle,
++	'Y': wordToggle, 'Z': wordToggle,
++	'_': wordToggle,
++	'a': wordToggle, 'b': wordToggle, 'c': wordToggle, 'd': wordToggle,
++	'e': wordToggle, 'f': wordToggle, 'g': wordToggle, 'h': wordToggle,
++	'i': wordToggle, 'j': wordToggle, 'k': wordToggle, 'l': wordToggle,
++	'm': wordToggle, 'n': wordToggle, 'o': wordToggle, 'p': wordToggle,
++	'q': wordToggle, 'r': wordToggle, 's': wordToggle, 't': wordToggle,
++	'u': wordToggle, 'v': wordToggle, 'w': wordToggle, 'x': wordToggle,
++	'y': wordToggle, 'z': wordToggle,
++}
++
++// wordLimit is the exclusive bound for a word rune with each low byte.
++var wordLimit = func() [256]byte {
++	var limit [256]byte
++	for r, mask := range contextBits {
++		if mask&EmptyWordBoundary != 0 {
++			limit[r] = utf8.RuneSelf
++		}
++	}
++	return limit
++}()
+ 
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// A lowercase letter needs no table access.
++	return uint32(r-'a') < 26 || uint32(r) < uint32(wordLimit[byte(r)])
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.

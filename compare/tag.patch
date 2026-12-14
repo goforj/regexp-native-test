@@ -1,0 +1,83 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -79,36 +79,57 @@
+ // at the end of the text.
+ func EmptyOpContext(r1, r2 rune) EmptyOp {
+ 	var op EmptyOp = EmptyNoWordBoundary
+-	var boundary byte
+-	switch {
+-	case IsWordChar(r1):
+-		boundary = 1
+-	case r1 == '\n':
+-		op |= EmptyBeginLine
+-	case r1 < 0:
+-		op |= EmptyBeginText | EmptyBeginLine
+-	}
+-	switch {
+-	case IsWordChar(r2):
+-		boundary ^= 1
+-	case r2 == '\n':
+-		op |= EmptyEndLine
+-	case r2 < 0:
+-		op |= EmptyEndText | EmptyEndLine
+-	}
+-	if boundary != 0 { // IsWordChar(r1) != IsWordChar(r2)
+-		op ^= (EmptyWordBoundary | EmptyNoWordBoundary)
++	if uint32(r1) < utf8.RuneSelf {
++		op ^= contextBits[uint32(r1)] & (EmptyBeginLine | wordToggle)
++	} else if r1 < 0 {
++		op |= EmptyBeginLine | EmptyBeginText
++	}
++	if uint32(r2) < utf8.RuneSelf {
++		op ^= contextBits[uint32(r2)] & (EmptyEndLine | wordToggle)
++	} else if r2 < 0 {
++		op |= EmptyEndLine | EmptyEndText
+ 	}
+ 	return op
++}
++
++// wordToggle swaps the two word-boundary assertions. Two adjacent
++// word characters contribute the same bits and cancel out.
++const wordToggle = EmptyWordBoundary | EmptyNoWordBoundary
++
++// wordASCII marks ASCII word bytes without changing the boundary bits.
++const wordASCII = utf8.RuneSelf
++const wordContext = wordToggle | wordASCII
++
++// contextBits records the contribution of one ASCII rune.
++var contextBits = [256]EmptyOp{
++	'\n': EmptyBeginLine | EmptyEndLine,
++	'0':  wordContext, '1': wordContext, '2': wordContext, '3': wordContext,
++	'4': wordContext, '5': wordContext, '6': wordContext, '7': wordContext,
++	'8': wordContext, '9': wordContext,
++	'A': wordContext, 'B': wordContext, 'C': wordContext, 'D': wordContext,
++	'E': wordContext, 'F': wordContext, 'G': wordContext, 'H': wordContext,
++	'I': wordContext, 'J': wordContext, 'K': wordContext, 'L': wordContext,
++	'M': wordContext, 'N': wordContext, 'O': wordContext, 'P': wordContext,
++	'Q': wordContext, 'R': wordContext, 'S': wordContext, 'T': wordContext,
++	'U': wordContext, 'V': wordContext, 'W': wordContext, 'X': wordContext,
++	'Y': wordContext, 'Z': wordContext,
++	'_': wordContext,
++	'a': wordContext, 'b': wordContext, 'c': wordContext, 'd': wordContext,
++	'e': wordContext, 'f': wordContext, 'g': wordContext, 'h': wordContext,
++	'i': wordContext, 'j': wordContext, 'k': wordContext, 'l': wordContext,
++	'm': wordContext, 'n': wordContext, 'o': wordContext, 'p': wordContext,
++	'q': wordContext, 'r': wordContext, 's': wordContext, 't': wordContext,
++	'u': wordContext, 'v': wordContext, 'w': wordContext, 'x': wordContext,
++	'y': wordContext, 'z': wordContext,
+ }
+ 
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// Only ASCII word bytes set the bound. A non-ASCII rune with
++	// the same low byte is at least as large as the bound.
++	return uint32(r) < uint32(contextBits[byte(r)]&wordASCII)
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
