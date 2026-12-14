@@ -1,0 +1,83 @@
+//go:build goexperiment.simdstable && arm64 && !race && !msan && !asan
+
+package regexp
+
+import (
+	"strings"
+	"syscall"
+	"testing"
+	"unsafe"
+)
+
+// TestGatherGuard checks each possible restart position with
+// both the literal and subject next to unmapped memory.
+func TestGatherGuard(t *testing.T) {
+	if !literalSIMD() {
+		t.Skip("vector instructions unavailable")
+	}
+	page := syscall.Getpagesize()
+	buf, err := syscall.Mmap(-1, 0, 5*page, syscall.PROT_NONE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := syscall.Munmap(buf); err != nil {
+			t.Error(err)
+		}
+	}()
+	data, needle := buf[page:2*page], buf[3*page:4*page]
+	for _, b := range [][]byte{data, needle} {
+		if err := syscall.Mprotect(b, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checks := 0
+	for width := 3; width <= 32; width++ {
+		for _, pat := range [][]byte{needle[:width], needle[page-width:]} {
+			for i := range pat {
+				pat[i] = byte(1 + i)
+			}
+			lit := unsafe.String(&pat[0], width)
+			for starts := 64; starts <= 512; starts++ {
+				n := starts + width - 1
+				for _, buf := range [][]byte{data[:n], data[page-n:]} {
+					clear(buf)
+					check := func() {
+						text := unsafe.String(&buf[0], n)
+						want := strings.Index(text, lit)
+						got := sparseWindow(text, lit)
+						if got < -1 || got >= starts || got < 0 && want >= 0 || got >= 0 && indexNative(text, lit, got) != want {
+							t.Fatalf("size %d, starts %d, got %d, want %d", width, starts, got, want)
+						}
+						checks++
+					}
+					check()
+					for pos := 0; pos < starts; pos++ {
+						copy(buf[pos:], lit)
+						check()
+						for _, i := range []int{0, 1, width / 2, width - 2} {
+							buf[pos+i] ^= 0x80
+							check()
+							buf[pos+i] ^= 0x80
+						}
+						buf[pos+width-1] = 0
+						check()
+						clear(buf[pos : pos+width])
+					}
+					for _, step := range []int{1, 2, 3, 4, 6, 8, 15, 16, 31, 32, 63, 64, 65} {
+						clear(buf)
+						for pos := 0; pos < starts; pos += step {
+							copy(buf[pos:], lit[:width-1])
+						}
+						check()
+						copy(buf[starts-1:], lit)
+						check()
+						copy(buf[starts/2:], lit)
+						check()
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d protected sparse checks", checks)
+}

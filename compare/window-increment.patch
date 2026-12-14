@@ -1,0 +1,369 @@
+diff --git a/src/regexp/classliteral_test.go b/src/regexp/classliteral_test.go
+--- a/src/regexp/classliteral_test.go
++++ b/src/regexp/classliteral_test.go
+@@ -138,3 +138,34 @@
+ 		}
+ 	}
+ }
++
++// TestClassLiteralResume checks the preceding rune after skipping a run
++// of false literal starts, including a malformed byte that matches RuneError.
++func TestClassLiteralResume(t *testing.T) {
++	for _, tc := range []struct{ class, letter string }{
++		{"[a界]", "界"}, {"[a�]", "\xff"}, {"[a-c]", "b"}, {"[a𐐀]", "𐐀"},
++	} {
++		for _, width := range []int{9, 16, 31, 32, 33, 65} {
++			lit := strings.Repeat("a", width)
++			re := MustCompile(tc.class + lit)
++			if _, ok := re.plan.(classEnd); !ok {
++				t.Fatalf("missed plan for %v", re)
++			}
++			for _, size := range []int{15, 16, 17, 63, 64, 65, 127, 128, 129, 2047, 2048, 2049} {
++				prefix := strings.Repeat("日aa", size)
++				for _, suffix := range []string{"", tc.letter + lit, tc.letter + lit[:width-1]} {
++					text := prefix + suffix
++					var want []int
++					if suffix == tc.letter+lit {
++						want = []int{len(prefix), len(text)}
++					}
++					got := re.FindStringIndex(text)
++					raw := re.FindIndex([]byte(text))
++					if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(raw, want) {
++						t.Fatalf("class %s, width %d, repetitions %d, suffix length %d: string %v, bytes %v, want %v", tc.class, width, size, len(suffix), got, raw, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -91,7 +91,7 @@
+ 				if len(lit) > 8 && n < 256 && end-i > 8192+2048 && almostLiteral(s[i:], lit) {
+ 					stop := i + 8192
+ 					if literalLead(s[stop:stop+2048], lit[0]) < 0 {
+-						if at := indexNative(s[:stop+len(lit)-1], lit, i+1); at >= 0 {
++						if at := indexSparse(s[:stop+len(lit)-1], lit, i+1); at >= 0 {
+ 							return at, true
+ 						}
+ 						skip := literalLead(s[stop+2048:end], lit[0])
+@@ -267,7 +267,7 @@
+ 			return pos + j
+ 		}
+ 	}
+-	return indexNative(s, lit, pos)
++	return indexSparse(s, lit, pos)
+ }
+ 
+ // finishLiteral checks overlapping words for short literals after
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -26,3 +26,8 @@
+ func wordCandidate(s, lit string, binary bool) int {
+ 	return wordEnds(s, lit)
+ }
++
++// indexSparse leaves sparse runs to the native substring search on amd64.
++func indexSparse[S string | []byte](s S, lit string, pos int) int {
++	return indexNative(s, lit, pos)
++}
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -33,3 +33,23 @@
+ 	}
+ 	return wordEnds(s, lit)
+ }
++
++// indexSparse checks isolated byte pairs in the same pass that finds them.
++// A dense block can have more candidates than the scanner wants to check.
++// Resume the ordinary search at the first unverified start.
++func indexSparse[S string | []byte](s S, lit string, pos int) int {
++	if v, ok := any(s).(string); ok && len(lit) >= 3 && len(lit) <= 32 && len(v)-pos-len(lit)+1 >= 64 {
++		n := sparseWindow(v[pos:], lit)
++		if n < 0 {
++			return -1
++		}
++		pos += n
++	}
++	return indexNative(s, lit, pos)
++}
++
++// sparseWindow checks at least 64 possible starts for a 3 to 32 byte
++// literal. It returns -1 on exhaustion or a position to recheck.
++//
++//go:noescape
++func sparseWindow(s, lit string) int
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -13,6 +13,7 @@
+ 	MOVBU a+24(FP), R3
+ 	MOVBU b+25(FP), R4
+ 	MOVD $ret+32(FP), R11
++	MOVD ZR, R13
+ 	B pairBody<>(SB)
+ 
+ TEXT ·pairBytes(SB),NOSPLIT,$0-48
+@@ -22,6 +23,25 @@
+ 	MOVBU a+32(FP), R3
+ 	MOVBU b+33(FP), R4
+ 	MOVD $ret+40(FP), R11
++	MOVD ZR, R13
++	B pairBody<>(SB)
++
++// sparseWindow restricts the pair scan to starts that fit the whole
++// literal. A nonzero R13 requests verification of isolated candidates.
++TEXT ·sparseWindow(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD lit_base+16(FP), R13
++	MOVD lit_len+24(FP), R14
++	SUB R14, R1
++	ADD $2, R1
++	SUB $4, R14
++	MOVD $1, R2
++	MOVBU (R13), R3
++	MOVBU 1(R13), R4
++	MOVD $0x8040201008040201, R6
++	VDUP R6, V24.D2
++	MOVD $ret+32(FP), R11
+ 	B pairBody<>(SB)
+ 
+ // pairBody advances in overlapping windows. R9 and R10 are the last
+@@ -94,12 +114,14 @@
+ 	VAND V4.B16, V18.B16, V4.B16
+ 	VAND V5.B16, V19.B16, V5.B16
+ reduce:
++	CBNZ R13, verify
+ 	VORR V2.B16, V3.B16, V6.B16
+ 	VORR V4.B16, V5.B16, V7.B16
+ 	VORR V6.B16, V7.B16, V8.B16
+ 	VSHRN $4, V8.H8, V8.B8
+ 	VMOV V8.D[0], R6
+ 	CBNZ R6, leadFound
++advance:
+ 	// Overlap up to 15 tested bytes to align all subsequent loads.
+ 	ADD $64, R0
+ 	BIC $15, R0, R0
+@@ -135,6 +157,7 @@
+ 	VSHRN $4, V8.H8, V8.B8
+ 	VMOV V8.D[0], R6
+ 	CBZ R6, upper
++	CBNZ R13, lower
+ 	// Hits in both halves suggest a frequent first byte. Stay
+ 	// in the pair loop for the rest of this block.
+ 	VSHRN $4, V22.H8, V22.B8
+@@ -176,6 +199,114 @@
+ 	RET
+ miss:
+ 	MOVD $-1, R0
++	MOVD R0, (R11)
++	RET
++
++verify:
++	// Each group of eight candidate bytes contributes one byte of
++	// the mask, with the lowest bit at the earliest position.
++	VAND V24.B16, V2.B16, V2.B16
++	VAND V24.B16, V3.B16, V3.B16
++	VAND V24.B16, V4.B16, V4.B16
++	VAND V24.B16, V5.B16, V5.B16
++	VADDP V3.B16, V2.B16, V2.B16
++	VADDP V5.B16, V4.B16, V4.B16
++	VADDP V4.B16, V2.B16, V2.B16
++	VADDP V2.B16, V2.B16, V2.B16
++	VMOV V2.D[0], R6
++	CBZ R6, advance
++	// Leave the ninth pair for the native search. R14 is the
++	// literal length minus four, negative only for a three-byte
++	// literal. In that case only the third byte remains to check.
++	MOVD $8, R15
++	TBNZ $63, R14, three
++	CMP $4, R14
++	BHI longer
++	MOVWU (R13), R4
++	MOVWU (R13)(R14), R5
++candidate:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	MOVWU (R7), R1
++	MOVWU (R7)(R14), R3
++	EOR R4, R1
++	EOR R5, R3
++	ORR R1, R3
++	CBZ R3, resume
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE candidate
++	B advance
++three:
++	MOVBU 2(R13), R4
++third:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	MOVBU 2(R7), R1
++	CMP R1, R4
++	BEQ resume
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE third
++	B advance
++longer:
++	// Two overlapping loads cover the literal. Both stay inside
++	// the candidate because the scan excludes incomplete starts.
++	CMP $12, R14
++	BHI longest
++	SUB $4, R14, R1
++	MOVD (R13), R4
++	MOVD (R13)(R1), R5
++double:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	MOVD (R7), R3
++	CMP R3, R4
++	BNE skipDouble
++	MOVD (R7)(R1), R3
++	CMP R3, R5
++	BEQ resume
++skipDouble:
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE double
++	B advance
++longest:
++	SUB $12, R14, R1
++	FMOVQ (R13), F25
++	ADD R1, R13, R3
++	FMOVQ (R3), F26
++quad:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	FMOVQ (R7), F27
++	ADD R1, R7, R3
++	FMOVQ (R3), F28
++	VEOR V25.B16, V27.B16, V27.B16
++	VEOR V26.B16, V28.B16, V28.B16
++	VORR V27.B16, V28.B16, V27.B16
++	VMOV V27.D[0], R4
++	VMOV V27.D[1], R5
++	ORR R4, R5
++	CBZ R5, resume
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE quad
++	B advance
++resume:
++	SUB R8, R7, R0
+ 	MOVD R0, (R11)
+ 	RET
+ 
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -783,6 +783,36 @@
+ 	}
+ }
+ 
++// TestLiteralSparseStart checks exhaustion, an isolated hit and a run
++// of false pairs followed by a hit across a vector boundary.
++func TestLiteralSparseStart(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, width := range []int{2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 21, 31, 32, 33} {
++		for _, lit := range []string{"abcdefghijklmnopqrstuvwxyz0123456789"[:width], strings.Repeat("a", width-1) + "b"} {
++			for _, starts := range []int{63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 192, 193, 256} {
++				for _, fill := range []byte{'.', 'a'} {
++					for pos := -1; pos < starts; pos++ {
++						buf := bytes.Repeat([]byte{fill}, starts+width-1)
++						for j := 0; j < starts; j += width + 1 {
++							copy(buf[j:], lit[:width-1])
++						}
++						if pos >= 0 {
++							copy(buf[pos:], lit)
++						}
++						text := string(buf)
++						want := strings.Index(text, lit)
++						if got := indexBlocks(text, lit, 0); got != want {
++							t.Fatalf("literal %q, starts %d, fill %q, position %d: got %d, want %d", lit, starts, fill, pos, got, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
+ // TestLiteralDenseRestart checks the first candidate after the block
+ // and a later match that shares both ends with an earlier miss.
+ func TestLiteralDenseRestart(t *testing.T) {
+diff --git a/src/regexp/run.go b/src/regexp/run.go
+--- a/src/regexp/run.go
++++ b/src/regexp/run.go
+@@ -600,6 +600,21 @@
+ 			at = pos - size
+ 		}
+ 		if !class.MatchRune(r) {
++			// Give a miss inside the literal a chance to identify a
++			// selective fragment before searching on class failures alone.
++			if pos-probe >= width && width >= 3 && width <= 32 && len(text)-pos >= 128 {
++				n := nextClassLiteral(re, text[pos+1:], width)
++				if n < 0 {
++					return -1, 0
++				}
++				pos += n
++				probe = pos + min(2048, len(text)-pos)
++				// A positive skip can end inside a multibyte rune.
++				// At zero the next class candidate is still ASCII.
++				if n != 0 {
++					continue
++				}
++			}
+ 			// At a rejected class the following byte is ASCII. A class
+ 			// with no ASCII members cannot end at another ASCII byte.
+ 			if len(text)-pos >= 64 {
+@@ -624,6 +639,9 @@
+ 					copy(buf[:k], text[j-k:j])
+ 					buf[k] = c
+ 					n = indexComplete(text[j-k+1:], string(buf[:k+1]))
++					if n >= 0 && n < 64 && width <= 32 {
++						n = nextClassLiteral(re, text[pos+1:], width)
++					}
+ 
+ 					// A frequent fragment is no better than a single byte.
+ 					probe = j + min(2048, len(text)-j)
+@@ -641,6 +659,20 @@
+ 		return at, end + 1
+ 	}
+ 	return -1, 0
++}
++
++// nextClassLiteral searches for a required literal of at most 32 bytes.
++// Its caller skips the failed start and keeps the byte immediately before
++// the next occurrence for the class, which can match a multibyte rune.
++func nextClassLiteral[S string | []byte](re *Regexp, text S, width int) int {
++	var buf [32]byte
++	pc := re.prog.Inst[re.prog.Start].Out
++	for i := range width {
++		inst := &re.prog.Inst[pc]
++		buf[i] = byte(inst.Rune[0])
++		pc = inst.Out
++	}
++	return indexComplete(text, string(buf[:width]))
+ }
+ 
+ // skipPlain leaves the first non-ASCII byte available to the decoder,

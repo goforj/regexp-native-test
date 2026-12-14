@@ -1,0 +1,80 @@
+//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
+
+package regexp
+
+import (
+	"syscall"
+	"testing"
+	"unsafe"
+)
+
+// TestCoveredGuard compares complete masks beside protected pages with
+// both the literal and subject next to unmapped memory.
+func TestCoveredGuard(t *testing.T) {
+	if !literalSIMD() {
+		t.Skip("vector instructions unavailable")
+	}
+	page := syscall.Getpagesize()
+	buf, err := syscall.Mmap(-1, 0, 5*page, syscall.PROT_NONE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := syscall.Munmap(buf); err != nil {
+			t.Error(err)
+		}
+	}()
+	data, needle := buf[page:2*page], buf[3*page:4*page]
+	for _, b := range [][]byte{data, needle} {
+		if err := syscall.Mprotect(b, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checks := 0
+	for width := 4; width <= 32; width++ {
+		for _, pat := range [][]byte{needle[:width], needle[page-width:]} {
+			for i := range pat {
+				pat[i] = 'a'
+			}
+			lit := unsafe.String(&pat[0], width)
+			for starts := wordLanes; starts <= 3*wordLanes+1; starts++ {
+				n := starts + width - 1
+				for _, buf := range [][]byte{data[:n], data[page-n:]} {
+					for j := range buf {
+						buf[j] = 'a'
+					}
+					for pos := -1; pos < n; pos++ {
+						if pos >= 0 {
+							buf[pos] = 'x'
+						}
+						text := unsafe.String(&buf[0], n)
+						want := -1
+						for i := 0; i < starts; i++ {
+							if text[i:i+min(width, wordPrefix)] == lit[:min(width, wordPrefix)] && text[i+width-4:i+width] == lit[width-4:] {
+								want = i
+								break
+							}
+						}
+						if got := wordEnds(text, lit); got != want {
+							t.Fatalf("size %d, starts %d, at %d, got %d, want %d", width, starts, pos, got, want)
+						}
+						if pos >= 0 {
+							buf[pos] = 'a'
+						}
+						checks++
+					}
+					clear(buf)
+					if got := wordEnds(unsafe.String(&buf[0], n), lit); got != -1 {
+						t.Fatal(got)
+					}
+					copy(buf[starts-1:], lit)
+					if got := wordEnds(unsafe.String(&buf[0], n), lit); got != starts-1 {
+						t.Fatal(got)
+					}
+					checks += 2
+				}
+			}
+		}
+	}
+	t.Logf("%d protected word checks", checks)
+}
