@@ -1,0 +1,266 @@
+diff --git a/src/regexp/classliteral_test.go b/src/regexp/classliteral_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/classliteral_test.go
+@@ -0,0 +1,82 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestClassLiteral checks overlapping candidates, byte boundaries and
++// fallback for literals that require decoding, assertions or captures.
++func TestClassLiteral(t *testing.T) {
++	for _, tc := range []struct {
++		expr    string
++		enabled bool
++	}{
++		{"[a-z]x", true}, {"[xy]x", true}, {"[ab]a", true}, {"[0-9]0", true},
++		{"[a-z]shing", true}, {"[a-z]ssss", true}, {"[ab]baa", true},
++		{"[a-z界]x", true}, {"[^x]x", true}, {"[a�]x", true},
++		{"[a-z]x{2}", true}, {"[A-Z]aa", true}, {"[a-z]\x00", true}, {"[\x00-\x7f]x", true},
++		{"[a-z]界", false}, {"[a-z]�", false}, {"[a-z]a�", false},
++		{"[a-z](?i:x)", false}, {"[a-z](x)", false}, {"([a-z])x", false},
++		{"[a-z]+x", false}, {"[a-z]x$", false}, {"[a-z]x?", false},
++		{"[a-z]x|ab", false}, {"[a-z].", false}, {"[a-z]", false},
++		{"[a-z]x{1,3}", false}, {"[a-z]x*", false}, {"[^\\x00-\\x{10FFFF}]x", false},
++	} {
++		expr := tc.expr
++		re := MustCompile(expr)
++		if re.classLiteral != tc.enabled {
++			t.Fatalf("%q selected class search = %t, want %t", expr, re.classLiteral, tc.enabled)
++		}
++		ref := *re
++		ref.classLiteral = false
++		ref.maxBitStateLen = 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, n := range []int{0, 1, 15, 16, 31, 32, 63, 64, 256, 4096} {
++				for _, tail := range []string{"", "xxx", "0xxabaax", "aaaabbbaaa", "ashingshing", "a界x界x", "a\xffx", "a�x", "a\xff\xffx", "as\xc5\xbfx\x00x", "a\x00aX", "assssss", "0000", "aaaaAaa", "界aaa", "\xffAaa"} {
++					s := strings.Repeat(".", n) + tail
++					b := []byte(s)
++					want := ref.FindAllStringSubmatchIndex(s, -1)
++					if !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllSubmatchIndex(b, -1), want) ||
++						re.MatchString(s) != (len(want) > 0) || re.Match(b) != (len(want) > 0) ||
++						!reflect.DeepEqual(re.FindReaderIndex(strings.NewReader(s)), ref.FindStringIndex(s)) || re.ReplaceAllString(s, "!") != ref.ReplaceAllString(s, "!") {
++						t.Fatalf("%q longest=%t at %d with %q", expr, longest, n, tail)
++					}
++				}
++			}
++		}
++	}
++}
++
++// BenchmarkClassLiteral exercises sparse and dense candidates, including
++// a long literal whose preceding character never matches.
++func BenchmarkClassLiteral(b *testing.B) {
++	for _, tc := range []struct {
++		name, expr, text string
++		count            int
++	}{
++		{"Dense", "[a-z]x", strings.Repeat("sx", 4096), 4096},
++		{"Late", "[a-z]shing", strings.Repeat(".", 1<<16) + "fishing", 1},
++		{"Overlap", "[a-z]ssss", strings.Repeat("ssssss!", 1024), 1024},
++		{"WrongClass", "[A-Z]" + strings.Repeat("a", 4096), strings.Repeat("a", 8192), 0},
++	} {
++		b.Run(tc.name, func(b *testing.B) {
++			re := MustCompile(tc.expr)
++			b.SetBytes(int64(len(tc.text)))
++			for b.Loop() {
++				n := 0
++				for range re.AllStringIndex(tc.text) {
++					n++
++				}
++				if n != tc.count {
++					b.Fatalf("got %d matches, want %d", n, tc.count)
++				}
++			}
++		})
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -5,9 +5,12 @@
+ package regexp
+ 
+ import (
++	"bytes"
+ 	"io"
+ 	"regexp/syntax"
++	"strings"
+ 	"sync"
++	"unicode/utf8"
+ )
+ 
+ // A queue is a 'sparse array' holding pending threads of execution.
+@@ -514,6 +517,64 @@
+ 	return re.find(r, b, s, 0, 0, nil) != nil
+ }
+ 
++// findClassLiteral checks possible ends in order. Each literal starts
++// on an ASCII byte, so the preceding rune determines a unique start.
++// Later ends cannot yield earlier starts, even for multibyte runes.
++func findClassLiteral[S string | []byte](re *Regexp, text S, pos, ncap int, dst []int) []int {
++	class := &re.prog.Inst[re.prog.Start]
++	width := re.minInputLen - 1
++	start := pos
++search:
++	for pos < len(text)-width {
++		end := pos + width
++		if text[end] != re.lastLiteral {
++			var n int
++			switch v := any(text[end:]).(type) {
++			case string:
++				n = strings.IndexByte(v, re.lastLiteral)
++			case []byte:
++				n = bytes.IndexByte(v, re.lastLiteral)
++			}
++			if n < 0 {
++				break
++			}
++			pos += n
++			end += n
++		}
++		// Reject the class before walking a potentially long literal.
++		// For example, [A-Z]a{1000} fails immediately on a run of a's.
++		at := pos
++		pos++
++		r := rune(text[at])
++		if r >= utf8.RuneSelf {
++			var size int
++			switch v := any(text[start:pos]).(type) {
++			case string:
++				r, size = utf8.DecodeLastRuneInString(v)
++			case []byte:
++				r, size = utf8.DecodeLastRune(v)
++			}
++			at = pos - size
++		}
++		if !class.MatchRune(r) {
++			continue
++		}
++		pc := class.Out
++		for j := pos; j < end; j++ {
++			inst := &re.prog.Inst[pc]
++			if text[j] != byte(inst.Rune[0]) {
++				continue search
++			}
++			pc = inst.Out
++		}
++		if ncap == 0 {
++			return dst
++		}
++		return append(dst, at, end+1)
++	}
++	return nil
++}
++
+ // find finds the leftmost match in the input, appends the position
+ // of its subexpressions to dstCap and returns dstCap.
+ //
+@@ -534,6 +595,18 @@
+ 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+ 		return re.backtrack(b, s, pos, ncap, dstCap)
+ 	}
++	return re.findGeneral(r, b, s, pos, ncap, dstCap)
++}
++
++// findGeneral handles readers and searches that cannot use one-pass
++// execution or the bounded backtracker.
++func (re *Regexp) findGeneral(r io.RuneReader, b []byte, s string, pos int, ncap int, dstCap []int) []int {
++	if re.classLiteral && r == nil && ncap <= 2 {
++		if b != nil {
++			return findClassLiteral(re, b, pos, ncap, dstCap)
++		}
++		return findClassLiteral(re, s, pos, ncap, dstCap)
++	}
+ 
+ 	m := re.get()
+ 	i, _ := m.inputs.init(r, b, s)
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,6 +91,8 @@
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	lastLiteral    byte           // last required byte for a class followed by a literal
++	classLiteral   bool           // one character class followed by an ASCII literal
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -183,19 +185,26 @@
+ 	regexp := &Regexp{
+ 		expr:        expr,
+ 		prog:        prog,
+-		onepass:     compileOnePass(prog),
+ 		numSubexp:   maxCap,
+ 		subexpNames: capNames,
+-		cond:        prog.StartCond(),
+ 		longest:     longest,
+ 		matchcap:    matchcap,
+-		minInputLen: minInputLen(re),
+-	}
+-	if regexp.onepass == nil {
+-		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+-		regexp.maxBitStateLen = maxBitStateLen(prog)
++	}
++	regexp.lastLiteral, regexp.classLiteral = classLiteralEnd(prog)
++	if regexp.classLiteral {
++		// The class consumes at least one byte and the remaining
++		// instructions except for Fail and Match each consume one.
++		regexp.minInputLen = len(prog.Inst) - 2
+ 	} else {
+-		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
++		regexp.onepass = compileOnePass(prog)
++		regexp.cond = prog.StartCond()
++		regexp.minInputLen = minInputLen(re)
++		if regexp.onepass == nil {
++			regexp.prefix, regexp.prefixComplete = prog.Prefix()
++			regexp.maxBitStateLen = maxBitStateLen(prog)
++		} else {
++			regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
++		}
+ 	}
+ 	if regexp.prefix != "" {
+ 		// TODO(rsc): Remove this allocation by adding
+@@ -212,6 +221,31 @@
+ 	regexp.mpool = i
+ 
+ 	return regexp, nil
++}
++
++// classLiteralEnd recognizes one character class followed by a nonempty
++// ASCII literal. The minimum length includes one byte for the class.
++// Checking the complete instruction sequence rules out captures,
++// assertions and variable-length paths.
++func classLiteralEnd(prog *syntax.Prog) (byte, bool) {
++	if len(prog.Inst) < 4 {
++		return 0, false
++	}
++	c := &prog.Inst[prog.Start]
++	if c.Op != syntax.InstRune || len(c.Rune) < 2 {
++		return 0, false
++	}
++	pc := c.Out
++	var last byte
++	for range len(prog.Inst) - 3 {
++		inst := &prog.Inst[pc]
++		if inst.Op != syntax.InstRune1 || inst.Rune[0] >= utf8.RuneSelf {
++			return 0, false
++		}
++		last = byte(inst.Rune[0])
++		pc = inst.Out
++	}
++	return last, prog.Inst[pc].Op == syntax.InstMatch
+ }
+ 
+ // Pools of *machine for use during (*Regexp).find,
