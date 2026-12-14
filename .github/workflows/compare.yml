@@ -1,7 +1,7 @@
-name: Compare regexp iteration, compact filters and individual compilation changes
+name: Check regexp parser, counted classes and sparse searches
 on:
   push:
-    branches: [validate-search-iteration]
+    branches: [validate-counted-classes]
 permissions:
   contents: read
 jobs:

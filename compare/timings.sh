@@ -5,30 +5,25 @@ export SOURCE="$work/stock" CORPUS="$work/doc/input-text.txt"
 export RUSTSRC="$work/rebar/benchmarks/haystacks/rust-src-tools-3b0d4813.txt" COVERED="$work/covered.txt"
 (cd "$SOURCE/src/net/http" && GOROOT="$SOURCE" "$SOURCE/bin/go" tool cover -mode=set server.go) > "$work/full.txt"
 tail -n +2 "$work/full.txt" > "$COVERED"
-# Compare pending Go change 865164 separately. No upstream source is
-# included in our candidate, including the build used for the Rust comparison.
-url=https://go-review.googlesource.com/changes/865164/revisions/398b701aa009d5f2adaaa77651366d6f61c4abda/patch
-curl -fsSL --retry 3 "$url" | base64 -d > "$work/pending.diff"
-echo "4e37cb2b0c318a1daa24a06f78015a59e83587822b9f27f6dfcfed7c26bba3ce  $work/pending.diff" | sha256sum -c -
-sha256sum "$work/pending.diff" "$work/stock/src/regexp/syntax/compile.go"
-for side in capture candidate pending stacked; do
+for side in parser counted previous candidate; do
     cp -a "$work/stock" "$work/$side"
     case "$side" in
-        capture) git -C "$work/$side" apply --whitespace=error "$in/capture.patch" ;;
-        candidate|stacked) apply_combined "$work/$side" probe ;;
-    esac
-    case "$side" in
-        pending|stacked) git -C "$work/$side" apply --whitespace=error "$work/pending.diff" ;;
+        parser|counted) git -C "$work/$side" apply --whitespace=error "$in/$side.patch" ;;
+        previous) apply_combined "$work/$side" trial ;;
+        candidate) apply_combined "$work/$side" probe ;;
     esac
 done
-for side in stock capture candidate pending stacked; do
+for side in stock parser counted previous candidate; do
     (
         export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
         if test "$side" != stock; then
             go test -count=1 regexp/...
             go vet regexp/...
             go test -count=1 -race -run '^Test(FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue)' -v regexp
-            cp "$work/stock/src/regexp/syntax/prog_test.go" "$GOROOT/src/regexp/syntax/prog_test.go"
+            go test -count=1 -v -run '^Test(DirectRepeat|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead)' regexp/...
+            for t in direct_test.go batch_test.go; do
+                if test -f "$GOROOT/src/regexp/syntax/$t"; then mv "$GOROOT/src/regexp/syntax/$t" "$work/$side-$t"; fi
+            done
             for testfile in "$GOROOT/src/regexp/"*_test.go; do
                 test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
             done
@@ -59,7 +54,7 @@ for i in {1..15}; do
     echo "completed round $i"
 done
 # Equal representation of each position for five builds.
-sides=(stock pending capture candidate stacked)
+sides=(stock parser counted previous candidate)
 for i in {0..9}; do
     order=
     for j in {0..4}; do

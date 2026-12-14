@@ -1,0 +1,130 @@
+diff --git a/src/regexp/syntax/batch_test.go b/src/regexp/syntax/batch_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/syntax/batch_test.go
+@@ -0,0 +1,54 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syntax
++
++import (
++	"testing"
++)
++
++// TestLiteralRun checks that a later repeat only applies to the last
++// character, even when an intervening construct contributes no atom.
++func TestLiteralRun(t *testing.T) {
++	for _, tt := range []struct{ expr, separate string }{
++		{"ab", "a[b]"}, {"abcd", "a[b]c[d]"}, {"abc?", "ab[c]?"},
++		{"xyz+", "xy[z]+"}, {"xyz*", "xy[z]*"}, {"xyz{1,3}", "xy[z]{1,3}"},
++		{"abc(?i)?", "ab[c](?i)?"}, {"xy(?i)?", "x[y](?i)?"},
++		{"abc(?i)(?-i)+", "ab[c]+"}, {"abc\\Q\\E+", "ab[c]+"},
++		{"abc(def)?", "ab[c](de[f])?"}, {"xy界+", "x[y]界+"},
++		{"abc|abd", "a[b]c|a[b]d"}, {"abc]", "ab[c]\\]"},
++		{"abc{", "ab[c]\\{"}, {"123^xyz$", "12[3]^xy[z]$"},
++		{"(?i:ask)", "(?i:a\\x73k)"}, {"(?i:hello界)", "(?i:h[e]l[l]o界)"},
++		{"\x00\x01abc", "\x00\x01a[b]c"}, {"abc.d", "a[b]c.d"},
++	} {
++		got, err := Parse(tt.expr, Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		want, err := Parse(tt.separate, Perl)
++		if err != nil || !got.Equal(want) {
++			t.Errorf("%q parsed as %v, want %v (%v)", tt.expr, got, want, err)
++		}
++	}
++	for _, expr := range []string{"abc\xff", "x\xe2\xa0"} {
++		if _, err := Parse(expr, Perl); err == nil || err.(*Error).Code != ErrInvalidUTF8 {
++			t.Errorf("Parse(%q) got %v, want invalid UTF-8", expr, err)
++		}
++	}
++}
++
++// TestLiteralRunLimit exercises the rune budget without allocating an
++// expression large enough to exhaust it.
++func TestLiteralRunLimit(t *testing.T) {
++	p := parser{numRunes: maxRunes - 3}
++	if n := p.literalRun("abc."); n != 3 || p.numRunes != maxRunes {
++		t.Fatalf("consumed %d, count %d", n, p.numRunes)
++	}
++	defer func() {
++		if got := recover(); got != ErrLarge {
++			t.Fatalf("got %v, want %v", got, ErrLarge)
++		}
++	}()
++	p.literalRun("xxxx")
++}
+diff --git a/src/regexp/syntax/parse.go b/src/regexp/syntax/parse.go
+--- a/src/regexp/syntax/parse.go
++++ b/src/regexp/syntax/parse.go
+@@ -376,6 +376,47 @@
+ 	p.push(re)
+ }
+ 
++// literalRun combines consecutive ordinary ASCII characters into a
++// single atom. A following repetition can bind only the final character.
++func (p *parser) literalRun(s string) int {
++	n := 0
++Scan:
++	for n < len(s) && s[n] < utf8.RuneSelf {
++		switch s[n] {
++		case '*', '+', '?', '{', '(', '\\':
++			// Flag changes and empty quoted strings can intervene
++			// between a character and its repetition.
++			n--
++			break Scan
++		case ')', '|', '^', '$', '.', '[':
++			break Scan
++		}
++		n++
++	}
++	if n < 2 {
++		return 0
++	}
++	if n > maxRunes-p.numRunes {
++		panic(ErrLarge)
++	}
++	re := p.newRegexp(OpLiteral)
++	re.Flags = p.flags
++	if n <= len(re.Rune0) {
++		re.Rune = re.Rune0[:n]
++	} else {
++		re.Rune = make([]rune, n)
++	}
++	for i := range re.Rune {
++		c := rune(s[i])
++		if p.flags&FoldCase != 0 {
++			c = minFoldRune(c)
++		}
++		re.Rune[i] = c
++	}
++	p.push(re)
++	return n
++}
++
+ // minFoldRune returns the minimum rune fold-equivalent to r.
+ func minFoldRune(r rune) rune {
+ 	if r < minFold || r > maxFold {
+@@ -551,7 +592,7 @@
+ 		return subs[0]
+ 	}
+ 	re := p.newRegexp(op)
+-	re.Sub = re.Sub0[:0]
++	re.Sub = make([]*Regexp, 0, len(subs))
+ 	for _, sub := range subs {
+ 		if sub.Op == op {
+ 			re.Sub = append(re.Sub, sub.Sub...)
+@@ -925,6 +966,10 @@
+ 	BigSwitch:
+ 		switch t[0] {
+ 		default:
++			if n := p.literalRun(t); n > 0 {
++				t = t[n:]
++				break
++			}
+ 			if c, t, err = nextRune(t); err != nil {
+ 				return nil, err
+ 			}

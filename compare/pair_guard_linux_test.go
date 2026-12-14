@@ -27,6 +27,18 @@ func TestLiteralGuard(t *testing.T) {
 	if err := syscall.Mprotect(data, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
 		t.Fatal(err)
 	}
+	for n := 64; n <= 2048; n++ {
+		for _, raw := range [][]byte{data[:n], data[page-n:]} {
+			if i := pairBytes(raw, 0, 1, 1); i != -1 {
+				t.Fatalf("unexpected lead at %d", i)
+			}
+			raw[n-1] = 1
+			if i := pairBytes(raw, 0, 1, 1); i != n-1 {
+				t.Fatalf("n %d got lead %d", n, i)
+			}
+			raw[n-1] = 0
+		}
+	}
 	for off := 1; off <= 31; off++ {
 		for n := 64; n <= 1024; n++ {
 			for _, raw := range [][]byte{data[:n+off], data[page-n-off:]} {

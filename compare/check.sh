@@ -34,8 +34,9 @@ apply_combined() {
     git -C "$1" apply --whitespace=error "$in/pair-class.patch"
     git -C "$1" apply --whitespace=error "$in/third.patch"
     git -C "$1" apply --whitespace=error "$in/queue.patch"
+    git -C "$1" apply --whitespace=error "$in/shared.patch"
     if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/shared.patch"
+        git -C "$1" apply --whitespace=error "$in/changes.patch"
     fi
 }
 bootstrap() {
@@ -62,6 +63,8 @@ bootstrap() {
     sha256sum "$work/stock/src/regexp/backtrack.go"
     sha256sum "$in/"{third.patch,queue.patch,compact.patch,controls.sh,scan_test.go,outside_test.go}
     sha256sum "$in/"{shared.patch,capture.patch,timings.sh,gap_test.go,documents.sh}
+    sha256sum "$in/"{changes.patch,counted.patch,parser.patch,pair_guard_linux_test.go,check.sh}
+    sha256sum "$work/stock/src/regexp/syntax/"{parse.go,simplify.go,compile.go}
     (cd "$work/stock/src" && ./make.bash)
     if test "$SUITE" = timings; then
         cd "$in"
