@@ -1,0 +1,106 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -333,6 +333,9 @@
+ 		// This looks like it's quadratic in the size of the text,
+ 		// but we are not clearing visited between calls to TrySearch,
+ 		// so no work is duplicated and it ends up still being linear.
++		// The prefix search has already matched these literal bytes.
++		// Preserve pos for capture zero and for overlapping attempts.
++		skip := int(re.prefixEnd) - re.prog.Start
+ 		width := -1
+ 		for ; pos <= end && width != 0; pos += width {
+ 			if len(re.prefix) > 0 {
+@@ -348,7 +351,7 @@
+ 			if len(b.cap) > 0 {
+ 				b.cap[0] = pos
+ 			}
+-			if re.tryBacktrack(b, i, uint32(re.prog.Start), pos) {
++			if re.tryBacktrack(b, i, re.prefixEnd, pos+skip) {
+ 				// Match must be leftmost; done.
+ 				goto Match
+ 			}
+diff --git a/src/regexp/prefix_check_test.go b/src/regexp/prefix_check_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/prefix_check_test.go
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"testing"
++)
++
++// TestBacktrackPrefix verifies captures, repeated starts and the distinction
++// between a literal RuneError and malformed bytes at every starting offset.
++func TestBacktrackPrefix(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		skip int
++	}{
++		{"a(a+b+)b", 1}, {"a+(bc)", 1}, {"(foo)bar", 0}, {"foo(bar)", 3},
++		{"abc", 3}, {"foo界(bar)", 3}, {"界abc", 0}, {"a(?:bc)?d", 0},
++		{"a(?:bc|bd)+", 2}, {"(?i:foo)", 0}, {"foo(?i:bar)", 3},
++		{"a()b", 1}, {"ab(cd|c)", 2}, {"aa(ab|x)", 2}, {"a+?", 1},
++		{"aa(?:a+?b|x)", 1}, {"abc$", 3}, {"foo\\b", 3},
++		{"a\\x{fffd}b", 1}, {"a\\x{d800}b", 1}, {"\\x{d800}b", 0}, {"", 0},
++	} {
++		re := MustCompile(tc.expr)
++		if re.onepass != nil || int(re.prefixEnd)-re.prog.Start != tc.skip {
++			t.Errorf("%q: got start %d, end %d, want skip %d", tc.expr, re.prog.Start, re.prefixEnd, tc.skip)
++		}
++		ref := *re
++		ref.prefixEnd = uint32(re.prog.Start)
++		for _, text := range []string{"", "a", "aaaa", "xaaaabbb", "aaaax", "axaaaab", "abd", "abc", "abcd", "abdbcd", "xfoobar", "FOObar", "foobAR", "foo!", "foo界bar", "界abc", "a\xffb", "a�b", "�b", "\x80abc\xc0aab", "xabcabc"} {
++			for _, longest := range []bool{false, true} {
++				re.longest, ref.longest = longest, longest
++				for pos := 0; pos <= len(text); pos++ {
++					for _, n := range []int{0, 2, re.prog.NumCap} {
++						want := ref.find(nil, nil, text, pos, n, nil)
++						got := re.find(nil, nil, text, pos, n, nil)
++						raw := re.find(nil, []byte(text), "", pos, n, nil)
++						if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(raw, want) {
++							t.Fatalf("%q on %q, pos=%d ncap=%d longest=%v: got %v, %v, want %v", tc.expr, text, pos, n, longest, got, raw, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -86,7 +86,7 @@
+ 	prefix         string         // required prefix in unanchored matches
+ 	prefixBytes    []byte         // prefix, as a []byte
+ 	prefixRune     rune           // first rune in prefix
+-	prefixEnd      uint32         // pc for last rune in prefix
++	prefixEnd      uint32         // pc after the prefix that can be skipped
+ 	mpool          int            // pool for machines
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+@@ -194,6 +194,18 @@
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
++		regexp.prefixEnd = uint32(prog.Start)
++		if regexp.maxBitStateLen > 0 && regexp.prefix != "" {
++			// Prefix can cross captures. Only skip adjacent instructions
++			// consuming one ASCII byte each, stopping before any capture.
++			for pc := regexp.prefixEnd; int(pc)-prog.Start < len(regexp.prefix); pc++ {
++				inst := &prog.Inst[pc]
++				if inst.Op != syntax.InstRune1 || inst.Rune[0] >= utf8.RuneSelf || inst.Out != pc+1 {
++					break
++				}
++				regexp.prefixEnd = pc + 1
++			}
++		}
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+ 	}

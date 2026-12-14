@@ -1,0 +1,245 @@
+diff --git a/src/regexp/assertion_mask_test.go b/src/regexp/assertion_mask_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/assertion_mask_test.go
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"testing"
++)
++
++// TestAssertionMasks compares every combination, including contradictory
++// flags and bits outside the set of supported assertions.
++func TestAssertionMasks(t *testing.T) {
++	values := []rune{-1 << 31, -2, -1, 128, '界', 0xfffd, 0x10ffff, 1<<31 - 1}
++	for r := rune(0); r < 128; r++ {
++		values = append(values, r)
++	}
++	for _, left := range values {
++		for _, right := range values {
++			var have syntax.EmptyOp
++			if left < 0 {
++				have |= syntax.EmptyBeginText | syntax.EmptyBeginLine
++			}
++			if left == '\n' {
++				have |= syntax.EmptyBeginLine
++			}
++			if right < 0 {
++				have |= syntax.EmptyEndText | syntax.EmptyEndLine
++			}
++			if right == '\n' {
++				have |= syntax.EmptyEndLine
++			}
++			if syntax.IsWordChar(left) != syntax.IsWordChar(right) {
++				have |= syntax.EmptyWordBoundary
++			} else {
++				have |= syntax.EmptyNoWordBoundary
++			}
++			f := newLazyFlag(left, right)
++			for i := range 256 {
++				op := syntax.EmptyOp(i)
++				if got, want := f.match(op), op&have == op; got != want {
++					t.Fatalf("match(%U, %U, %x) = %v, want %v", left, right, op, got, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -374,6 +374,9 @@
+ 		// This looks like it's quadratic in the size of the text,
+ 		// but we are not clearing visited between calls to TrySearch,
+ 		// so no work is duplicated and it ends up still being linear.
++		// The prefix search has already matched these literal bytes.
++		// Preserve pos for capture zero and for overlapping attempts.
++		skip := int(re.prefixEnd) - re.prog.Start
+ 		width := -1
+ 		for ; pos <= end && width != 0; pos += width {
+ 			if len(re.prefix) > 0 {
+@@ -389,7 +392,7 @@
+ 			if len(b.cap) > 0 {
+ 				b.cap[0] = pos
+ 			}
+-			if re.tryBacktrack(b, i, uint32(re.prog.Start), pos) {
++			if re.tryBacktrack(b, i, re.prefixEnd, pos+skip) {
+ 				// Match must be leftmost; done.
+ 				goto Match
+ 			}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -133,48 +133,9 @@
+ 	return lazyFlag(uint64(r1)<<32 | uint64(uint32(r2)))
+ }
+ 
++// match requires every requested assertion to hold between the two runes.
+ func (f lazyFlag) match(op syntax.EmptyOp) bool {
+-	if op == 0 {
+-		return true
+-	}
+-	r1 := rune(f >> 32)
+-	if op&syntax.EmptyBeginLine != 0 {
+-		if r1 != '\n' && r1 >= 0 {
+-			return false
+-		}
+-		op &^= syntax.EmptyBeginLine
+-	}
+-	if op&syntax.EmptyBeginText != 0 {
+-		if r1 >= 0 {
+-			return false
+-		}
+-		op &^= syntax.EmptyBeginText
+-	}
+-	if op == 0 {
+-		return true
+-	}
+-	r2 := rune(f)
+-	if op&syntax.EmptyEndLine != 0 {
+-		if r2 != '\n' && r2 >= 0 {
+-			return false
+-		}
+-		op &^= syntax.EmptyEndLine
+-	}
+-	if op&syntax.EmptyEndText != 0 {
+-		if r2 >= 0 {
+-			return false
+-		}
+-		op &^= syntax.EmptyEndText
+-	}
+-	if op == 0 {
+-		return true
+-	}
+-	if syntax.IsWordChar(r1) != syntax.IsWordChar(r2) {
+-		op &^= syntax.EmptyWordBoundary
+-	} else {
+-		op &^= syntax.EmptyNoWordBoundary
+-	}
+-	return op == 0
++	return op == 0 || op&^syntax.EmptyOpContext(rune(f>>32), rune(f)) == 0
+ }
+ 
+ // match runs the machine over the input starting at pos.
+diff --git a/src/regexp/prefix_check_test.go b/src/regexp/prefix_check_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/prefix_check_test.go
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"testing"
++)
++
++// TestBacktrackPrefix verifies captures, repeated starts and the distinction
++// between a literal RuneError and malformed bytes at every starting offset.
++func TestBacktrackPrefix(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		skip int
++	}{
++		{"a(a+b+)b", 1}, {"a+(bc)", 1}, {"(foo)bar", 0}, {"foo(bar)", 3},
++		{"abc", 3}, {"foo界(bar)", 3}, {"界abc", 0}, {"a(?:bc)?d", 0},
++		{"a(?:bc|bd)+", 2}, {"(?i:foo)", 0}, {"foo(?i:bar)", 3},
++		{"a()b", 1}, {"ab(cd|c)", 2}, {"aa(ab|x)", 2}, {"a+?", 1},
++		{"aa(?:a+?b|x)", 1}, {"abc$", 3}, {"foo\\b", 3},
++		{"a\\x{fffd}b", 1}, {"a\\x{d800}b", 1}, {"\\x{d800}b", 0}, {"", 0},
++	} {
++		re := MustCompile(tc.expr)
++		if re.onepass != nil || int(re.prefixEnd)-re.prog.Start != tc.skip {
++			t.Errorf("%q: got start %d, end %d, want skip %d", tc.expr, re.prog.Start, re.prefixEnd, tc.skip)
++		}
++		ref := *re
++		ref.prefixEnd = uint32(re.prog.Start)
++		for _, text := range []string{"", "a", "aaaa", "xaaaabbb", "aaaax", "axaaaab", "abd", "abc", "abcd", "abdbcd", "xfoobar", "FOObar", "foobAR", "foo!", "foo界bar", "界abc", "a\xffb", "a�b", "�b", "\x80abc\xc0aab", "xabcabc"} {
++			for _, longest := range []bool{false, true} {
++				re.longest, ref.longest = longest, longest
++				for pos := 0; pos <= len(text); pos++ {
++					for _, n := range []int{0, 2, re.prog.NumCap} {
++						want := ref.find(nil, nil, text, pos, n, nil)
++						got := re.find(nil, nil, text, pos, n, nil)
++						raw := re.find(nil, []byte(text), "", pos, n, nil)
++						if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(raw, want) {
++							t.Fatalf("%q on %q, pos=%d ncap=%d longest=%v: got %v, %v, want %v", tc.expr, text, pos, n, longest, got, raw, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -86,7 +86,7 @@
+ 	prefix         string         // required prefix in unanchored matches
+ 	prefixBytes    []byte         // prefix, as a []byte
+ 	prefixRune     rune           // first rune in prefix
+-	prefixEnd      uint32         // pc for last rune in prefix
++	prefixEnd      uint32         // pc after the prefix that can be skipped
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
+@@ -198,6 +198,18 @@
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
++		regexp.prefixEnd = uint32(prog.Start)
++		if regexp.maxBitStateLen > 0 && regexp.prefix != "" {
++			// Prefix can cross captures. Only skip adjacent instructions
++			// consuming one ASCII byte each, stopping before any capture.
++			for pc := regexp.prefixEnd; int(pc)-prog.Start < len(regexp.prefix); pc++ {
++				inst := &prog.Inst[pc]
++				if inst.Op != syntax.InstRune1 || inst.Rune[0] >= utf8.RuneSelf || inst.Out != pc+1 {
++					break
++				}
++				regexp.prefixEnd = pc + 1
++			}
++		}
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+ 	}
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -107,25 +107,13 @@
+ 	return bits
+ }()
+ 
+-// wordLimit holds the exclusive upper bound for each candidate.
+-// Non-word entries have a zero bound, which no unsigned rune can pass.
+-var wordLimit = func() [utf8.RuneSelf]byte {
+-	var limit [utf8.RuneSelf]byte
+-	for r := range limit {
+-		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' {
+-			limit[r] = utf8.RuneSelf
+-		}
+-	}
+-	return limit
+-}()
+-
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Only the low bits select the limit. Compare the entire rune
+-	// so negative and non-ASCII values always fail.
+-	return uint32(r) < uint32(wordLimit[r&(utf8.RuneSelf-1)])
++	// Test for lowercase letters first, as these occur more
++	// frequently than uppercase letters in common cases.
++	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
