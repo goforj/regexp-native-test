@@ -1,0 +1,136 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -50,33 +50,19 @@
+ 	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
+ 	}
+-	// A long gap followed by a near miss can be the first of many
+-	// identical prefixes. Keep probing the mismatching byte if the
+-	// next candidate does not immediately overlap this one.
+-	probe := 0
+-	if i >= 512 && s[i+1] == lit[1] {
+-		off := len(lit) - 1
+-		for off > 2 && s[i+off] == lit[off] {
+-			off--
+-		}
+-		if lit[off] != lit[0] {
+-			n := literalLead(s[i+1+off:end+off], lit[off])
+-			if n < 0 {
+-				return -1, true
+-			}
+-			if n >= len(lit) {
+-				probe = off
+-			}
+-			i += 1 + n
+-			if string(s[i:i+len(lit)]) == lit {
+-				return i, true
++	if i >= 512 || end >= 4096 {
++		// A different byte in the literal can skip repeated false
++		// starts. Always compare the whole literal before accepting.
++		probe := 0
++		for j := len(lit) - 1; j > 0; j-- {
++			if lit[j] != lit[0] && s[i+j] != lit[j] {
++				probe = j
++				break
+ 			}
+ 		}
+-	}
+-	if i >= 512 {
+ 		// A single close pair can occur even in a sparse input.
+ 		// Switch only after two consecutive short gaps.
+-		near := false
++		near := probe == 0 && i < 768
+ 		for {
+ 			n := literalLead(s[i+1+probe:end+probe], lit[probe])
+ 			if n < 0 {
+@@ -86,10 +72,18 @@
+ 			if string(s[i:i+len(lit)]) == lit {
+ 				return i, true
+ 			}
+-			if near && n < 64 {
++			if near && n < 768 {
++				// A byte that distinguished one miss can be much
++				// more frequent than the first byte. Recheck the
++				// original probe once before switching to pairs.
++				if probe != 0 {
++					probe = 0
++					near = false
++					continue
++				}
+ 				break
+ 			}
+-			near = n < 64
++			near = n < 768
+ 		}
+ 	}
+ 	off := len(lit) - 1
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -24,8 +24,8 @@
+ 	MOVD $ret+40(FP), R11
+ 	B pairBody<>(SB)
+ 
+-// pairBody advances in 32-byte groups, overlapping the last two
+-// windows when needed to keep each vector load inside the input.
++// pairBody advances in overlapping windows. R9 and R10 are the last
++// safe 32-byte and 64-byte starting positions for both vector loads.
+ TEXT pairBody<>(SB),NOSPLIT,$0
+ 	MOVD R0, R8
+ 	SUB R2, R1, R1
+@@ -33,19 +33,20 @@
+ 	ADD R0, R1, R9
+ 	VDUP R3, V0.B16
+ 	VDUP R4, V1.B16
+-	CBNZ R2, loop
+-	// Keep the comparison masks so a hit needs no second load.
+-	// Only the final partial block needs the pair loop.
+ 	SUB $32, R9, R10
++	CMP R10, R0
++	BHI loop
++	CBNZ R2, lead
+ 	// Check 128 bytes at a time on long inputs.
+ 	SUB $96, R9, R12
+ 	CMP R12, R0
+ 	BHI lead
+ 	PCALIGN $16
+ bulk:
+-	ADD $64, R0, R13
+-	VLD1 (R0), [V2.B16, V3.B16, V4.B16, V5.B16]
+-	VLD1 (R13), [V16.B16, V17.B16, V18.B16, V19.B16]
++	FLDPQ (R0), (F2, F3)
++	FLDPQ 32(R0), (F4, F5)
++	FLDPQ 64(R0), (F16, F17)
++	FLDPQ 96(R0), (F18, F19)
+ 	VCMEQ V0.B16, V2.B16, V2.B16
+ 	VCMEQ V0.B16, V3.B16, V3.B16
+ 	VCMEQ V0.B16, V4.B16, V4.B16
+@@ -72,11 +73,26 @@
+ 	CSEL HI, R10, R0, R0
+ 	PCALIGN $16
+ lead:
+-	VLD1 (R0), [V2.B16, V3.B16, V4.B16, V5.B16]
++	FLDPQ (R0), (F2, F3)
++	FLDPQ 32(R0), (F4, F5)
+ 	VCMEQ V0.B16, V2.B16, V2.B16
+ 	VCMEQ V0.B16, V3.B16, V3.B16
+ 	VCMEQ V0.B16, V4.B16, V4.B16
+ 	VCMEQ V0.B16, V5.B16, V5.B16
++	CBZ R2, reduce
++	// Keep only positions where the second byte matches too.
++	ADD R2, R0, R3
++	FLDPQ (R3), (F16, F17)
++	FLDPQ 32(R3), (F18, F19)
++	VCMEQ V1.B16, V16.B16, V16.B16
++	VCMEQ V1.B16, V17.B16, V17.B16
++	VCMEQ V1.B16, V18.B16, V18.B16
++	VCMEQ V1.B16, V19.B16, V19.B16
++	VAND V2.B16, V16.B16, V2.B16
++	VAND V3.B16, V17.B16, V3.B16
++	VAND V4.B16, V18.B16, V4.B16
++	VAND V5.B16, V19.B16, V5.B16
++reduce:
+ 	VORR V2.B16, V3.B16, V6.B16
+ 	VORR V4.B16, V5.B16, V7.B16
+ 	VORR V6.B16, V7.B16, V8.B16
