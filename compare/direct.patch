@@ -1,0 +1,74 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -8,6 +8,7 @@
+ 
+ import (
+ 	"bytes"
++	"internal/bytealg"
+ 	"strings"
+ 	"unicode/utf8"
+ )
+@@ -192,6 +193,17 @@
+ 			seen |= bit
+ 		}
+ 	}
++	// With a tiny alphabet even four matching bytes can be common.
++	// If every literal byte appears in the sample, use the native
++	// substring scan for the rest of this traversal.
++	if distinct >= 2 && distinct <= 4 && len(lit) >= 8 && len(lit) <= bytealg.MaxLen {
++		for i := 0; i < len(lit); i++ {
++			if seen&(1<<(lit[i]&63)) == 0 {
++				return 0, 0
++			}
++		}
++		return -1, len(lit) - 1
++	}
+ 	if distinct < 8 {
+ 		return 0, 0
+ 	}
+@@ -247,6 +259,12 @@
+ // searchSample checks the full literal at every possible match. A run
+ // of false positives switches back to the ordinary adaptive filter.
+ func searchSample(s, lit string, lo, hi int) int {
++	if lo < 0 {
++		if len(s) < len(lit) {
++			return -1
++		}
++		return bytealg.IndexString(s, lit)
++	}
+ 	end := len(s) - len(lit) + 1
+ 	if len(s) >= len(lit) && s[:len(lit)] == lit {
+ 		return 0
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -323,3 +323,28 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralSmallAlphabet checks that a change in alphabet after the
++// initial sample cannot hide the first full literal.
++func TestLiteralSmallAlphabet(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	s := strings.Repeat("10110010", 256)
++	for _, lit := range []string{"10110011", "1011001110110011", "10110011101100111011001110110011"} {
++		lo, hi := samplePair(s, lit)
++		if lo >= 0 || hi <= 0 {
++			t.Fatalf("missing dense mode for %q", lit)
++		}
++		for _, tail := range []string{"", "0", lit, lit[1:], s + "x" + lit, "ÿ" + lit + lit} {
++			if got, want := searchSample(tail, lit, lo, hi), strings.Index(tail, lit); got != want {
++				t.Fatalf("%q on %d bytes got %d want %d", lit, len(tail), got, want)
++			}
++		}
++	}
++	for _, lit := range []string{"101", "101102101"} {
++		if _, hi := samplePair(s, lit); hi != 0 {
++			t.Fatalf("unexpected dense mode for %q", lit)
++		}
++	}
++}

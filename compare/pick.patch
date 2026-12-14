@@ -1,0 +1,368 @@
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+--- a/src/regexp/literal.go
++++ b/src/regexp/literal.go
+@@ -10,6 +10,15 @@
+ 	"strings"
+ 	"unicode/utf8"
+ )
++
++// literalSample holds the byte offsets chosen for one string traversal.
++// A zero high offset disables sampling. For very small alphabets, use
++// the native substring search instead of returning frequent candidates.
++type literalSample struct {
++	lo, hi int
++	mid    byte
++	native bool
++}
+ 
+ // useLiteralFilter keeps the complete-prefix dispatcher and the literal
+ // helper in agreement on which inputs can use the vector path.
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -162,23 +162,23 @@
+ }
+ 
+ // anchorString finds the first start with bytes a, b, c and d at
+-// offsets 0, 1, off and off-1. The caller supplies at least 64 starts
++// offsets 0, mid, off and off-1. The caller supplies at least 64 starts
+ // and verifies the remaining bytes of the literal.
+ //
+ //go:noescape
+-func anchorString(s string, off int, a, b, c, d byte) int
++func anchorString(s string, off int, a, b, c, d, mid byte) int
+ 
+ // samplePair checks the density of the first byte before spending
+ // time estimating which pair can reject the most candidate positions.
+-func samplePair(s, lit string) (int, int) {
++func samplePair(s, lit string) literalSample {
+ 	if len(lit) < 2 || len(lit) > 32 || !literalSIMD() || lit[0] < utf8.RuneSelf && probeLong(lit) {
+-		return 0, 0
++		return literalSample{}
+ 	}
+ 	window := s[:256]
+ 	for i := 0; i < 3; i++ {
+ 		j := strings.IndexByte(window, lit[0])
+ 		if j < 0 {
+-			return 0, 0
++			return literalSample{}
+ 		}
+ 		window = window[j+1:]
+ 	}
+@@ -199,13 +199,13 @@
+ 	if distinct >= 2 && distinct <= 4 && len(lit) >= 8 && len(lit) <= bytealg.MaxLen {
+ 		for i := 0; i < len(lit); i++ {
+ 			if seen&(1<<(lit[i]&63)) == 0 {
+-				return 0, 0
+-			}
+-		}
+-		return -1, len(lit) - 1
++				return literalSample{}
++			}
++		}
++		return literalSample{hi: len(lit) - 1, native: true}
+ 	}
+ 	if distinct < 8 {
+-		return 0, 0
++		return literalSample{}
+ 	}
+ 	// Spread the sample over several windows to reduce the influence
+ 	// of headers on the two selected offsets.
+@@ -216,7 +216,7 @@
+ 		}
+ 	}
+ 	if lit[0] < utf8.RuneSelf && freq[lit[0]] >= 128 {
+-		return 0, 0
++		return literalSample{}
+ 	}
+ 	lo, hi := 0, -1
+ 	for i := 1; i < len(lit); i++ {
+@@ -232,7 +232,15 @@
+ 	// If even the rarest byte occurs at least once per 32 sampled
+ 	// bytes, checking more than two positions saves frequent retries.
+ 	if len(lit) >= 3 && freq[lit[lo]] >= 16 && lit[0] < utf8.RuneSelf {
+-		return 0, len(lit) - 1
++		// The second byte may be common even when a later byte is rare.
++		// Leave the last two positions to the other end of the filter.
++		mid := 1
++		for i := 2; i < len(lit)-2; i++ {
++			if freq[lit[i]] < freq[lit[mid]] {
++				mid = i
++			}
++		}
++		return literalSample{hi: len(lit) - 1, mid: byte(mid)}
+ 	}
+ 	// Adjacent letters can form a common pair even if each byte
+ 	// is rare. Prefer a more distant byte when the literal permits.
+@@ -251,15 +259,20 @@
+ 		}
+ 	}
+ 	if hi < 0 {
+-		return 0, 0
+-	}
+-	return min(lo, hi), max(lo, hi)
++		return literalSample{}
++	}
++	sample := literalSample{lo: min(lo, hi), hi: max(lo, hi)}
++	if sample.lo == 0 && sample.hi == len(lit)-1 && sample.hi > 1 {
++		sample.mid = 1
++	}
++	return sample
+ }
+ 
+ // searchSample checks the full literal at every possible match. A run
+ // of false positives switches back to the ordinary adaptive filter.
+-func searchSample(s, lit string, lo, hi int) int {
+-	if lo < 0 {
++func searchSample(s, lit string, sample literalSample) int {
++	lo, hi := sample.lo, sample.hi
++	if sample.native {
+ 		if len(s) < len(lit) {
+ 			return -1
+ 		}
+@@ -273,8 +286,8 @@
+ 	for end-pos >= 64 {
+ 		stop := pos + min(8192, end-pos)
+ 		var delta int
+-		if lo == 0 && hi == len(lit)-1 && hi > 1 {
+-			delta = anchorString(s[pos:stop+hi], hi, lit[0], lit[1], lit[hi], lit[hi-1])
++		if sample.mid != 0 {
++			delta = anchorString(s[pos:stop+hi], hi, lit[0], lit[sample.mid], lit[hi], lit[hi-1], sample.mid)
+ 		} else {
+ 			delta = pairString(s[pos+lo:stop+hi], hi-lo, lit[lo], lit[hi])
+ 		}
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+--- a/src/regexp/literal_filter_stub.go
++++ b/src/regexp/literal_filter_stub.go
+@@ -20,7 +20,7 @@
+ func literalLead[S string | []byte](s S, c byte) int { return runByteIndex(s, c) }
+ 
+ // samplePair leaves portable targets on the ordinary search path.
+-func samplePair(s, lit string) (int, int) { return 0, 0 }
++func samplePair(s, lit string) literalSample { return literalSample{} }
+ 
+ // searchSample is unreachable without native pair scans.
+-func searchSample(s, lit string, lo, hi int) int { return indexComplete(s, lit) }
++func searchSample(s, lit string, sample literalSample) int { return indexComplete(s, lit) }
+diff --git a/src/regexp/literal_pair_amd64.s b/src/regexp/literal_pair_amd64.s
+--- a/src/regexp/literal_pair_amd64.s
++++ b/src/regexp/literal_pair_amd64.s
+@@ -131,12 +131,13 @@
+ 	VPBROADCASTB X1, Y1
+ 	VPBROADCASTB X2, Y2
+ 	VPBROADCASTB d+27(FP), Y10
++	MOVBLZX mid+28(FP), R10
+ 	PCALIGN $16
+ anchors:
+ 	VPCMPEQB (DI), Y0, Y3
+ 	VPCMPEQB 32(DI), Y0, Y4
+-	VPCMPEQB 1(DI), Y1, Y5
+-	VPCMPEQB 33(DI), Y1, Y6
++	VPCMPEQB (DI)(R10*1), Y1, Y5
++	VPCMPEQB 32(DI)(R10*1), Y1, Y6
+ 	VPCMPEQB (DI)(DX*1), Y2, Y7
+ 	VPCMPEQB 32(DI)(DX*1), Y2, Y8
+ 	VPAND Y5, Y3, Y3
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -189,6 +189,7 @@
+ 	MOVBU b+25(FP), R4
+ 	MOVBU c+26(FP), R5
+ 	MOVBU d+27(FP), R6
++	MOVBU mid+28(FP), R10
+ 	MOVD R0, R8
+ 	SUB R2, R1
+ 	SUB $64, R1
+@@ -199,7 +200,7 @@
+ 	VDUP R6, V3.B16
+ 	PCALIGN $16
+ anchors:
+-	ADD $1, R0, R3
++	ADD R10, R0, R3
+ 	ADD R2, R0, R4
+ 	FLDPQ (R0), (F4, F5)
+ 	FLDPQ 32(R0), (F6, F7)
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -181,13 +181,13 @@
+ 	}
+ 	prefix := strings.Repeat("abcdefghijklmno/", 2048)
+ 	lit := "aFoo"
+-	lo, hi := samplePair(prefix, lit)
+-	if hi == 0 {
++	sample := samplePair(prefix, lit)
++	if sample.hi == 0 {
+ 		t.Fatal("missing filter for varied input")
+ 	}
+ 	for _, input := range []string{strings.Repeat("x", 32768), prefix} {
+ 		for _, pattern := range []string{"zzzz", "xy"} {
+-			if _, ok := samplePair(input, pattern); ok != 0 {
++			if samplePair(input, pattern).hi != 0 {
+ 				t.Fatal(pattern)
+ 			}
+ 		}
+@@ -196,7 +196,7 @@
+ 		for _, body := range []string{"", "xFoo", strings.Repeat("xFoo", 32)} {
+ 			for _, suffix := range []string{"", lit} {
+ 				s := body + strings.Repeat("_", n) + suffix
+-				if got, want := searchSample(s, lit, lo, hi), strings.Index(s, lit); got != want {
++				if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
+ 					t.Fatalf("len %d, got %d, want %d", len(s), got, want)
+ 				}
+ 			}
+@@ -232,20 +232,21 @@
+ 		t.Skip("pair instructions unavailable")
+ 	}
+ 	for _, s := range []string{strings.Repeat("ab", 1024), strings.Repeat("aaaaaaaa0123456789", 128), strings.Repeat("----------", 256)} {
+-		if _, hi := samplePair(s, "abc"); hi != 0 {
++		if samplePair(s, "abc").hi != 0 {
+ 			t.Fatal("unexpected filter for skewed or sparse input")
+ 		}
+ 	}
+ 	prefix := strings.Repeat("0123456789abcdef", 128)
+ 	for _, lit := range []string{"ab", "aZf", "fghijklm", "a12界", "abcdef0123456789abcdef0123456789"} {
+-		lo, hi := samplePair(prefix, lit)
++		sample := samplePair(prefix, lit)
++		lo, hi := sample.lo, sample.hi
+ 		if lo < 0 || lo >= hi || hi >= len(lit) {
+ 			t.Fatalf("invalid offsets for %q (%d, %d)", lit, lo, hi)
+ 		}
+ 		for pad := 0; pad <= 128; pad++ {
+ 			for _, tail := range []string{"", lit} {
+ 				s := prefix + strings.Repeat("a", pad) + tail
+-				if got, want := searchSample(s, lit, lo, hi), strings.Index(s, lit); got != want {
++				if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
+ 					t.Fatalf("pattern %q padding %d got %d, want %d", lit, pad, got, want)
+ 				}
+ 			}
+@@ -262,12 +263,12 @@
+ 	for off := 2; off <= 31; off++ {
+ 		for n := 64; n <= 195; n++ {
+ 			s := bytes.Repeat([]byte{'a'}, n+off)
+-			if anchorString(string(s), off, 'a', 'a', 'b', 'a') != -1 {
++			if anchorString(string(s), off, 'a', 'a', 'b', 'a', 1) != -1 {
+ 				t.Fatal("unexpected match")
+ 			}
+ 			for pos := n - 1; pos >= 0; pos-- {
+ 				s[pos+off] = 'b'
+-				if got := anchorString(string(s), off, 'a', 'a', 'b', 'a'); got != pos {
++				if got := anchorString(string(s), off, 'a', 'a', 'b', 'a', 1); got != pos {
+ 					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
+ 				}
+ 			}
+@@ -284,12 +285,12 @@
+ 	for off := 3; off <= 31; off++ {
+ 		for n := 64; n <= 194; n++ {
+ 			s := bytes.Repeat([]byte{'a'}, n+off)
+-			if got := anchorString(string(s), off, 'a', 'a', 'a', 'b'); got != -1 {
++			if got := anchorString(string(s), off, 'a', 'a', 'a', 'b', 1); got != -1 {
+ 				t.Fatalf("off %d n %d got %d with no match", off, n, got)
+ 			}
+ 			for pos := 0; pos < n; pos++ {
+ 				s[pos+off-1] = 'b'
+-				if got := anchorString(string(s), off, 'a', 'a', 'a', 'b'); got != pos {
++				if got := anchorString(string(s), off, 'a', 'a', 'a', 'b', 1); got != pos {
+ 					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
+ 				}
+ 				s[pos+off-1] = 'a'
+@@ -306,19 +307,20 @@
+ 	}
+ 	prefix := strings.Repeat("Шаг дорогой Шум воды Шаг ", 128)
+ 	for _, lit := range []string{"Шерлок Холмс", "Шаги", "Шагомер", "Шумок", "ШШШШШ", "Шаг" + string([]byte{0xff})} {
+-		lo, hi := samplePair(prefix, lit)
++		sample := samplePair(prefix, lit)
++		lo, hi := sample.lo, sample.hi
+ 		if hi <= lo || hi >= len(lit) {
+ 			t.Fatalf("bad pair (%d, %d) for %q", lo, hi, lit)
+ 		}
+ 		for _, pos := range []int{8191, 8192, 8193, 16383, 16384, 16385} {
+ 			s := prefix + strings.Repeat("-", pos-len(prefix)) + lit + lit
+-			if got, want := searchSample(s, lit, lo, hi), strings.Index(s, lit); got != want {
++			if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
+ 				t.Fatalf("at %d with %q got %d, want %d", pos, lit, got, want)
+ 			}
+ 		}
+ 	}
+ 	for _, lit := range []string{"", "a", strings.Repeat("Ш", 17), "aabcdefghi123"} {
+-		if _, hi := samplePair(prefix, lit); hi != 0 {
++		if samplePair(prefix, lit).hi != 0 {
+ 			t.Fatalf("unexpected filter for %q", lit)
+ 		}
+ 	}
+@@ -332,19 +334,44 @@
+ 	}
+ 	s := strings.Repeat("10110010", 256)
+ 	for _, lit := range []string{"10110011", "1011001110110011", "10110011101100111011001110110011"} {
+-		lo, hi := samplePair(s, lit)
+-		if lo >= 0 || hi <= 0 {
++		sample := samplePair(s, lit)
++		if !sample.native || sample.hi == 0 {
+ 			t.Fatalf("missing dense mode for %q", lit)
+ 		}
+ 		for _, tail := range []string{"", "0", lit, lit[1:], s + "x" + lit, "ÿ" + lit + lit} {
+-			if got, want := searchSample(tail, lit, lo, hi), strings.Index(tail, lit); got != want {
++			if got, want := searchSample(tail, lit, sample), strings.Index(tail, lit); got != want {
+ 				t.Fatalf("%q on %d bytes got %d want %d", lit, len(tail), got, want)
+ 			}
+ 		}
+ 	}
+ 	for _, lit := range []string{"101", "101102101"} {
+-		if _, hi := samplePair(s, lit); hi != 0 {
++		if samplePair(s, lit).hi != 0 {
+ 			t.Fatalf("unexpected dense mode for %q", lit)
+ 		}
+ 	}
+ }
++
++// TestLiteralInnerByte checks every usable offset, including blocks
++// with several false matches before the first complete candidate.
++func TestLiteralInnerByte(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	text := strings.Repeat("00000000123456789", 256)
++	sample := samplePair(text, "6030005")
++	if sample.mid != 2 {
++		t.Fatalf("got inner position %d, want 2", sample.mid)
++	}
++	for off := 4; off < 32; off++ {
++		for mid := 1; mid < off-1; mid++ {
++			b := bytes.Repeat([]byte{'a'}, 135+off)
++			for pos := 0; pos < 135; pos++ {
++				b[pos+mid] = 'b'
++				if got := anchorString(string(b), off, 'a', 'b', 'a', 'a', byte(mid)); got != pos {
++					t.Fatalf("off %d mid %d got %d want %d", off, mid, got, pos)
++				}
++				b[pos+mid] = 'a'
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -798,9 +798,9 @@
+ 		m.inputs.newString(s)
+ 	}
+ 	var matches []int
+-	lo, hi := 0, 0
++	var sample literalSample
+ 	if len(s) >= 32768 && max != 1 && ncap <= 2 && re.prefixComplete && re.plan == nil && re.onepass == nil {
+-		lo, hi = samplePair(s, re.prefix)
++		sample = samplePair(s, re.prefix)
+ 	}
+ 	for pos, prevMatchEnd := 0, -1; pos <= end; {
+ 		if back != nil && re.prog != prog {
+@@ -813,8 +813,8 @@
+ 			// A replacement program can use a different pool.
+ 			m, matches = nil, nil
+ 		}
+-		if hi != 0 && re.prog == prog && len(s)-pos >= 128 {
+-			at := searchSample(s[pos:], re.prefix, lo, hi)
++		if sample.hi != 0 && re.prog == prog && len(s)-pos >= 128 {
++			at := searchSample(s[pos:], re.prefix, sample)
+ 			if at < 0 {
+ 				break
+ 			}
