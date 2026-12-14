@@ -1,0 +1,54 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -79,28 +79,31 @@
+ // at the end of the text.
+ func EmptyOpContext(r1, r2 rune) EmptyOp {
+ 	var op EmptyOp = EmptyNoWordBoundary
+-	var boundary byte
+-	switch {
+-	case IsWordChar(r1):
+-		boundary = 1
+-	case r1 == '\n':
+-		op |= EmptyBeginLine
+-	case r1 < 0:
+-		op |= EmptyBeginText | EmptyBeginLine
+-	}
+-	switch {
+-	case IsWordChar(r2):
+-		boundary ^= 1
+-	case r2 == '\n':
+-		op |= EmptyEndLine
+-	case r2 < 0:
+-		op |= EmptyEndText | EmptyEndLine
+-	}
+-	if boundary != 0 { // IsWordChar(r1) != IsWordChar(r2)
+-		op ^= (EmptyWordBoundary | EmptyNoWordBoundary)
++	if uint32(r1) < utf8.RuneSelf {
++		op ^= contextBits[uint32(r1)] &^ EmptyEndLine
++	} else if r1 < 0 {
++		op |= EmptyBeginLine | EmptyBeginText
++	}
++	if uint32(r2) < utf8.RuneSelf {
++		op ^= contextBits[uint32(r2)] &^ EmptyBeginLine
++	} else if r2 < 0 {
++		op |= EmptyEndLine | EmptyEndText
+ 	}
+ 	return op
+ }
++
++// contextBits holds the zero-width assertions contributed by each
++// adjacent ASCII rune. A word character on both sides cancels out.
++var contextBits = func() [utf8.RuneSelf]EmptyOp {
++	var bits [utf8.RuneSelf]EmptyOp
++	bits['\n'] = EmptyBeginLine | EmptyEndLine
++	for r := range bits {
++		if IsWordChar(rune(r)) {
++			bits[r] = EmptyWordBoundary | EmptyNoWordBoundary
++		}
++	}
++	return bits
++}()
+ 
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.

@@ -1,0 +1,32 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -102,13 +102,25 @@
+ 	return op
+ }
+ 
++// wordLimit holds the exclusive upper bound for each candidate.
++// Non-word entries have a zero bound, which no unsigned rune can pass.
++var wordLimit = func() [256]byte {
++	var limit [256]byte
++	for r := range limit {
++		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' {
++			limit[r] = utf8.RuneSelf
++		}
++	}
++	return limit
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// Only the low bits select the limit. Compare the entire rune
++	// so negative and non-ASCII values always fail.
++	return uint32(r) < uint32(wordLimit[byte(r)])
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
