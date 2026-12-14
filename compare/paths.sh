@@ -13,22 +13,26 @@ echo "$GITHUB_SHA"
 rev=$(cat inputs/revision.txt)
 git init -q "$work/go"
 git -C "$work/go" fetch -q --depth=1 https://github.com/golang/go.git "$rev"
-git -C "$work/go" checkout -q FETCH_HEAD -- src/regexp src/go/build/deps_test.go
+git -C "$work/go" checkout -q --detach FETCH_HEAD
+export GOROOT_BOOTSTRAP="$src"
+(cd "$work/go/src" && ./make.bash)
+export GOROOT="$work/go" PATH="$work/go/bin:$PATH"
+go version
+test "$(go env GOROOT)" = "$work/go"
 test "$(git -C "$work/go" rev-parse FETCH_HEAD)" = "$rev"
 echo "$rev"
 cd compare
-sha256sum paths.sh checks.py proof_test.go controls_test.go words_test.go scan.go used_test.go syntax_test.go paths-lower.patch paths-boolean.patch paths-compact.patch paths-rotated.patch go-865164.patch adapted.patch
+sha256sum paths.sh checks.py proof_test.go controls_test.go words_test.go scan.go used_test.go syntax_test.go paths-runs.patch paths-sample.patch go-865164.patch adapted.patch
 sha256sum "$work/go/src/regexp/syntax/"{prog.go,regexp.go,parse.go,compile.go,regexp_test.go}
 export work out
 git init -q "$work/rebar"
 git -C "$work/rebar" fetch -q --depth=1 https://github.com/BurntSushi/rebar.git 463d00f31887e84c38467805b9e3122c314b9521
 git -C "$work/rebar" checkout -q FETCH_HEAD -- benchmarks/haystacks
-sides=(stock adapted lower boolean compact rotated)
+sides=(stock adapted runs sample)
 for side in "${sides[@]}"; do
     dir="$work/$side"
-    mkdir -p "$dir/src/go/build"
-    cp "$work/go/src/go/build/deps_test.go" "$dir/src/go/build"
-    cp -a "$work/go/src/regexp" "$dir/src"
+    cp -a "$work/go" "$dir"
+    export GOROOT="$dir"
     if test "$side" != stock; then
         git -C "$dir" apply --whitespace=error "$PWD/go-865164.patch"
         git -C "$dir" apply --whitespace=error "$PWD/adapted.patch"
@@ -37,13 +41,13 @@ for side in "${sides[@]}"; do
     fi
     cp controls_test.go "$dir/src/regexp"
     cp used_test.go words_test.go "$dir/src/regexp/syntax"
-    python3 - "$dir" "$src" <<'PY'
-import sys,json
-from pathlib import Path
-d,go=map(Path,sys.argv[1:])
-(d/'overlay.json').write_text(json.dumps({'Replace':{str(go/f.relative_to(d)):str(f) for f in (d/'src/regexp').rglob('*') if f.suffix in ('.go','.s') and 'testdata' not in f.parts}}))
-PY
-    export GOFLAGS="-overlay=$dir/overlay.json"
+    test "$(go env GOROOT)" = "$dir"
+    if test "$side" != stock; then
+        go list -f '{{.GoFiles}} {{.SFiles}}' regexp | tee "$out/$side.files"
+        grep -q "literal_pair_${TARGET}.s" "$out/$side.files"
+        go test -count=1 -run '^TestLiteralPair$' -v regexp | tee "$out/$side.pair"
+        grep -q '^--- PASS: TestLiteralPair ' "$out/$side.pair"
+    fi
     if test "$side" != stock; then
         go test -count=1 -run '^Test(RunTransitions|SparseSamples|ByteRun|WordMembership|AssertionPairs|LiteralClusters)$' -v regexp/...
     fi
@@ -59,9 +63,9 @@ PY
 done
 export GOMAXPROCS=1
 for i in {0..11}; do
-    for j in {0..5}; do
-        k=$(((i+j)%6))
-        if ((i>=6)); then k=$(((i-j+6)%6)); fi
+    for j in {0..3}; do
+        k=$(((i+j)%4))
+        if ((i%8>=4)); then k=$(((i-j+4)%4)); fi
         side="${sides[k]}"
         {
             echo "round $i"

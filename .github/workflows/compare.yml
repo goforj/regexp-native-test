@@ -1,7 +1,7 @@
 name: Check regexp regressions and sparse and dense controls
 on:
   push:
-    branches: [validate-path-costs-1213]
+    branches: [validate-native-paths-1213]
 permissions:
   contents: read
 jobs:
@@ -14,10 +14,6 @@ jobs:
             arch: amd64
             os: linux
             suite: paths
-          - runner: ubuntu-22.04
-            arch: amd64
-            os: linux
-            suite: second
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
@@ -42,7 +38,7 @@ jobs:
         with:
           go-version: '1.27.0'
           cache: false
-      - name: Test and compare on Go 1.27.0
+      - name: Build pinned Go and check selected scanner
         run: bash compare/paths.sh
       - name: Save measurements
         if: always()

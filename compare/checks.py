@@ -26,7 +26,7 @@ cases.extend([
     ('adjacent','a+[0-9]+',b'abcd'*60000+b'aaa345'),
     ('unicode-word',r'\bhello\b',('世界hello, hellox 👤 '*5000).encode())
 ])
-sides=['stock','adapted','lower','boolean','compact','rotated']
+sides=['stock','adapted','runs','sample']
 def run(side,name,mode):
     return sp.check_output([work/(side+'.warm'),work/name,work/(name+'.expr'),mode],timeout=40)
 def digest(b):return hashlib.sha256(b).hexdigest()
@@ -40,9 +40,9 @@ for name,expr,b in cases:
 (out/'cases.json').write_text(json.dumps(inputs,indent=2)+'\n')
 with (out/'warm.jsonl').open('w') as f:
     for i in range(12):
-        k=i%6
+        k=i%4
         order=sides[k:]+sides[:k]
-        if i//6%2:order=order[::-1]
+        if i//4%2:order=order[::-1]
         for name,expr,b in cases:
             for side in order:
                 key,n,total,ns,count=map(int,run(side,name,'time').split())
