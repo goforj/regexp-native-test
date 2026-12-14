@@ -1,0 +1,157 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -273,7 +273,11 @@
+ 					b.cap[inst.Arg] = pos
+ 					goto Next
+ 				}
+-				b.resume(pc, b.cap[inst.Arg])
++				// Every fresh attempt assigns its initial capture. There is
++				// nothing to restore unless a deferred path can still use it.
++				if len(b.jobs) != 0 || pc != uint32(re.prog.Start) {
++					b.resume(pc, b.cap[inst.Arg])
++				}
+ 				b.cap[inst.Arg] = pos
+ 			}
+ 			pc = inst.Out
+@@ -376,7 +380,7 @@
+ 		// so no work is duplicated and it ends up still being linear.
+ 		// The prefix search has already matched these literal bytes.
+ 		// Preserve pos for capture zero and for overlapping attempts.
+-		skip := int(re.prefixEnd) - re.prog.Start
++		skip := int(re.prefixSkip)
+ 		width := -1
+ 		for ; pos <= end && width != 0; pos += width {
+ 			if len(re.prefix) > 0 {
+@@ -392,7 +396,7 @@
+ 			if len(b.cap) > 0 {
+ 				b.cap[0] = pos
+ 			}
+-			if re.tryBacktrack(b, i, re.prefixEnd, pos+skip) {
++			if re.tryBacktrack(b, i, uint32(re.prefixEnd), pos+skip) {
+ 				// Match must be leftmost; done.
+ 				goto Match
+ 			}
+diff --git a/src/regexp/prefix_check_test.go b/src/regexp/prefix_check_test.go
+--- a/src/regexp/prefix_check_test.go
++++ b/src/regexp/prefix_check_test.go
+@@ -17,19 +17,21 @@
+ 		skip int
+ 	}{
+ 		{"a(a+b+)b", 1}, {"a+(bc)", 1}, {"(foo)bar", 0}, {"foo(bar)", 3},
+-		{"abc", 3}, {"foo界(bar)", 3}, {"界abc", 0}, {"a(?:bc)?d", 0},
++		{"(a+)b", 0}, {"(a)+b", 0}, {"((a?)*)b", 0}, {"(a|xy)+b", 0},
++		{"界界([0-9]+)", 6}, {"a🌳(x)", 5}, {"é(é)b", 2}, {"界(?:a|b)+", 3},
++		{"abc", 3}, {"foo界(bar)", 6}, {"界abc", 6}, {"a(?:bc)?d", 1},
+ 		{"a(?:bc|bd)+", 2}, {"(?i:foo)", 0}, {"foo(?i:bar)", 3},
+ 		{"a()b", 1}, {"ab(cd|c)", 2}, {"aa(ab|x)", 2}, {"a+?", 1},
+-		{"aa(?:a+?b|x)", 1}, {"abc$", 3}, {"foo\\b", 3},
++		{"aa(?:a+?b|x)", 2}, {"abc$", 3}, {"foo\\b", 3},
+ 		{"a\\x{fffd}b", 1}, {"a\\x{d800}b", 1}, {"\\x{d800}b", 0}, {"", 0},
+ 	} {
+ 		re := MustCompile(tc.expr)
+-		if re.onepass != nil || int(re.prefixEnd)-re.prog.Start != tc.skip {
++		if re.onepass != nil || int(re.prefixSkip) != tc.skip {
+ 			t.Errorf("%q: got start %d, end %d, want skip %d", tc.expr, re.prog.Start, re.prefixEnd, tc.skip)
+ 		}
+ 		ref := *re
+-		ref.prefixEnd = uint32(re.prog.Start)
+-		for _, text := range []string{"", "a", "aaaa", "xaaaabbb", "aaaax", "axaaaab", "abd", "abc", "abcd", "abdbcd", "xfoobar", "FOObar", "foobAR", "foo!", "foo界bar", "界abc", "a\xffb", "a�b", "�b", "\x80abc\xc0aab", "xabcabc"} {
++		ref.prefixEnd, ref.prefixSkip = uint16(re.prog.Start), 0
++		for _, text := range []string{"", "a", "aaaa", "xaaaabbb", "aaaax", "axaaaab", "abd", "abc", "abcd", "abdbcd", "xfoobar", "FOObar", "foobAR", "foo!", "foo界bar", "界界界123", "aaaxyb", "a🌳x", "ééb", "界aaa", "a\xff界界123", "界abc", "a\xffb", "a�b", "�b", "\x80abc\xc0aab", "xabcabc"} {
+ 			for _, longest := range []bool{false, true} {
+ 				re.longest, ref.longest = longest, longest
+ 				for pos := 0; pos <= len(text); pos++ {
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -86,7 +86,8 @@
+ 	prefix         string         // required prefix in unanchored matches
+ 	prefixBytes    []byte         // prefix, as a []byte
+ 	prefixRune     rune           // first rune in prefix
+-	prefixEnd      uint32         // pc after the prefix that can be skipped
++	prefixEnd      uint16         // pc after the prefix that can be skipped
++	prefixSkip     uint16         // corresponding byte count for backtracking
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
+@@ -198,20 +199,25 @@
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
+-		regexp.prefixEnd = uint32(prog.Start)
+-		if regexp.maxBitStateLen > 0 && regexp.prefix != "" {
+-			// Prefix can cross captures. Only skip adjacent instructions
+-			// consuming one ASCII byte each, stopping before any capture.
+-			for pc := regexp.prefixEnd; int(pc)-prog.Start < len(regexp.prefix); pc++ {
++		if regexp.maxBitStateLen > 0 {
++			// The backtracker admits at most maxBacktrackProg instructions.
++			// Prefix can cross captures, so stop at the first nonliteral.
++			pc := uint32(prog.Start)
++			for int(regexp.prefixSkip) < len(regexp.prefix) {
+ 				inst := &prog.Inst[pc]
+-				if inst.Op != syntax.InstRune1 || inst.Rune[0] >= utf8.RuneSelf || inst.Out != pc+1 {
++				if inst.Op != syntax.InstRune1 || !utf8.ValidRune(inst.Rune[0]) {
+ 					break
+ 				}
+-				regexp.prefixEnd = pc + 1
+-			}
++				regexp.prefixSkip += uint16(utf8.RuneLen(inst.Rune[0]))
++				pc = inst.Out
++			}
++			regexp.prefixEnd = uint16(pc)
+ 		}
+ 	} else {
+-		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
++		// One-pass programs are limited to fewer than 1000 instructions.
++		var pc uint32
++		regexp.prefix, regexp.prefixComplete, pc = onePassPrefix(prog)
++		regexp.prefixEnd = uint16(pc)
+ 	}
+ 	regexp.selectSearch(re)
+ 	if regexp.prefix != "" {
+diff --git a/src/regexp/syntax/atom_test.go b/src/regexp/syntax/atom_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/syntax/atom_test.go
+@@ -0,0 +1,25 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syntax
++
++import (
++	"reflect"
++	"testing"
++)
++
++// TestSingleByteParse checks the fast path against the general parser,
++// including malformed input and modes that change literal treatment.
++func TestSingleByteParse(t *testing.T) {
++	for _, flags := range []Flags{POSIX, Perl, FoldCase, Perl | FoldCase, Literal, Literal | FoldCase, ^Flags(0)} {
++		for n := 0; n < 256; n++ {
++			s := string([]byte{byte(n)})
++			got, gerr := Parse(s, flags)
++			want, werr := parse(s, flags)
++			if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gerr, werr) {
++				t.Fatalf("Parse(%q, %v) = %#v, %v want %#v, %v", s, flags, got, gerr, want, werr)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/syntax/parse.go b/src/regexp/syntax/parse.go
+--- a/src/regexp/syntax/parse.go
++++ b/src/regexp/syntax/parse.go
+@@ -986,6 +986,11 @@
+ // Flags, and returns a regular expression parse tree. The syntax is
+ // described in the top-level comment.
+ func Parse(s string, flags Flags) (*Regexp, error) {
++	// A single ordinary byte needs neither a parser stack nor the
++	// size checks used while building a tree. Literal mode preserves case.
++	if len(s) == 1 && literalByte(s[0]) && flags&(FoldCase|Literal) == 0 {
++		return literalRegexp(s, flags), nil
++	}
+ 	return parse(s, flags)
+ }
+ 
