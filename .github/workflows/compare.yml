@@ -1,7 +1,7 @@
-name: Compare unified regexp changes with stock, Go CL 865164 and Rust
+name: Compare leading runs across the full Go and Rust suites
 on:
   push:
-    branches: [validate-unified-1213]
+    branches: [validate-full-runs-1213]
 permissions:
   contents: read
 jobs:

@@ -3,7 +3,7 @@
     cp pair_guard_linux_test.go block_guard_test.go oracle_test.go exhaustive_test.go "$GOROOT/src/regexp/"
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
-    "$GOROOT/bin/go" test -count=1 -v -run '^Test(DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership|MaxInsts|RepeatInstructions)' regexp/...
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(ClassTails|CommonRun|UnsharedRun|RunTransitions|SparseSamples|RunOffsets|DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership|MaxInsts|RepeatInstructions)' regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(Iterator|Class|Literal|FactoredPrefix|StartBlocks|StartGuard|VectorLaneOrder|EmptyBlocks|PrefixRange|PrefixClassFilter|PrefixClassPairs|GapWindow|GapRetry)' regexp
@@ -29,6 +29,8 @@ for side in stock trial probe; do
 done
 export GOMAXPROCS=1 CORPUS="$doc/input-text.txt" BOOK="$work/rebar/benchmarks/haystacks/sherlock.txt"
 python3 measure.py
+mkdir -p "$out/leading"
+python3 leading.py "$work" "$PWD" "$out/leading"
 for sequence in "stock trial probe" "probe trial stock" "trial probe stock" "stock probe trial" "probe stock trial" "trial stock probe"; do
     for side in $sequence; do
         "$work/$side.cost" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem >>"$out/$side.cost"

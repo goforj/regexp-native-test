@@ -15,16 +15,17 @@ for side in stock proposed trim candidate; do
         if test "$side" != stock; then
             go test -count=1 regexp/...
             go vet regexp/...
-            go test -count=1 -race -run '^Test(FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue)' -v regexp
-            go test -count=1 -v -run '^Test(DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership|MaxInsts|RepeatInstructions)' regexp/...
-            for t in direct_test.go batch_test.go; do
-                if test -f "$GOROOT/src/regexp/syntax/$t"; then mv "$GOROOT/src/regexp/syntax/$t" "$work/$side-$t"; fi
-            done
-            for testfile in "$GOROOT/src/regexp/"*_test.go; do
-                test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
+            go test -count=1 -race -run '^Test(CommonRun|UnsharedRun|ClassTails|RunOffsets|RunTransitions|SparseSamples|FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue)' -v regexp
+            go test -count=1 -v -run '^Test(ClassTails|CommonRun|UnsharedRun|RunTransitions|SparseSamples|RunOffsets|DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership|MaxInsts|RepeatInstructions)' regexp/...
+            for pkg in regexp regexp/syntax; do
+                mkdir -p "$work/tests/$side/$pkg"
+                mv "$GOROOT/src/$pkg/"*_test.go "$work/tests/$side/$pkg/"
+                cp "$work/stock/src/$pkg/"*_test.go "$GOROOT/src/$pkg/"
             done
         fi
         cp used_test.go "$GOROOT/src/regexp/syntax/used_test.go"
+        (cd "$GOROOT/src" && sha256sum regexp/*_test.go regexp/syntax/*_test.go) > "$out/$side.tests"
+        cmp "$out/stock.tests" "$out/$side.tests"
         go test -c -o "$work/$side.stdsyntax" regexp/syntax
         go test -c -o "$work/$side.flatten" flatten_test.go
         go test -c -o "$work/$side.parse" parse_test.go
@@ -35,6 +36,13 @@ for side in stock proposed trim candidate; do
         go test -c -o "$work/$side.scan" scan_test.go
         go test -c -o "$work/$side.end" ending_test.go
         go test -c -o "$work/$side.outside" outside_test.go
+        cp controls_test.go offset_test.go "$GOROOT/src/regexp"
+        cp words_test.go "$GOROOT/src/regexp/syntax"
+        go test -c -o "$work/$side.words" regexp/syntax
+        go test -c -o "$work/$side.runs" regexp
+        go test -c -o "$work/$side.caller" caller_test.go
+        mkdir -p "$work/supplement/$side"
+        mv "$GOROOT/src/regexp/"{controls_test,offset_test}.go "$GOROOT/src/regexp/syntax/words_test.go" "$work/supplement/$side/"
         go build -o "$work/$side.cross" cross.go
         "$work/$side.cross" patterns.txt extra.txt gaps.txt > "$out/$side.cross"
         cmp "$out/stock.cross" "$out/$side.cross"
@@ -69,3 +77,20 @@ for side in stock candidate; do
         done
     done
 done
+
+mkdir -p "$out/added"
+for i in {0..11}; do
+    for j in {0..3}; do
+        k=$(((i+j)%4))
+        if ((i/4%2)); then k=$(((i-j+4)%4)); fi
+        side="${sides[k]}"
+        {
+            echo "round $i"
+            "$work/$side.words" -test.run='^$' -test.bench='^BenchmarkCountWords$' -test.benchmem -test.benchtime=60ms
+            "$work/$side.runs" -test.run='^$' -test.bench='^Benchmark(RunSearch|Missing)$' -test.benchmem -test.benchtime=60ms
+            "$work/$side.caller" -test.run='^$' -test.bench='^BenchmarkCaller$' -test.benchmem -test.benchtime=60ms
+        } >> "$out/added/$side.bench"
+    done
+    echo "completed extra round $i"
+done
+out="$out/added" python3 additions.py
