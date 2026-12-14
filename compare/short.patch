@@ -1,0 +1,30 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -107,13 +107,23 @@
+ 	return bits
+ }()
+ 
++// otherWord maps digits, uppercase letters and the underscore to
++// themselves. Zero and all remaining bytes map to a different value.
++var otherWord = func() [256]byte {
++	t := [256]byte{0: 1}
++	for _, r := range "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_" {
++		t[r] = byte(r)
++	}
++	return t
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// The lowercase range covers the common case without a second load.
++	// Comparing the original rune also rejects non-ASCII aliases.
++	return 'a' <= r && r <= 'z' || rune(otherWord[byte(r)]) == r
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
