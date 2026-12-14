@@ -1,0 +1,27 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -102,13 +102,20 @@
+ 	return op
+ }
+ 
++// wordParity groups ASCII by its low bit. Larger shifts give zero.
++var wordParity = func() [2]uint64 {
++	var t [2]uint64
++	for _, r := range "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz" {
++		t[r&1] |= 1 << (r >> 1)
++	}
++	return t
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	return wordParity[r&1]>>(uint32(r)>>1)&1 != 0
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
