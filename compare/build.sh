@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export GOMAXPROCS=4 GOWORK=off GOTOOLCHAIN=local
+for side in stock trial probe; do
+    tree="$work/$side"
+    export GOROOT=$(cd "$tree" && pwd -P)
+    "$GOROOT/bin/go" build -ldflags='-s -w' -o "$work/$side.cold" "$doc/go/benchmark.go"
+    "$GOROOT/bin/go" build -o "$work/$side.warm" scan.go
+done
+cp -R "$doc/rust" "$work/rust"
+cp Cargo.lock "$work/rust/"
+export CARGO_TARGET_DIR="$work/target"
+cargo build --locked --release --manifest-path="$work/rust/Cargo.toml"
+cp "$work/target/release/benchmark" "$work/rust.cold"
+cp scan.rs "$work/rust/src/main.rs"
+cargo build --locked --release --manifest-path="$work/rust/Cargo.toml"
+cp "$work/target/release/benchmark" "$work/rust.warm"
