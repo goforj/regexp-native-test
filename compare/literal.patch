@@ -1,0 +1,2988 @@
+diff --git a/src/go/build/deps_test.go b/src/go/build/deps_test.go
+--- a/src/go/build/deps_test.go
++++ b/src/go/build/deps_test.go
+@@ -329,7 +329,8 @@
+ 
+ 	# regexp
+ 	FMT, sort
+-	< regexp/syntax
++	< regexp/syntax;
++	regexp/syntax, simd
+ 	< regexp
+ 	< internal/lazyregexp;
+ 
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -5,8 +5,10 @@
+ package regexp
+ 
+ import (
++	"bytes"
+ 	"io"
+ 	"regexp/syntax"
++	"strings"
+ 	"sync"
+ )
+ 
+@@ -531,6 +533,31 @@
+ 	if re.onepass != nil {
+ 		return re.doOnePass(r, b, s, pos, ncap, dstCap)
+ 	}
++	// The first occurrence fixes the whole match, but not the positions
++	// of any subexpressions the caller asked for.
++	if re.literal && r == nil && ncap <= 2 {
++		var offset int
++		remaining := len(s) + len(b) - pos
++		if len(re.prefix) >= 2 && remaining >= 128 && (len(re.prefix) <= 11 || probeLong(re.prefix) || useLiteralFilter(remaining, re.prefix)) {
++			if b != nil {
++				offset = indexComplete(b[pos:], re.prefix)
++			} else {
++				offset = indexComplete(s[pos:], re.prefix)
++			}
++		} else if b != nil {
++			offset = bytes.Index(b[pos:], re.prefixBytes)
++		} else {
++			offset = strings.Index(s[pos:], re.prefix)
++		}
++		if offset < 0 {
++			return nil
++		}
++		if ncap == 0 {
++			return dstCap
++		}
++		pos += offset
++		return append(dstCap, pos, pos+len(re.prefix))
++	}
+ 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+ 		return re.backtrack(b, s, pos, ncap, dstCap)
+ 	}
+diff --git a/src/regexp/literal.go b/src/regexp/literal.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal.go
+@@ -0,0 +1,193 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"bytes"
++	"internal/bytealg"
++	"strings"
++	"unicode/utf8"
++)
++
++// literalSample holds the byte offsets chosen for one string traversal.
++// A zero high offset disables sampling. For very small alphabets, use
++// the native substring search instead of returning frequent candidates.
++type literalSample struct {
++	lo, hi int
++	mid    byte
++	native bool
++	binary bool
++	nearby bool
++}
++
++// useLiteralFilter keeps the complete-prefix dispatcher and the literal
++// helper in agreement on which inputs can use the vector path.
++func useLiteralFilter(size int, lit string) bool {
++	return size >= 256 && len(lit) >= 2 && len(lit) <= 32 && (!probeLong(lit) || filterLongUTF8 && lit[0] >= utf8.RuneSelf) && literalSIMD()
++}
++
++// indexComplete limits pair filtering to whole expressions. Prefix
++// probes already pay for suffix verification at every candidate.
++func indexComplete[S string | []byte](s S, lit string) int {
++	if len(lit) > 0 && len(s) >= len(lit) && string(s[:len(lit)]) == lit {
++		return 0
++	}
++	if useLiteralFilter(len(s), lit) {
++		at, done := filterLiteral(s, lit)
++		if done {
++			return at
++		}
++		i := indexLiteral(s[at:], lit)
++		if i < 0 {
++			return -1
++		}
++		return at + i
++	}
++	return indexLiteral(s, lit)
++}
++
++// indexNative uses the standard substring search on the remaining candidates.
++func indexNative[S string | []byte](s S, lit string, pos int) int {
++	var n int
++	switch v := any(s[pos:]).(type) {
++	case string:
++		n = strings.Index(v, lit)
++	case []byte:
++		n = bytes.Index(v, []byte(lit))
++	}
++	if n < 0 {
++		return -1
++	}
++	return pos + n
++}
++
++// indexLiteral switches to the native substring search on frequent false
++// starts. Probe again after each block so that a dense prefix cannot force
++// the slower scan over a long suffix with no occurrences of the first byte.
++func indexLiteral[S string | []byte](s S, lit string) int {
++	if len(lit) > 11 && len(s) >= 128 && probeLong(lit) {
++		return indexLongLiteral(s, lit)
++	}
++	if len(lit) < 2 || len(lit) > bytealg.MaxLen || len(s) < 128 {
++		return indexNative(s, lit, 0)
++	}
++	end := len(s) - len(lit) + 1
++	pos, off, misses := 0, 0, 0
++	size := 2048
++	for pos < end {
++		var delta int
++		switch v := any(s[pos+off : end+off]).(type) {
++		case string:
++			delta = strings.IndexByte(v, lit[off])
++		case []byte:
++			delta = bytes.IndexByte(v, lit[off])
++		}
++		if delta < 0 {
++			return -1
++		}
++		pos += delta
++		if s[pos+len(lit)-1] == lit[len(lit)-1] && s[pos+1] == lit[1] && string(s[pos:pos+len(lit)]) == lit {
++			return pos
++		}
++		// Two nearby misses suggest the alternate byte is also common.
++		if off != 0 {
++			if delta < 64 && misses != 0 {
++				return indexNative(s, lit, pos+1)
++			}
++		} else if delta >= 64 || misses == 1 {
++			// Look for a different byte that rules out this false start.
++			for j := len(lit) - 1; j > 0; j-- {
++				if lit[j] != lit[0] && s[pos+j] != lit[j] {
++					off = j
++					break
++				}
++			}
++			if off == 0 && delta >= 64 {
++				return indexNative(s, lit, pos+1)
++			}
++		}
++		pos++
++		if delta >= 64 {
++			misses = 0
++			continue
++		}
++		misses++
++		if misses < 4 || pos >= end {
++			continue
++		}
++		// The final candidate needs len(lit)-1 bytes beyond this block.
++		next := pos + min(end-pos, size)
++		block := s[pos : next+(len(lit)-1)]
++		switch v := any(block).(type) {
++		case string:
++			delta = bytealg.IndexString(v, lit)
++		case []byte:
++			delta = bytealg.Index(v, []byte(lit))
++		}
++		if delta >= 0 {
++			return pos + delta
++		}
++		pos = next
++		// After a dense block, one more close miss justifies a larger one.
++		size = min(size*8, 32768)
++		off, misses = 0, 3
++	}
++	return -1
++}
++
++// probeLong limits the alternate byte search to a shared UTF-8
++// lead byte or a repeated first byte that differs from the last.
++func probeLong(lit string) bool {
++	return len(lit) > 11 && len(lit) <= 32 && (lit[0] >= utf8.RuneSelf || lit[0] == lit[1] && lit[0] != lit[len(lit)-1])
++}
++
++// indexLongLiteral checks a continuation byte or the last byte of
++// the literal. Recheck the density after a block of frequent misses.
++func indexLongLiteral[S string | []byte](s S, lit string) int {
++	pos, offset := 0, 0
++	end := len(s) - len(lit) + 1
++	misses := 0
++	for pos < end {
++		var n int
++		switch v := any(s).(type) {
++		case string:
++			n = strings.IndexByte(v[pos+offset:end+offset], lit[offset])
++		case []byte:
++			n = bytes.IndexByte(v[pos+offset:end+offset], lit[offset])
++		}
++		if n < 0 {
++			return -1
++		}
++		pos += n
++		if string(s[pos:pos+len(lit)]) == lit {
++			return pos
++		}
++		pos++
++		if offset == 0 {
++			// The lead byte may itself be rare on this input.
++			offset = len(lit) - 1
++			if lit[0] >= utf8.RuneSelf {
++				// A false start may share several entire runes.
++				// Probe a byte that actually rules it out.
++				for offset > 1 && lit[offset] == s[pos-1+offset] {
++					offset--
++				}
++			}
++			continue
++		}
++		if n >= 128 {
++			misses = 0
++		} else {
++			misses++
++			if misses == 2 {
++				break
++			}
++		}
++	}
++	if literalSIMD() {
++		return indexBlocks(s, lit, pos)
++	}
++	return indexNative(s, lit, pos)
++}
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter.go
+@@ -0,0 +1,597 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
++
++package regexp
++
++import (
++	"bytes"
++	"internal/bytealg"
++	"strings"
++	"unicode/utf8"
++)
++
++// pairString returns the earliest i with s[i] == a and s[i+off] == b,
++// or -1 if no such pair exists. The caller supplies at least 64 starts.
++// With zero offset both bytes must be equal.
++//
++//go:noescape
++func pairString(s string, off int, a, b byte) int
++
++// pairBytes is the byte-slice counterpart of pairString.
++//
++//go:noescape
++func pairBytes(s []byte, off int, a, b byte) int
++
++// literalLead skips long stretches without the leading byte. With a
++// zero offset the pair scanner can test twice as many positions per load.
++func literalLead[S string | []byte](s S, c byte) int {
++	switch v := any(s).(type) {
++	case string:
++		if len(v) >= 512 {
++			return pairString(v, 0, c, c)
++		}
++		return strings.IndexByte(v, c)
++	case []byte:
++		if len(v) >= 512 {
++			return pairBytes(v, 0, c, c)
++		}
++		return bytes.IndexByte(v, c)
++	}
++	return -1
++}
++
++// filterLiteral tests two bytes per candidate. Only a full comparison
++// can accept a match. Returning false leaves the earliest untested start
++// to the ordinary algorithm, including any incomplete final window.
++func filterLiteral[S string | []byte](s S, lit string) (int, bool) {
++	end := len(s) - len(lit) + 1
++	i := literalLead(s[:end], lit[0])
++	if i < 0 || string(s[i:i+len(lit)]) == lit {
++		return i, true
++	}
++	repeated := strings.IndexByte(lit[1:], lit[0]) >= 0
++	shortGap, block := 768, 4096
++	if repeated {
++		shortGap, block = 8192, 32768
++	}
++	if i >= 512 || end >= 4096 {
++		// A different byte in the literal can skip repeated false
++		// starts. Always compare the whole literal before accepting.
++		probe := 0
++		for j := len(lit) - 1; j > 0; j-- {
++			if lit[j] != lit[0] && s[i+j] != lit[j] {
++				// A repeated byte may occur in every failed candidate
++				// at another offset. Prefer a unique leading byte.
++				if !repeated && (strings.IndexByte(lit[:j], lit[j]) >= 0 || strings.IndexByte(lit[j+1:], lit[j]) >= 0) {
++					continue
++				}
++				probe = j
++				break
++			}
++		}
++		// A single close pair can occur even in a sparse input.
++		// Switch only after two consecutive short gaps.
++		near := probe == 0 && i < shortGap
++		for {
++			n := literalLead(s[i+1+probe:end+probe], lit[probe])
++			if n < 0 {
++				return -1, true
++			}
++			i += 1 + n
++			if s[i+len(lit)-1] == lit[len(lit)-1] && string(s[i:i+len(lit)]) == lit {
++				return i, true
++			}
++			if near && n < shortGap {
++				// A burst of near matches may be followed by a sparse
++				// suffix. Limit the lookahead in case the next match
++				// still lies inside the burst.
++				if len(lit) > 8 && n < 256 && end-i > 8192+2048 && almostLiteral(s[i:], lit) {
++					stop := i + 8192
++					if literalLead(s[stop:stop+2048], lit[0]) < 0 {
++						if at := indexSparse(s[:stop+len(lit)-1], lit, i+1); at >= 0 {
++							return at, true
++						}
++						skip := literalLead(s[stop+2048:end], lit[0])
++						if skip < 0 {
++							return -1, true
++						}
++						return stop + 2048 + skip, false
++					}
++				}
++				// A byte that distinguished one miss can be much
++				// more frequent than the first byte. Recheck the
++				// original probe once before switching to pairs.
++				if probe != 0 {
++					probe = 0
++					near = false
++					continue
++				}
++				break
++			}
++			near = n < shortGap
++		}
++	}
++	off := len(lit) - 1
++	for off > 1 && lit[off] == lit[0] {
++		off--
++	}
++	// An identifier boundary can distinguish otherwise frequent pairs.
++	for j := 1; j < len(lit); j++ {
++		if c := lit[j]; c != lit[0] && 'A' <= c && c <= 'Z' {
++			off = j
++			break
++		}
++	}
++	// If the chosen pair also occurred in the first failed candidate,
++	// test a byte that distinguishes it. Repeated near misses can
++	// otherwise force a full comparison at every occurrence.
++	if s[i+off] == lit[off] {
++		off = len(lit) - 1
++		for off > 1 && s[i+off] == lit[off] {
++			off--
++		}
++	}
++	previous := 0
++	last, close := -1, 0
++	pos := i + 1
++	for end-pos >= 64 {
++		// A pair that omits the leading byte can miss a transition to
++		// sparse input. Recheck the leading byte sooner in that case.
++		stop := pos + min(block, end-pos)
++		if previous != 0 {
++			stop = pos + min(8192, end-pos)
++		}
++		lo, hi := min(previous, off), max(previous, off)
++		var delta int
++		switch v := any(s[pos+lo : stop+hi]).(type) {
++		case string:
++			delta = pairString(v, hi-lo, lit[lo], lit[hi])
++		case []byte:
++			delta = pairBytes(v, hi-lo, lit[lo], lit[hi])
++		}
++		if delta < 0 {
++			n := literalLead(s[stop:end], lit[0])
++			if n < 0 {
++				return -1, true
++			}
++			pos = stop + n
++			continue
++		}
++		pos += delta
++		if string(s[pos:pos+len(lit)]) == lit {
++			return pos, true
++		}
++		// Keep the last probe and pair it with a byte that failed.
++		// Always pairing with the leading byte can alternate between
++		// two common pairs on successive near misses.
++		if s[pos] != lit[0] {
++			previous = 0
++		} else if len(lit) > 2 {
++			for j := 1; j < len(lit); j++ {
++				n := off + j
++				if n >= len(lit) {
++					n -= len(lit) - 1
++				}
++				if s[pos+n] != lit[n] && (lit[n] != lit[0] || last >= 0 && pos-last < 32) {
++					previous = 0
++					if repeated {
++						previous = off
++					}
++					off = n
++					break
++				}
++			}
++		}
++		if last >= 0 && (pos-last < 32 || pos-last < 4096 && almostLiteral(s[pos:], lit)) {
++			close++
++			if close == 4 {
++				if pos >= 8192 && (repeated || pos-last < 64) {
++					return pos + 1, false
++				}
++				return finishLiteral(s, lit, pos+1, pos-last), true
++			}
++		} else {
++			close = 0
++		}
++		last = pos
++		pos++
++	}
++	return pos, false
++}
++
++// nextBlock returns the offset of the next possible start relative
++// to pos. A long run of one byte can follow a dense block, so prefer
++// a required byte that would skip the run.
++func nextBlock[S string | []byte](s S, lit string, pos int, dense bool) int {
++	probe := 0
++	for probe+1 < len(lit) && lit[probe] == s[pos] {
++		probe++
++	}
++	end := len(s) - len(lit) + 1
++	n := literalLead(s[pos+probe:end+probe], lit[probe])
++	if !dense || n < 0 || n >= 64 || end-pos-n < 64 || len(lit) < 4 {
++		return n
++	}
++	// A common byte can leave many false starts. Require both ends
++	// for strings, or a second byte that rejects the first miss.
++	i := pos + n
++	var delta int
++	switch v := any(s[i:]).(type) {
++	case string:
++		if n >= 16 {
++			return n
++		}
++		last := len(lit) - 1
++		delta = anchorString(v, last, lit[0], lit[1], lit[last], lit[last-1], 1)
++	case []byte:
++		off := 1
++		for off < len(lit) && v[off] == lit[off] {
++			off++
++		}
++		if off == len(lit) {
++			return n
++		}
++		// The pair may end before the literal does. Limit the
++		// vector loop to starts that can fit the entire literal.
++		delta = pairBytes(v[:end-i+off], off, lit[0], lit[off])
++	}
++	if delta < 0 {
++		return -1
++	}
++	return n + delta
++}
++
++// indexBlocks rechecks a required byte after the first block of
++// dense candidates, so a sparse suffix can use a single byte search.
++func indexBlocks[S string | []byte](s S, lit string, pos int) int {
++	if len(s)-pos > 8192+len(lit) {
++		stop := pos + 8192
++		if n := indexNative(s[:stop+len(lit)-1], lit, pos); n >= 0 {
++			return n
++		}
++		n := nextBlock(s, lit, stop, true)
++		if n < 0 {
++			return -1
++		}
++		pos = stop + n
++		// If the block was followed by more close candidates, use
++		// overlapping words when they cover the whole literal.
++		if v, ok := any(s).(string); ok && n < 128 && len(lit) > 8 && len(lit) <= wordPrefix+4 && len(v)-pos-len(lit)+1 >= wordLanes {
++			j := wordEnds(v[pos:], lit)
++			if j < 0 {
++				return -1
++			}
++			return pos + j
++		}
++	}
++	return indexSparse(s, lit, pos)
++}
++
++// finishLiteral checks overlapping words for short literals after
++// repeated misses. Longer literals still require full verification.
++func finishLiteral[S string | []byte](s S, lit string, pos, gap int) int {
++	if v, ok := any(s).(string); ok && gap < 256 && len(lit) >= 4 && len(lit) <= 8 && len(lit) <= bytealg.MaxLen {
++		return indexWords(v, lit, pos)
++	}
++	return indexBlocks(s, lit, pos)
++}
++
++// indexWords compares the first and last four bytes in blocks.
++// A cluster of near matches can end abruptly, so look for a
++// necessary byte between blocks to skip a sparse suffix.
++func indexWords(s, lit string, pos int) int {
++	end := len(s) - len(lit) + 1
++	size := 512
++	for end-pos >= wordLanes {
++		stop := pos + min(end-pos, size)
++		n := wordEnds(s[pos:stop+(len(lit)-1)], lit)
++		if n >= 0 {
++			return pos + n
++		}
++		if stop == end {
++			return -1
++		}
++		n = nextBlock(s, lit, stop, size >= 2048)
++		if n < 0 {
++			return -1
++		}
++		pos = stop + n
++		if n < 64 {
++			size = min(size*2, 4096)
++		} else {
++			size = 512
++		}
++	}
++	return indexNative(s, lit, pos)
++}
++
++// anchorString finds the first start with bytes a, b, c and d at
++// offsets 0, mid, off and off-1. The caller supplies at least 64 starts
++// and verifies the remaining bytes of the literal.
++//
++//go:noescape
++func anchorString(s string, off int, a, b, c, d, mid byte) int
++
++// samplePair checks the density of the first byte before spending
++// time estimating which pair can reject the most candidate positions.
++// The caller provides at least 2048 bytes.
++func samplePair(s, lit string) literalSample {
++	if len(lit) < 2 || len(lit) > 32 || !literalSIMD() || lit[0] < utf8.RuneSelf && probeLong(lit) {
++		return literalSample{}
++	}
++	window := s[:256]
++	for i := 0; i < 3; i++ {
++		j := strings.IndexByte(window, lit[0])
++		if j < 0 {
++			return literalSample{}
++		}
++		window = window[j+1:]
++	}
++	// A repetitive header need not represent the rest of the input.
++	// If the lead is rare in the middle, keep the ordinary byte search.
++	mid := len(s) / 2
++	if strings.IndexByte(s[mid:mid+512], lit[0]) < 0 {
++		return literalSample{}
++	}
++	var present [256]bool
++	distinct := 0
++	for i := mid; i < mid+64; i++ {
++		if !present[s[i]] {
++			distinct++
++			present[s[i]] = true
++		}
++	}
++	// A four-byte combination may be absent from a short sample
++	// even on a small alphabet. Check a larger window before relying
++	// on it to reject most of the input.
++	if len(lit) >= 8 && distinct > 2 && distinct < 8 {
++		last := len(lit) - 1
++		if anchorString(s[mid:mid+1024], last, lit[0], lit[1], lit[last], lit[last-1], 1) < 0 {
++			return literalSample{hi: last, mid: 1}
++		}
++	}
++	limit := 4
++	if len(lit) < 8 {
++		limit = 7
++	}
++	if distinct >= 2 && distinct <= limit && len(lit) <= bytealg.MaxLen {
++		var differing byte
++		for i := 0; i < len(lit); i++ {
++			differing |= lit[i] ^ lit[0]
++			if !present[lit[i]] {
++				return literalSample{}
++			}
++		}
++		// A small alphabet can contain every byte yet have no
++		// matches for a pair or a longer group. Try the same filters
++		// used by searchSample on 64 consecutive starting positions.
++		if len(lit) < 8 {
++			if len(lit) == 2 && pairString(s[mid:mid+65], 1, lit[0], lit[1]) < 0 {
++				return literalSample{hi: 1}
++			}
++			last := len(lit) - 1
++			for off := 1; off < last; off++ {
++				a, b, c, d := lit[0], lit[off], lit[last], lit[last-1]
++				if anchorString(s[mid:mid+64+last], last, a, b, c, d, byte(off)) < 0 &&
++					anchorString(s[:64+last], last, a, b, c, d, byte(off)) < 0 {
++					return literalSample{hi: last, mid: byte(off)}
++				}
++			}
++		}
++		// The low-bit filter tests both ends. If the final four bytes
++		// are already rare, a single word comparison can reject the block.
++		binary := distinct == 2 && differing&1 != 0 && len(lit) >= 8 &&
++			strings.Index(s[mid:mid+64], lit[len(lit)-4:]) >= 0
++		// With only two distinct bytes a nearby occurrence of
++		// the leading byte is a poor predictor of a full match.
++		return literalSample{hi: len(lit) - 1, native: true, binary: binary, nearby: distinct > 2}
++	}
++	if distinct < 8 {
++		return literalSample{}
++	}
++	// Spread the sample over several windows to reduce the influence
++	// of headers on the two selected offsets.
++	var freq [256]uint16
++	for j := 0; j < 2048; j += 256 {
++		for i := 0; i < 64; i++ {
++			freq[s[j+i]]++
++		}
++	}
++	if lit[0] < utf8.RuneSelf && freq[lit[0]] >= 128 {
++		return literalSample{}
++	}
++	lo, hi := 0, -1
++	for i := 1; i < len(lit); i++ {
++		if lit[i] == lit[lo] {
++			continue
++		}
++		if freq[lit[i]] < freq[lit[lo]] {
++			lo, hi = i, lo
++		} else if hi < 0 || freq[lit[i]] < freq[lit[hi]] {
++			hi = i
++		}
++	}
++	// If even the rarest byte occurs at least once per 32 sampled
++	// bytes, checking more than two positions saves frequent retries.
++	if len(lit) >= 3 && freq[lit[lo]] >= 16 && lit[0] < utf8.RuneSelf {
++		// The second byte may be common even when a later byte is rare.
++		// Leave the last two positions to the other end of the filter.
++		mid := 1
++		for i := 2; i < len(lit)-2; i++ {
++			if freq[lit[i]] < freq[lit[mid]] {
++				mid = i
++			}
++		}
++		return literalSample{hi: len(lit) - 1, mid: byte(mid)}
++	}
++	// Adjacent letters can form a common pair even if each byte
++	// is rare. Prefer a more distant byte when the literal permits.
++	if lit[0] >= utf8.RuneSelf && len(lit) >= 7 {
++		other := -1
++		for j := 0; j < len(lit); j++ {
++			if j > lo-4 && j < lo+4 || lit[j] == lit[lo] {
++				continue
++			}
++			if other < 0 || freq[lit[j]] < freq[lit[other]] {
++				other = j
++			}
++		}
++		if other >= 0 {
++			hi = other
++		}
++	}
++	if hi < 0 {
++		return literalSample{}
++	}
++	sample := literalSample{lo: min(lo, hi), hi: max(lo, hi)}
++	if sample.lo == 0 && sample.hi == len(lit)-1 && sample.hi > 1 {
++		sample.mid = 1
++	}
++	return sample
++}
++
++// searchSample checks the full literal at every possible match. A run
++// of false positives switches back to the ordinary adaptive filter.
++func searchSample(s, lit string, sample literalSample) int {
++	lo, hi := sample.lo, sample.hi
++	if sample.native {
++		if len(s) < len(lit) {
++			return -1
++		}
++		// Short literals can overlap the end of a block. Keep every
++		// incomplete start, then skip to the next possible lead byte.
++		if len(lit) >= 4 && len(lit) < 8 {
++			if sample.nearby {
++				// With closely spaced matches the next literal may be
++				// nearer than a single vector load. Try one candidate
++				// before setting up both word masks.
++				starts := min(16, len(s)-len(lit)+1)
++				if at := strings.IndexByte(s[:starts], lit[0]); at >= 0 && s[at:at+len(lit)] == lit {
++					return at
++				}
++			}
++			return indexWords(s, lit, 0)
++		}
++		if len(lit) < 8 {
++			for pos := 0; pos <= len(s)-len(lit); {
++				end := pos + min(len(s)-pos, 4096)
++				i := bytealg.IndexString(s[pos:end], lit)
++				if i >= 0 {
++					return pos + i
++				}
++				pos = end - len(lit) + 1
++				n := literalLead(s[pos:], lit[0])
++				if n < 0 {
++					return -1
++				}
++				pos += n
++			}
++			return -1
++		}
++		return denseIndex(s, lit, sample.binary)
++	}
++	end := len(s) - len(lit) + 1
++	if len(s) >= len(lit) && s[:len(lit)] == lit {
++		return 0
++	}
++	pos, close := 0, 0
++	for end-pos >= 64 {
++		stop := pos + min(8192, end-pos)
++		var delta int
++		if sample.mid != 0 {
++			delta = anchorString(s[pos:stop+hi], hi, lit[0], lit[sample.mid], lit[hi], lit[hi-1], sample.mid)
++		} else {
++			delta = pairString(s[pos+lo:stop+hi], hi-lo, lit[lo], lit[hi])
++		}
++		if delta < 0 {
++			if stop == end {
++				return -1
++			}
++			n := literalLead(s[stop+lo:end+lo], lit[lo])
++			if n < 0 {
++				return -1
++			}
++			pos = stop + n
++			continue
++		}
++		pos += delta
++		if s[pos:pos+len(lit)] == lit {
++			return pos
++		}
++		pos++
++		// A pair taken from inside the literal can become common where
++		// the leading byte is rare. In that case a return to the leading
++		// byte pays off even when the false starts are far apart.
++		if s[pos-1] != lit[0] || delta < 64 || len(lit) < 8 && delta < 128 {
++			close++
++			if close == 4 {
++				if pos >= 8192 || s[pos-1] != lit[0] {
++					break
++				}
++				return finishLiteral(s, lit, pos, delta)
++			}
++		} else {
++			close = 0
++		}
++	}
++	i := indexComplete(s[pos:], lit)
++	if i < 0 {
++		return -1
++	}
++	return pos + i
++}
++
++// wordEnds returns the first position matching the leading wordPrefix
++// bytes and the final four bytes, or -1. Shorter literals are checked
++// in full. The caller provides at least wordLanes possible starts and
++// a literal of at least four bytes.
++//
++//go:noescape
++func wordEnds(s, lit string) int
++
++// denseIndex checks both ends before comparing the rest of the literal.
++// Repeated close candidates return to the native substring search.
++func denseIndex(s, lit string, binary bool) int {
++	end := len(s) - len(lit) + 1
++	i, close := 0, 0
++	for end-i >= wordLanes {
++		n := wordCandidate(s[i:], lit, binary)
++		if n < 0 {
++			return -1
++		}
++		i += n
++		if s[i:i+len(lit)] == lit {
++			return i
++		}
++		i++
++		if n < 32 {
++			close++
++			if close >= 3 {
++				break
++			}
++		} else {
++			close = 0
++		}
++	}
++	if i >= end {
++		return -1
++	}
++	n := bytealg.IndexString(s[i:], lit)
++	if n < 0 {
++		return -1
++	}
++	return n + i
++}
++
++// almostLiteral checks for repeated matches of all but one byte.
++func almostLiteral[S string | []byte](s S, lit string) bool {
++	for j := 0; j < len(lit); j++ {
++		if s[j] != lit[j] {
++			return string(s[j+1:len(lit)]) == lit[j+1:]
++		}
++	}
++	return true
++}
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_amd64.go
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++package regexp
++
++import "simd/archsimd"
++
++// wordLanes is the number of possible starts per word comparison block.
++const wordLanes = 32
++
++// wordPrefix is the number of leading bytes checked by wordEnds
++// when the literal is at least that long.
++const wordPrefix = 4
++
++// filterLongUTF8 selects the pair scanner for long non-ASCII literals.
++// On arm64, probing a continuation byte with IndexByte is cheaper.
++const filterLongUTF8 = true
++
++// literalSIMD requires the AVX2 instructions used by the pair scanner.
++func literalSIMD() bool { return archsimd.X86.AVX2() }
++
++// wordCandidate uses the full four-byte comparisons on amd64.
++func wordCandidate(s, lit string, binary bool) int {
++	return wordEnds(s, lit)
++}
++
++// indexSparse leaves sparse runs to the native substring search on amd64.
++func indexSparse[S string | []byte](s S, lit string, pos int) int {
++	return indexNative(s, lit, pos)
++}
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_arm64.go
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++package regexp
++
++// wordLanes is the number of possible starts per word comparison block.
++const wordLanes = 16
++
++// wordPrefix is the number of leading bytes checked by wordEnds
++// when the literal is at least that long.
++const wordPrefix = 8
++
++// filterLongUTF8 selects the pair scanner for long non-ASCII literals.
++// On arm64, probing a continuation byte with IndexByte is cheaper.
++const filterLongUTF8 = false
++
++// literalSIMD is available on every supported arm64 processor.
++func literalSIMD() bool { return true }
++
++// bitEnds locates the first candidate with matching low bits in the
++// first and last four bytes. Its caller verifies the entire literal.
++//
++//go:noescape
++func bitEnds(s, lit string) int
++
++// wordCandidate uses a low-bit filter only for a two-byte alphabet.
++func wordCandidate(s, lit string, binary bool) int {
++	if binary {
++		return bitEnds(s, lit)
++	}
++	return wordEnds(s, lit)
++}
++
++// indexSparse checks isolated byte pairs in the same pass that finds them.
++// A dense block can have more candidates than the scanner wants to check.
++// Resume the ordinary search at the first unverified start.
++func indexSparse[S string | []byte](s S, lit string, pos int) int {
++	if v, ok := any(s).(string); ok && len(lit) >= 3 && len(lit) <= 32 && len(v)-pos-len(lit)+1 >= 64 {
++		n := sparseWindow(v[pos:], lit)
++		if n < 0 {
++			return -1
++		}
++		pos += n
++	}
++	return indexNative(s, lit, pos)
++}
++
++// sparseWindow checks at least 64 possible starts for a 3 to 32 byte
++// literal. It returns -1 on exhaustion or a position to recheck.
++//
++//go:noescape
++func sparseWindow(s, lit string) int
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_stub.go
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !goexperiment.simdstable || race || msan || asan || (!amd64 && !arm64)
++
++package regexp
++
++// filterLongUTF8 selects the pair scanner for long non-ASCII literals.
++// On arm64, probing a continuation byte with IndexByte is cheaper.
++const filterLongUTF8 = false
++
++// literalSIMD keeps unsupported targets on the portable search.
++func literalSIMD() bool { return false }
++
++// filterLiteral leaves every candidate for the ordinary search.
++func filterLiteral[S string | []byte](s S, lit string) (int, bool) { return 0, false }
++
++// samplePair leaves portable targets on the ordinary search path.
++func samplePair(s, lit string) literalSample { return literalSample{} }
++
++// searchSample is unreachable without native pair scans.
++func searchSample(s, lit string, sample literalSample) int { return indexComplete(s, lit) }
++
++// indexBlocks uses the native search when vector probing is unavailable.
++func indexBlocks[S string | []byte](s S, lit string, pos int) int { return indexNative(s, lit, pos) }
+diff --git a/src/regexp/literal_filter_test.go b/src/regexp/literal_filter_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_filter_test.go
+@@ -0,0 +1,135 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++)
++
++// TestLiteralFilter checks unaligned ends, candidates straddling two
++// windows, and restarting after partial matches. Input bytes include
++// deliberately invalid UTF-8 because the filter compares bytes only.
++func TestLiteralFilter(t *testing.T) {
++	for _, lit := range []string{"ab", "aaa", "aba", "abc.Def", "foo_bar", "abCde", "a\x00a", "a\xffb", "界語", strings.Repeat("a", 31) + "b", strings.Repeat("a", 32), strings.Repeat("a", 33)} {
++		partial := lit[:1] + strings.Repeat("!", len(lit)-2) + lit[len(lit)-1:]
++		for _, lead := range []int{0, 1, 15, 31, 511, 512, 513} {
++			for _, gap := range []int{0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2050} {
++				start := strings.Repeat("!", lead) + lit[:1] + "!" + strings.Repeat("!", gap)
++				for _, before := range []string{start, start + partial + partial, start + strings.Repeat(partial, 6), start + strings.Repeat("!", 256)} {
++					for _, tail := range []string{"", lit, lit + strings.Repeat("!", 256), strings.Repeat("!", 512)} {
++						input := before + tail
++						want := strings.Index(input, lit)
++						buf := []byte("!" + input)
++						raw := buf[1:len(buf):len(buf)]
++						if i, j := indexComplete(input, lit), indexComplete(raw, lit); i != want || j != want || !bytes.Equal(raw, []byte(input)) {
++							t.Fatalf("literal %q length %d lead %d gap %d string %d bytes %d want %d", lit, len(input), lead, gap, i, j, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralRoute exercises only public searches for complete literals
++// beyond the short-needle limit. Coverage of filterLiteral in this test
++// distinguishes vector dispatch from a correct but unintended fallback.
++func TestLiteralRoute(t *testing.T) {
++	for _, name := range []string{"context.Context", "package_that_does_not_exist", "abcdefghijkl", "abcdefghijklmnopqrstuvwxyz012345"} {
++		re := MustCompile(QuoteMeta(name))
++		miss := strings.Repeat(name[:1]+"!", 700)
++		if re.MatchString(miss) || re.Match([]byte(miss)) {
++			t.Fatalf("unexpected match for %q", name)
++		}
++		input := miss + name + miss
++		for _, m := range [][]int{re.FindStringIndex(input), re.FindIndex([]byte(input))} {
++			if len(m) != 2 || m[0] != len(miss) || m[1] != len(miss)+len(name) {
++				t.Fatalf("literal %q got %v", name, m)
++			}
++		}
++	}
++}
++
++// TestLiteralFilterLimits checks that unsupported input lengths and
++// repeated leading bytes stay on their specialized route.
++func TestLiteralFilterLimits(t *testing.T) {
++	for _, tc := range []struct {
++		size int
++		lit  string
++		want bool
++	}{
++		{256, "a", false}, {255, "ab", false}, {256, "ab", true},
++		{256, "context.Context", true}, {256, strings.Repeat("x", 32), true},
++		{256, strings.Repeat("x", 33), false}, {256, strings.Repeat("x", 31) + "y", false},
++		{256, "世界你好", filterLongUTF8},
++	} {
++		if useLiteralFilter(tc.size, tc.lit) != (tc.want && literalSIMD()) {
++			t.Fatalf("size %d literal %q", tc.size, tc.lit)
++		}
++	}
++}
++
++// TestLiteralNearMiss checks adaptive byte selection when only a middle
++// byte distinguishes adjacent candidates and when UTF-8 leads repeat.
++func TestLiteralNearMiss(t *testing.T) {
++	for _, lit := range []string{"aabBa", "hello.World", "甲乙丙丁", "абракадабра", "a\x00a.a", "aaaaaaaaaaaa"} {
++		for j := 1; j < len(lit); j++ {
++			bad := []byte(lit)
++			bad[j] ^= 1
++			for _, tail := range []string{"", lit, lit[1:]} {
++				s := strings.Repeat(string(bad), 320) + tail
++				want := strings.Index(s, lit)
++				if a, b := indexComplete(s, lit), indexComplete([]byte(s), lit); a != want || b != want {
++					t.Fatalf("%q mismatch %d got %d and %d want %d", lit, j, a, b, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralClusters checks the handoff between single-byte and pair
++// searches across short runs separated by mostly empty blocks.
++func TestLiteralClusters(t *testing.T) {
++	const lit = "abcd"
++	for _, gap := range []int{63, 64, 65, 511, 512, 513, 4095, 4096, 4097} {
++		for _, count := range []int{1, 2, 3, 7} {
++			block := strings.Repeat("-", gap) + strings.Repeat("abcz", count)
++			for _, tail := range []string{"abc", "abcd", "zabcdabc"} {
++				s := strings.Repeat(block, 5) + tail
++				want := strings.Index(s, lit)
++				if a, b := indexComplete(s, lit), indexComplete([]byte(s), lit); a != want || b != want {
++					t.Fatalf("gap %d count %d tail %q got %d and %d want %d", gap, count, tail, a, b, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralBlocks checks the earliest start across dense search blocks,
++// including a final short block and a change of probe in the middle of a rune.
++func TestLiteralBlocks(t *testing.T) {
++	for _, lit := range []string{"aa", "aaaa", "abac", "aabaa", "界語", "a\xffa", "a\x00b", strings.Repeat("a", 31) + "b"} {
++		miss := lit[:len(lit)-1] + "!"
++		for _, n := range []int{127, 128, 129, 2048, 16384 + 2048, 32768 + 16384 + 2048} {
++			for _, fill := range []string{miss, lit[:1] + "!", "!"} {
++				s := strings.Repeat(fill, n/len(fill)+32)
++				for _, offset := range []int{-1, 0, 1, 4, 5, 7, 16} {
++					prefix := s[:n+offset]
++					for _, tail := range []string{lit, lit[:len(lit)-1], strings.Repeat("-", 65) + lit + "!", lit[1:] + lit} {
++						text := prefix + tail
++						buf := []byte("!" + text + "!")
++						raw := buf[1 : 1+len(text) : 1+len(text)]
++						want := strings.Index(text, lit)
++						if a, b := indexLiteral(text, lit), indexLiteral(raw, lit); a != want || b != want || string(raw) != text {
++							t.Fatalf("literal %q prefix %d fill %q tail %q got %d and %d want %d", lit, len(prefix), fill, tail, a, b, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_pair_amd64.s b/src/regexp/literal_pair_amd64.s
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_amd64.s
+@@ -0,0 +1,243 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++#include "textflag.h"
++
++TEXT ·pairString(SB),NOSPLIT,$0-40
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ off+16(FP), DX
++	MOVBLZX a+24(FP), AX
++	MOVBLZX b+25(FP), BX
++	LEAQ ret+32(FP), R11
++	JMP pairBody<>(SB)
++
++TEXT ·pairBytes(SB),NOSPLIT,$0-48
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ off+24(FP), DX
++	MOVBLZX a+32(FP), AX
++	MOVBLZX b+33(FP), BX
++	LEAQ ret+40(FP), R11
++	JMP pairBody<>(SB)
++
++// pairBody checks 64 possible starts per iteration. The last iteration
++// may overlap its predecessor so no load crosses the end of the input.
++TEXT pairBody<>(SB),NOSPLIT,$0
++	MOVQ DI, R8
++	SUBQ DX, CX
++	LEAQ -64(DI)(CX*1), R9
++	MOVD AX, X0
++	MOVD BX, X1
++	VPBROADCASTB X0, Y0
++	VPBROADCASTB X1, Y1
++	// Check four vectors for the first byte. Load the second
++	// byte only for a half that contains at least one candidate.
++	LEAQ -64(R9), R10
++	CMPQ DI, R10
++	JA loop
++	PCALIGN $16
++lead:
++	VPCMPEQB (DI), Y0, Y2
++	VPCMPEQB 32(DI), Y0, Y3
++	VPCMPEQB 64(DI), Y0, Y4
++	VPCMPEQB 96(DI), Y0, Y5
++	VPOR Y2, Y3, Y6
++	VPOR Y4, Y5, Y7
++	VPOR Y6, Y7, Y8
++	VPMOVMSKB Y8, AX
++	TESTL AX, AX
++	JNE leadFound
++	ADDQ $128, DI
++	CMPQ DI, R10
++	JBE lead
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	PCALIGN $16
++loop:
++	VPCMPEQB (DI), Y0, Y2
++	VPCMPEQB 32(DI), Y0, Y4
++second:
++	VPCMPEQB (DI)(DX*1), Y1, Y3
++	VPCMPEQB 32(DI)(DX*1), Y1, Y5
++	VPAND Y3, Y2, Y2
++	VPAND Y5, Y4, Y4
++	VPOR Y2, Y4, Y6
++	VPMOVMSKB Y6, AX
++	TESTL AX, AX
++	JNE found
++	CMPQ DI, R9
++	JAE miss
++	ADDQ $64, DI
++	CMPQ DI, R10
++	JBE lead
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	JMP loop
++leadFound:
++	VPMOVMSKB Y6, AX
++	TESTL AX, AX
++	JE upper
++	VMOVDQA Y3, Y4
++	// When both halves have hits, check both bytes together
++	// for the rest of this block.
++	VPMOVMSKB Y7, BX
++	TESTL BX, BX
++	JE lower
++	XORQ R10, R10
++	JMP lower
++upper:
++	ADDQ $64, DI
++	VMOVDQA Y4, Y2
++	VMOVDQA Y5, Y4
++lower:
++	TESTQ DX, DX
++	JNE second
++found:
++	VPMOVMSKB Y2, AX
++	VPMOVMSKB Y4, BX
++	SHLQ $32, BX
++	ORQ BX, AX
++	BSFQ AX, AX
++	SUBQ R8, DI
++	ADDQ DI, AX
++	JMP done
++miss:
++	MOVQ $-1, AX
++done:
++	VZEROUPPER
++	MOVQ AX, (R11)
++	RET
++
++// anchorString checks 64 starts per iteration. Overlap the last block
++// so all loads stay within the input.
++TEXT ·anchorString(SB),NOSPLIT,$0-40
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ off+16(FP), DX
++	MOVBLZX a+24(FP), AX
++	MOVBLZX b+25(FP), BX
++	MOVBLZX c+26(FP), SI
++	MOVQ DI, R8
++	SUBQ DX, CX
++	LEAQ -64(DI)(CX*1), R9
++	MOVD AX, X0
++	MOVD BX, X1
++	MOVD SI, X2
++	VPBROADCASTB X0, Y0
++	VPBROADCASTB X1, Y1
++	VPBROADCASTB X2, Y2
++	VPBROADCASTB d+27(FP), Y10
++	MOVBLZX mid+28(FP), R10
++	PCALIGN $16
++anchors:
++	VPCMPEQB (DI), Y0, Y3
++	VPCMPEQB 32(DI), Y0, Y4
++	VPCMPEQB (DI)(R10*1), Y1, Y5
++	VPCMPEQB 32(DI)(R10*1), Y1, Y6
++	VPCMPEQB (DI)(DX*1), Y2, Y7
++	VPCMPEQB 32(DI)(DX*1), Y2, Y8
++	VPAND Y5, Y3, Y3
++	VPAND Y6, Y4, Y4
++	VPAND Y7, Y3, Y3
++	VPAND Y8, Y4, Y4
++	VPOR Y3, Y4, Y9
++	VPMOVMSKB Y9, AX
++	TESTL AX, AX
++	JNE hit
++advance:
++	CMPQ DI, R9
++	JAE absent
++	ADDQ $64, DI
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	JMP anchors
++hit:
++	// Reject spurious matches before returning to the full comparison.
++	VPCMPEQB -1(DI)(DX*1), Y10, Y5
++	VPCMPEQB 31(DI)(DX*1), Y10, Y6
++	VPAND Y5, Y3, Y3
++	VPAND Y6, Y4, Y4
++	VPMOVMSKB Y3, AX
++	VPMOVMSKB Y4, BX
++	SHLQ $32, BX
++	ORQ BX, AX
++	JE advance
++	BSFQ AX, AX
++	SUBQ R8, DI
++	ADDQ DI, AX
++	VZEROUPPER
++	MOVQ AX, ret+32(FP)
++	RET
++absent:
++	VZEROUPPER
++	MOVQ $-1, ret+32(FP)
++	RET
++
++// wordEnds tests the last four bytes at all four alignments before
++// loading the first four bytes of any matching block.
++TEXT ·wordEnds(SB),NOSPLIT,$0-40
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ lit_base+16(FP), SI
++	MOVQ lit_len+24(FP), DX
++	MOVQ DI, R8
++	SUBQ DX, CX
++	LEAQ -31(DI)(CX*1), R9
++	SUBQ $4, DX
++	VPBROADCASTD (SI)(DX*1), Y0
++	VPBROADCASTD (SI), Y1
++	PCALIGN $16
++words:
++	VPCMPEQD (DI)(DX*1), Y0, Y2
++	VPCMPEQD 1(DI)(DX*1), Y0, Y3
++	VPCMPEQD 2(DI)(DX*1), Y0, Y4
++	VPCMPEQD 3(DI)(DX*1), Y0, Y5
++	VPOR Y2, Y3, Y6
++	VPOR Y4, Y5, Y7
++	VPOR Y6, Y7, Y6
++	VPMOVMSKB Y6, AX
++	TESTL AX, AX
++	JNE refine
++advance:
++	CMPQ DI, R9
++	JAE miss
++	ADDQ $32, DI
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	JMP words
++refine:
++	VPCMPEQD (DI), Y1, Y6
++	VPCMPEQD 1(DI), Y1, Y7
++	VPCMPEQD 2(DI), Y1, Y8
++	VPCMPEQD 3(DI), Y1, Y9
++	VPAND Y6, Y2, Y2
++	VPAND Y7, Y3, Y3
++	VPAND Y8, Y4, Y4
++	VPAND Y9, Y5, Y5
++	// Each comparison sets four bits. Keep one for its alignment.
++	VPMOVMSKB Y2, AX
++	VPMOVMSKB Y3, BX
++	VPMOVMSKB Y4, CX
++	VPMOVMSKB Y5, SI
++	ANDL $0x11111111, AX
++	ANDL $0x22222222, BX
++	ANDL $0x44444444, CX
++	ANDL $0x88888888, SI
++	ORL BX, AX
++	ORL SI, CX
++	ORL CX, AX
++	JE advance
++	BSFL AX, AX
++	SUBQ R8, DI
++	ADDQ DI, AX
++	VZEROUPPER
++	MOVQ AX, ret+32(FP)
++	RET
++miss:
++	VZEROUPPER
++	MOVQ $-1, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_arm64.s
+@@ -0,0 +1,571 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++#include "textflag.h"
++
++TEXT ·pairString(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD off+16(FP), R2
++	MOVBU a+24(FP), R3
++	MOVBU b+25(FP), R4
++	MOVD $ret+32(FP), R11
++	MOVD ZR, R13
++	B pairBody<>(SB)
++
++TEXT ·pairBytes(SB),NOSPLIT,$0-48
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD off+24(FP), R2
++	MOVBU a+32(FP), R3
++	MOVBU b+33(FP), R4
++	MOVD $ret+40(FP), R11
++	MOVD ZR, R13
++	B pairBody<>(SB)
++
++// sparseWindow restricts the pair scan to starts that fit the whole
++// literal. A nonzero R13 requests verification of isolated candidates.
++TEXT ·sparseWindow(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD lit_base+16(FP), R13
++	MOVD lit_len+24(FP), R14
++	SUB R14, R1
++	ADD $2, R1
++	SUB $4, R14
++	MOVD $1, R2
++	MOVBU (R13), R3
++	MOVBU 1(R13), R4
++	MOVD $0x8040201008040201, R6
++	VDUP R6, V24.D2
++	MOVD $ret+32(FP), R11
++	B pairBody<>(SB)
++
++// pairBody advances in overlapping windows. R9 and R10 are the last
++// safe 32-byte and 64-byte starting positions for both vector loads.
++TEXT pairBody<>(SB),NOSPLIT,$0
++	MOVD R0, R8
++	SUB R2, R1, R1
++	SUB $32, R1
++	ADD R0, R1, R9
++	VDUP R3, V0.B16
++	VDUP R4, V1.B16
++	SUB $32, R9, R10
++	CMP R10, R0
++	BHI loop
++	// A block without the first byte can skip the second load.
++	// Keep the first-byte masks for the half with a possible hit.
++	SUB $96, R9, R12
++	CMP R12, R0
++	BHI lead
++	PCALIGN $16
++bulk:
++	FLDPQ (R0), (F2, F3)
++	FLDPQ 32(R0), (F4, F5)
++	FLDPQ 64(R0), (F16, F17)
++	FLDPQ 96(R0), (F18, F19)
++	VCMEQ V0.B16, V2.B16, V2.B16
++	VCMEQ V0.B16, V3.B16, V3.B16
++	VCMEQ V0.B16, V4.B16, V4.B16
++	VCMEQ V0.B16, V5.B16, V5.B16
++	VCMEQ V0.B16, V16.B16, V16.B16
++	VCMEQ V0.B16, V17.B16, V17.B16
++	VCMEQ V0.B16, V18.B16, V18.B16
++	VCMEQ V0.B16, V19.B16, V19.B16
++	VORR V2.B16, V3.B16, V6.B16
++	VORR V4.B16, V5.B16, V7.B16
++	VORR V16.B16, V17.B16, V20.B16
++	VORR V18.B16, V19.B16, V21.B16
++	VORR V6.B16, V7.B16, V8.B16
++	VORR V20.B16, V21.B16, V22.B16
++	VORR V8.B16, V22.B16, V23.B16
++	VSHRN $4, V23.H8, V23.B8
++	VMOV V23.D[0], R6
++	CBNZ R6, bulkFound
++	ADD $128, R0
++	BIC $15, R0, R0
++	CMP R12, R0
++	BLS bulk
++	CMP R10, R0
++	CSEL HI, R10, R0, R0
++	PCALIGN $16
++lead:
++	FLDPQ (R0), (F2, F3)
++	FLDPQ 32(R0), (F4, F5)
++	VCMEQ V0.B16, V2.B16, V2.B16
++	VCMEQ V0.B16, V3.B16, V3.B16
++	VCMEQ V0.B16, V4.B16, V4.B16
++	VCMEQ V0.B16, V5.B16, V5.B16
++	CBZ R2, reduce
++second:
++	// Keep only positions where the second byte matches too.
++	ADD R2, R0, R3
++	FLDPQ (R3), (F16, F17)
++	FLDPQ 32(R3), (F18, F19)
++	VCMEQ V1.B16, V16.B16, V16.B16
++	VCMEQ V1.B16, V17.B16, V17.B16
++	VCMEQ V1.B16, V18.B16, V18.B16
++	VCMEQ V1.B16, V19.B16, V19.B16
++	VAND V2.B16, V16.B16, V2.B16
++	VAND V3.B16, V17.B16, V3.B16
++	VAND V4.B16, V18.B16, V4.B16
++	VAND V5.B16, V19.B16, V5.B16
++reduce:
++	CBNZ R13, verify
++	VORR V2.B16, V3.B16, V6.B16
++	VORR V4.B16, V5.B16, V7.B16
++	VORR V6.B16, V7.B16, V8.B16
++	VSHRN $4, V8.H8, V8.B8
++	VMOV V8.D[0], R6
++	CBNZ R6, leadFound
++advance:
++	// Overlap up to 15 tested bytes to align all subsequent loads.
++	ADD $64, R0
++	BIC $15, R0, R0
++	CMP R12, R0
++	BLS bulk
++	CMP R10, R0
++	BLS lead
++	CMP R9, R0
++	CSEL HI, R9, R0, R0
++	PCALIGN $16
++loop:
++	ADD R2, R0, R3
++	VLD1 (R0), [V2.B16, V3.B16]
++	VLD1 (R3), [V4.B16, V5.B16]
++	VCMEQ V0.B16, V2.B16, V2.B16
++	VCMEQ V0.B16, V3.B16, V3.B16
++	VCMEQ V1.B16, V4.B16, V4.B16
++	VCMEQ V1.B16, V5.B16, V5.B16
++	VAND V2.B16, V4.B16, V2.B16
++	VAND V3.B16, V5.B16, V3.B16
++	VORR V2.B16, V3.B16, V6.B16
++	VSHRN $4, V6.H8, V6.B8
++	VMOV V6.D[0], R6
++	CBNZ R6, found
++	CMP R9, R0
++	BHS miss
++	ADD $32, R0
++	CMP R9, R0
++	CSEL HI, R9, R0, R0
++	B loop
++bulkFound:
++	// Each half already has the comparison masks used by leadFound.
++	VSHRN $4, V8.H8, V8.B8
++	VMOV V8.D[0], R6
++	CBZ R6, upper
++	CBNZ R13, lower
++	// Hits in both halves suggest a frequent first byte. Stay
++	// in the pair loop for the rest of this block.
++	VSHRN $4, V22.H8, V22.B8
++	VMOV V22.D[0], R7
++	CMP $0, R7
++	CSEL NE, ZR, R12, R12
++	B lower
++upper:
++	ADD $64, R0
++	VMOV V16.B16, V2.B16
++	VMOV V17.B16, V3.B16
++	VMOV V19.B16, V5.B16
++	VMOV V18.B16, V4.B16
++	VMOV V20.B16, V6.B16
++	VMOV V21.B16, V7.B16
++lower:
++	CBNZ R2, second
++leadFound:
++	VSHRN $4, V6.H8, V6.B8
++	VMOV V6.D[0], R6
++	CBNZ R6, found
++	ADD $32, R0
++	VMOV V4.B16, V2.B16
++	VSHRN $4, V7.H8, V7.B8
++	VMOV V7.D[0], R6
++found:
++	// Each matching byte contributes four bits after narrowing.
++	VSHRN $4, V2.H8, V2.B8
++	VMOV V2.D[0], R5
++	CBNZ R5, first
++	ADD $16, R0
++	MOVD R6, R5
++first:
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, (R11)
++	RET
++miss:
++	MOVD $-1, R0
++	MOVD R0, (R11)
++	RET
++
++verify:
++	// Each group of eight candidate bytes contributes one byte of
++	// the mask, with the lowest bit at the earliest position.
++	VAND V24.B16, V2.B16, V2.B16
++	VAND V24.B16, V3.B16, V3.B16
++	VAND V24.B16, V4.B16, V4.B16
++	VAND V24.B16, V5.B16, V5.B16
++	VADDP V3.B16, V2.B16, V2.B16
++	VADDP V5.B16, V4.B16, V4.B16
++	VADDP V4.B16, V2.B16, V2.B16
++	VADDP V2.B16, V2.B16, V2.B16
++	VMOV V2.D[0], R6
++	CBZ R6, advance
++	// Leave the ninth pair for the native search. R14 is the
++	// literal length minus four, negative only for a three-byte
++	// literal. In that case only the third byte remains to check.
++	MOVD $8, R15
++	TBNZ $63, R14, three
++	CMP $4, R14
++	BHI longer
++	MOVWU (R13), R4
++	MOVWU (R13)(R14), R5
++candidate:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	MOVWU (R7), R1
++	MOVWU (R7)(R14), R3
++	EOR R4, R1
++	EOR R5, R3
++	ORR R1, R3
++	CBZ R3, resume
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE candidate
++	B advance
++three:
++	MOVBU 2(R13), R4
++third:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	MOVBU 2(R7), R1
++	CMP R1, R4
++	BEQ resume
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE third
++	B advance
++longer:
++	// Two overlapping loads cover the literal. Both stay inside
++	// the candidate because the scan excludes incomplete starts.
++	CMP $12, R14
++	BHI longest
++	SUB $4, R14, R1
++	MOVD (R13), R4
++	MOVD (R13)(R1), R5
++double:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	MOVD (R7), R3
++	CMP R3, R4
++	BNE skipDouble
++	MOVD (R7)(R1), R3
++	CMP R3, R5
++	BEQ resume
++skipDouble:
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE double
++	B advance
++longest:
++	SUB $12, R14, R1
++	FMOVQ (R13), F25
++	ADD R1, R13, R3
++	FMOVQ (R3), F26
++quad:
++	RBIT R6, R7
++	CLZ R7, R7
++	ADD R7, R0, R7
++	CBZ R15, resume
++	FMOVQ (R7), F27
++	ADD R1, R7, R3
++	FMOVQ (R3), F28
++	VEOR V25.B16, V27.B16, V27.B16
++	VEOR V26.B16, V28.B16, V28.B16
++	VORR V27.B16, V28.B16, V27.B16
++	VMOV V27.D[0], R4
++	VMOV V27.D[1], R5
++	ORR R4, R5
++	CBZ R5, resume
++	SUB $1, R15
++	SUB $1, R6, R3
++	ANDS R3, R6, R6
++	BNE quad
++	B advance
++resume:
++	SUB R8, R7, R0
++	MOVD R0, (R11)
++	RET
++
++// anchorString checks 64 starts per iteration. Compare both ends of each
++// literal before returning a candidate for a full comparison.
++TEXT ·anchorString(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD off+16(FP), R2
++	MOVBU a+24(FP), R3
++	MOVBU b+25(FP), R4
++	MOVBU c+26(FP), R5
++	MOVBU d+27(FP), R6
++	MOVBU mid+28(FP), R10
++	MOVD R0, R8
++	SUB R2, R1
++	SUB $64, R1
++	ADD R0, R1, R9
++	VDUP R3, V0.B16
++	VDUP R4, V1.B16
++	VDUP R5, V2.B16
++	VDUP R6, V3.B16
++	PCALIGN $16
++anchors:
++	ADD R10, R0, R3
++	ADD R2, R0, R4
++	FLDPQ (R0), (F4, F5)
++	FLDPQ 32(R0), (F6, F7)
++	FLDPQ (R3), (F8, F9)
++	FLDPQ 32(R3), (F10, F11)
++	FLDPQ (R4), (F12, F13)
++	FLDPQ 32(R4), (F14, F15)
++	VCMEQ V0.B16, V4.B16, V4.B16
++	VCMEQ V0.B16, V5.B16, V5.B16
++	VCMEQ V0.B16, V6.B16, V6.B16
++	VCMEQ V0.B16, V7.B16, V7.B16
++	VCMEQ V1.B16, V8.B16, V8.B16
++	VCMEQ V1.B16, V9.B16, V9.B16
++	VCMEQ V1.B16, V10.B16, V10.B16
++	VCMEQ V1.B16, V11.B16, V11.B16
++	VCMEQ V2.B16, V12.B16, V12.B16
++	VCMEQ V2.B16, V13.B16, V13.B16
++	VCMEQ V2.B16, V14.B16, V14.B16
++	VCMEQ V2.B16, V15.B16, V15.B16
++	VAND V4.B16, V8.B16, V4.B16
++	VAND V5.B16, V9.B16, V5.B16
++	VAND V6.B16, V10.B16, V6.B16
++	VAND V7.B16, V11.B16, V7.B16
++	VAND V4.B16, V12.B16, V4.B16
++	VAND V5.B16, V13.B16, V5.B16
++	VAND V6.B16, V14.B16, V6.B16
++	VAND V7.B16, V15.B16, V7.B16
++	VORR V4.B16, V5.B16, V16.B16
++	VORR V6.B16, V7.B16, V17.B16
++	VORR V16.B16, V17.B16, V18.B16
++	VSHRN $4, V18.H8, V18.B8
++	VMOV V18.D[0], R6
++	CBNZ R6, hit
++advance:
++	ADD $64, R0
++	CMP R9, R0
++	BLS anchors
++	// Recheck the final 64 starts without loading past the last byte.
++	SUB $64, R0
++	CMP R9, R0
++	BHS absent
++	MOVD R9, R0
++	B anchors
++hit:
++	// Check the penultimate byte only in blocks with a possible match.
++	SUB $1, R4, R4
++	FLDPQ (R4), (F8, F9)
++	FLDPQ 32(R4), (F10, F11)
++	VCMEQ V3.B16, V8.B16, V8.B16
++	VCMEQ V3.B16, V9.B16, V9.B16
++	VCMEQ V3.B16, V10.B16, V10.B16
++	VCMEQ V3.B16, V11.B16, V11.B16
++	VAND V4.B16, V8.B16, V4.B16
++	VAND V5.B16, V9.B16, V5.B16
++	VAND V6.B16, V10.B16, V6.B16
++	VAND V7.B16, V11.B16, V7.B16
++	VORR V4.B16, V5.B16, V16.B16
++	VORR V6.B16, V7.B16, V17.B16
++	VSHRN $4, V16.H8, V16.B8
++	VMOV V16.D[0], R6
++	CBNZ R6, half
++	VSHRN $4, V17.H8, V17.B8
++	VMOV V17.D[0], R6
++	CBZ R6, advance
++	ADD $32, R0
++	VMOV V6.B16, V4.B16
++half:
++	VSHRN $4, V4.H8, V4.B8
++	VMOV V4.D[0], R5
++	CBNZ R5, lane
++	ADD $16, R0
++	MOVD R6, R5
++lane:
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, ret+32(FP)
++	RET
++absent:
++	MOVD $-1, R0
++	MOVD R0, ret+32(FP)
++	RET
++
++// Test the last four bytes at each possible alignment. Only load the
++// first four bytes for blocks with at least one possible match.
++TEXT ·wordEnds(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD lit_base+16(FP), R2
++	MOVD lit_len+24(FP), R3
++	MOVD R0, R8
++	SUB R3, R1
++	SUB $15, R1
++	ADD R0, R1, R9
++	SUB $4, R3
++	MOVWU (R2)(R3), R4
++	MOVWU (R2), R5
++	VDUP R4, V0.S4
++	VDUP R5, V1.S4
++	MOVD $0xff00, R4
++	MOVD $0xffff0000, R5
++	VDUP R4, V2.H8
++	VDUP R5, V3.S4
++	PCALIGN $16
++words:
++	ADD R3, R0, R6
++	FMOVQ 0(R6), F4
++	FMOVQ 1(R6), F5
++	FMOVQ 2(R6), F6
++	FMOVQ 3(R6), F7
++	VCMEQ V0.S4, V4.S4, V4.S4
++	VCMEQ V0.S4, V5.S4, V5.S4
++	VCMEQ V0.S4, V6.S4, V6.S4
++	VCMEQ V0.S4, V7.S4, V7.S4
++	VORR V4.B16, V5.B16, V8.B16
++	VORR V6.B16, V7.B16, V9.B16
++	VORR V8.B16, V9.B16, V8.B16
++	VSHRN $4, V8.H8, V8.B8
++	VMOV V8.D[0], R5
++	CBNZ R5, refine
++advance:
++	ADD $16, R0
++	CMP R9, R0
++	BLS words
++	// Cover a partial final block once, overlapping the preceding block.
++	SUB $16, R0
++	CMP R9, R0
++	BEQ miss
++	MOVD R9, R0
++	B words
++refine:
++	FMOVQ 0(R0), F8
++	FMOVQ 1(R0), F9
++	FMOVQ 2(R0), F10
++	FMOVQ 3(R0), F11
++	VCMEQ V1.S4, V8.S4, V8.S4
++	VCMEQ V1.S4, V9.S4, V9.S4
++	VCMEQ V1.S4, V10.S4, V10.S4
++	VCMEQ V1.S4, V11.S4, V11.S4
++	VAND V4.B16, V8.B16, V4.B16
++	VAND V5.B16, V9.B16, V5.B16
++	VAND V6.B16, V10.B16, V6.B16
++	VAND V7.B16, V11.B16, V7.B16
++	// Interleave four masks into one byte per starting position.
++	VBIT V2.B16, V5.B16, V4.B16
++	VBIT V2.B16, V7.B16, V6.B16
++	VBIT V3.B16, V6.B16, V4.B16
++	VSHRN $4, V4.H8, V4.B8
++	VMOV V4.D[0], R5
++	CBZ R5, advance
++	// For literals longer than eight bytes the end comparisons
++	// leave a gap. Check the next word before returning a candidate.
++candidate:
++	RBIT R5, R6
++	CLZ R6, R6
++	ADD R6>>2, R0, R7
++	CMP $4, R3
++	BLS matched
++	MOVWU 4(R2), R10
++	MOVWU 4(R7), R12
++	CMPW R10, R12
++	BEQ matched
++	// Clear only this lane. Later starts in the mask are still live.
++	MOVD $15, R10
++	LSL R6, R10, R10
++	BIC R10, R5, R5
++	CBNZ R5, candidate
++	B advance
++matched:
++	SUB R8, R7, R0
++	MOVD R0, ret+32(FP)
++	RET
++miss:
++	MOVD $-1, R0
++	MOVD R0, ret+32(FP)
++	RET
++
++TEXT ·bitEnds(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD lit_base+16(FP), R2
++	MOVD lit_len+24(FP), R3
++	MOVD R0, R8
++	SUB R3, R1
++	SUB $15, R1
++	ADD R0, R1, R9
++	SUB $4, R3
++	MOVWU (R2)(R3), R4
++	MOVWU (R2), R5
++	ORR R4<<32, R5, R4
++	// Gather the low bits into one byte in increasing address order.
++	AND $0x0101010101010101, R4
++	MOVD $0x0102040810204080, R5
++	MUL R5, R4
++	LSR $56, R4
++	VDUP R4, V0.B16
++	PCALIGN $16
++packed:
++	ADD R3, R0, R6
++	FMOVQ 0(R0), F1
++	FMOVQ 1(R0), F2
++	FMOVQ 2(R0), F3
++	FMOVQ 3(R0), F4
++	FMOVQ 0(R6), F5
++	FMOVQ 1(R6), F6
++	FMOVQ 2(R6), F7
++	FMOVQ 3(R6), F8
++	// Each lane packs the same eight low bits as the literal.
++	VSLI $1, V2.B16, V1.B16
++	VSLI $1, V4.B16, V3.B16
++	VSLI $1, V6.B16, V5.B16
++	VSLI $1, V8.B16, V7.B16
++	VSLI $2, V3.B16, V1.B16
++	VSLI $2, V7.B16, V5.B16
++	VSLI $4, V5.B16, V1.B16
++	VCMEQ V0.B16, V1.B16, V1.B16
++	VSHRN $4, V1.H8, V1.B8
++	VMOV V1.D[0], R5
++	CBNZ R5, hit
++	CMP R9, R0
++	BEQ miss
++	ADD $16, R0
++	CMP R9, R0
++	CSEL LS, R0, R9, R0
++	B packed
++hit:
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, ret+32(FP)
++	RET
++miss:
++	MOVD $-1, R0
++	MOVD R0, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_test.go
+@@ -0,0 +1,881 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan && (amd64 || arm64)
++
++package regexp
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++)
++
++// TestLiteralPair checks each lane, both wrapper layouts, and the overlapped
++// tail against a scalar search, including repeated and non-ASCII bytes.
++func TestLiteralPair(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, chars := range [][2]byte{{0, 255}, {255, 255}, {'a', 'b'}} {
++		a, b := chars[0], chars[1]
++		for off := 1; off <= 31; off++ {
++			for _, size := range []int{64, 65, 95, 96, 97, 127, 128, 129, 1023, 1024} {
++				buf := bytes.Repeat([]byte{'!'}, size+off+31)
++				for i := -1; i < size; i++ {
++					at := (i + 1) & 31
++					raw := buf[at : at+size+off]
++					if i >= 0 {
++						raw[i], raw[i+off] = a, b
++					}
++					if j, k := pairString(string(raw), off, a, b), pairBytes(raw, off, a, b); j != i || k != i {
++						t.Fatalf("size %d off %d want %d, string %d bytes %d", size, off, i, j, k)
++					}
++					if i >= 0 {
++						raw[i], raw[i+off] = '!', '!'
++					}
++				}
++			}
++		}
++	}
++	for n := 64; n < 1088; n++ {
++		raw := make([]byte, n+31)
++		for i := range raw {
++			raw[i] = byte((i*i + i/7 + n) % 13)
++		}
++		for off := 1; off <= 31; off++ {
++			a, b := byte(n%13), byte(off%13)
++			want := -1
++			for i := 0; i < n; i++ {
++				if raw[i] == a && raw[i+off] == b {
++					want = i
++					break
++				}
++			}
++			if j, k := pairString(string(raw[:n+off]), off, a, b), pairBytes(raw[:n+off], off, a, b); j != want || k != want {
++				t.Fatalf("size %d off %d want first %d, string %d bytes %d", n, off, want, j, k)
++			}
++		}
++	}
++}
++
++// TestLiteralLead checks every possible first match, including the final
++// partial group and unaligned input subslices.
++func TestLiteralLead(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, n := range []int{64, 65, 96, 127, 128, 129, 191, 192, 255, 256, 511, 512, 513, 1024, 1027} {
++		buf := make([]byte, n+63)
++		for i := -1; i < n; i++ {
++			at := (i + 1) & 63
++			b := buf[at : at+n : at+n]
++			if i >= 0 {
++				b[i] = 0xff
++			}
++			if j, k := pairString(string(b), 0, 255, 255), pairBytes(b, 0, 255, 255); j != i || k != i {
++				t.Fatalf("size %d want %d, string %d bytes %d", n, i, j, k)
++			}
++			if i >= 0 {
++				b[i] = 0
++			}
++		}
++	}
++}
++
++// TestLiteralLeadOrder checks that simultaneous hits in both halves of
++// the bulk scan select the first byte, including on an unaligned input.
++func TestLiteralLeadOrder(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("native instructions unavailable")
++	}
++	for _, n := range []int{128, 129, 191, 255, 256, 257, 511, 512, 1024, 4097} {
++		buf := make([]byte, n+63)
++		for i := 0; i < n; i++ {
++			offset := i & 63
++			raw := buf[offset : offset+n : offset+n]
++			raw[i], raw[min(i+32, n-1)], raw[min(i+64, n-1)], raw[n-1] = 1, 1, 1, 1
++			a, b := pairBytes(raw, 0, 1, 1), pairString(string(raw), 0, 1, 1)
++			if a != i || b != i {
++				t.Fatalf("size %d want %d got %d and %d", n, i, a, b)
++			}
++			raw[i], raw[min(i+32, n-1)], raw[min(i+64, n-1)], raw[n-1] = 0, 0, 0, 0
++		}
++	}
++}
++
++// TestLiteralSparseProbe checks that changing the candidate byte cannot
++// skip an overlapping start or read past the final possible match.
++func TestLiteralSparseProbe(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("native instructions unavailable")
++	}
++	for _, lit := range []string{"abac", "abcz", "abca", "abab", "abcdx", "abXcd"} {
++		for _, gap := range []int{0, 1, len(lit) - 1, len(lit), len(lit) + 1, 64, 511, 512, 1024} {
++			for _, tail := range []string{"", lit, "aa" + lit, strings.Repeat("a", 295) + lit, strings.Repeat(lit[2:], 230) + lit} {
++				text := strings.Repeat("-", 530) + lit[:2] + strings.Repeat("!", len(lit)-2+gap) + lit[2:] + tail
++				want := strings.Index(text, lit)
++				a, b := indexComplete(text, lit), indexComplete([]byte(text), lit)
++				if a != want || b != want {
++					t.Fatalf("%q gap=%d tail=%d: got %d and %d, want %d", lit, gap, len(tail), a, b, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralSpacing varies both byte frequencies independently. In particular
++// the byte that rejects the first near miss can become very common later.
++func TestLiteralSpacing(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, lit := range []string{"ab", "abac", "aaac", "aaaa", "abXYc", "ab界", "界語", "\x00a\xffb", "abcdefghijklmnopqrstuvwxyzaaabbb"} {
++		for _, gap := range []int{1, 31, 32, 63, 64, 65, 127, 128, 255, 256, 510, 511, 512, 513, 600, 767, 768, 769, 1023, 1024, 1025, 4095, 4096} {
++			for _, fill := range []byte{'-', lit[0], lit[1], lit[len(lit)-1]} {
++				run := strings.Repeat(string([]byte{fill}), gap)
++				start := strings.Repeat("-", 513) + lit[:len(lit)-1] + "!" + run
++				for _, s := range []string{start, start + lit, start + start + lit, strings.Repeat(lit[:1]+run, 8) + lit, "a-" + strings.Repeat("-", 8192) + lit} {
++					want := strings.Index(s, lit)
++					if got, raw := indexComplete(s, lit), indexComplete([]byte(s), lit); got != want || raw != want {
++						t.Fatalf("literal %q spacing %d fill %02x length %d got %d, %d, want %d", lit, gap, fill, len(s), got, raw, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralPairRestart forces the first half, second half and both halves
++// to contain rejected starts before a valid pair at the end of the input.
++func TestLiteralPairRestart(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, n := range []int{128, 129, 191, 192, 255, 256, 257, 384, 1025, 4095, 4096} {
++		for off := 1; off <= 31; off++ {
++			buf := make([]byte, n+off+31)
++			for shift := 0; shift < 32; shift++ {
++				b := buf[shift : shift+n+off]
++				clear(b)
++				for _, i := range []int{0, 31, 63, 64, 126, 127, 128, 190, 191, 192, 255, 383, 1023} {
++					if i < n {
++						b[i] = 'a'
++					}
++				}
++				b[n-1], b[n-1+off] = 'a', 'b'
++				if raw, text := pairBytes(b, off, 'a', 'b'), pairString(string(b), off, 'a', 'b'); raw != n-1 || text != n-1 {
++					t.Fatalf("starts %d shift %d offset %d got bytes %d string %d", n, shift, off, raw, text)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralSample checks partial vector tails, unrelated padding and a
++// replacement expression installed between successive iterator results.
++func TestLiteralSample(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	prefix := strings.Repeat("abcdefghijklmno/", 2048)
++	lit := "aFoo"
++	sample := samplePair(prefix, lit)
++	if sample.hi == 0 {
++		t.Fatal("missing filter for varied input")
++	}
++	for _, input := range []string{strings.Repeat("x", 32768), prefix} {
++		for _, pattern := range []string{"zzzz", "xy"} {
++			if samplePair(input, pattern).hi != 0 {
++				t.Fatal(pattern)
++			}
++		}
++	}
++	for n := 0; n < 192; n++ {
++		for _, body := range []string{"", "xFoo", strings.Repeat("xFoo", 32)} {
++			for _, suffix := range []string{"", lit} {
++				s := body + strings.Repeat("_", n) + suffix
++				if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
++					t.Fatalf("len %d, got %d, want %d", len(s), got, want)
++				}
++			}
++		}
++	}
++	re := MustCompile(lit)
++	count := 0
++	for m := range re.AllStringIndex(prefix + lit + "x" + prefix + lit) {
++		count++
++		switch count {
++		case 1:
++			if m[0] != len(prefix) {
++				t.Fatal(m)
++			}
++			*re = *MustCompile("x")
++		case 2:
++			if m[0] != len(prefix)+len(lit) || m[1] != m[0]+1 {
++				t.Fatal(m)
++			}
++		default:
++			t.Fatal(m)
++		}
++	}
++	if count != 2 {
++		t.Fatal(count)
++	}
++}
++
++// TestLiteralSampleOffsets compares offset selection against a full search
++// even when a later block has an entirely different distribution.
++func TestLiteralSampleOffsets(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, s := range []string{strings.Repeat("ab", 1024), strings.Repeat("aaaaaaaa0123456789", 128), strings.Repeat("----------", 256)} {
++		if samplePair(s, "abc").hi != 0 {
++			t.Fatal("unexpected filter for skewed or sparse input")
++		}
++	}
++	prefix := strings.Repeat("0123456789abcdef", 128)
++	for _, lit := range []string{"ab", "aZf", "fghijklm", "a12界", "abcdef0123456789abcdef0123456789"} {
++		sample := samplePair(prefix, lit)
++		lo, hi := sample.lo, sample.hi
++		if lo < 0 || lo >= hi || hi >= len(lit) {
++			t.Fatalf("invalid offsets for %q (%d, %d)", lit, lo, hi)
++		}
++		for pad := 0; pad <= 128; pad++ {
++			for _, tail := range []string{"", lit} {
++				s := prefix + strings.Repeat("a", pad) + tail
++				if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
++					t.Fatalf("pattern %q padding %d got %d, want %d", lit, pad, got, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralTriple checks each possible first match in the overlapping
++// tail. A later candidate in the same vector cannot win.
++func TestLiteralTriple(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for off := 2; off <= 31; off++ {
++		for n := 64; n <= 195; n++ {
++			s := bytes.Repeat([]byte{'a'}, n+off)
++			if anchorString(string(s), off, 'a', 'a', 'b', 'a', 1) != -1 {
++				t.Fatal("unexpected match")
++			}
++			for pos := n - 1; pos >= 0; pos-- {
++				s[pos+off] = 'b'
++				if got := anchorString(string(s), off, 'a', 'a', 'b', 'a', 1); got != pos {
++					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralFourthByte checks that a false candidate in either half
++// of the block cannot hide a later match, including in the last block.
++func TestLiteralFourthByte(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for off := 3; off <= 31; off++ {
++		for n := 64; n <= 194; n++ {
++			s := bytes.Repeat([]byte{'a'}, n+off)
++			if got := anchorString(string(s), off, 'a', 'a', 'a', 'b', 1); got != -1 {
++				t.Fatalf("off %d n %d got %d with no match", off, n, got)
++			}
++			for pos := 0; pos < n; pos++ {
++				s[pos+off-1] = 'b'
++				if got := anchorString(string(s), off, 'a', 'a', 'a', 'b', 1); got != pos {
++					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
++				}
++				s[pos+off-1] = 'a'
++			}
++		}
++	}
++}
++
++// TestLiteralSampleText checks that the chosen bytes can skip an
++// unpromising block without losing a match that starts at its edge.
++func TestLiteralSampleText(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	prefix := strings.Repeat("Шаг дорогой Шум воды Шаг ", 128)
++	for _, lit := range []string{"Шерлок Холмс", "Шаги", "Шагомер", "Шумок", "ШШШШШ", "Шаг" + string([]byte{0xff})} {
++		sample := samplePair(prefix, lit)
++		lo, hi := sample.lo, sample.hi
++		if hi <= lo || hi >= len(lit) {
++			t.Fatalf("bad pair (%d, %d) for %q", lo, hi, lit)
++		}
++		for _, pos := range []int{8191, 8192, 8193, 16383, 16384, 16385} {
++			s := prefix + strings.Repeat("-", pos-len(prefix)) + lit + lit
++			if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
++				t.Fatalf("at %d with %q got %d, want %d", pos, lit, got, want)
++			}
++		}
++	}
++	for _, lit := range []string{"", "a", strings.Repeat("Ш", 17), "aabcdefghi123"} {
++		if samplePair(prefix, lit).hi != 0 {
++			t.Fatalf("unexpected filter for %q", lit)
++		}
++	}
++}
++
++// TestLiteralSmallAlphabet checks that a change in alphabet after the
++// initial sample cannot hide the first full literal.
++func TestLiteralSmallAlphabet(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	s := strings.Repeat("10110010", 256)
++	for _, lit := range []string{"10", "101", "1001", "10110", "1011001", "10110011", "1011001110110011", "10110011101100111011001110110011"} {
++		sample := samplePair(s, lit)
++		if !sample.native || sample.hi == 0 {
++			t.Fatalf("missing dense mode for %q", lit)
++		}
++		for _, tail := range []string{"", "0", lit, lit[1:], s + "x" + lit, "ÿ" + lit + lit, strings.Repeat("x", 4095) + lit, strings.Repeat("x", 8192) + lit, strings.Repeat("x", 16384)} {
++			if got, want := searchSample(tail, lit, sample), strings.Index(tail, lit); got != want {
++				t.Fatalf("%q on %d bytes got %d want %d", lit, len(tail), got, want)
++			}
++		}
++	}
++	for _, lit := range []string{"102", "101102101"} {
++		if samplePair(s, lit).hi != 0 {
++			t.Fatalf("unexpected dense mode for %q", lit)
++		}
++	}
++}
++
++// TestLiteralInnerByte checks every usable offset, including blocks
++// with several false matches before the first complete candidate.
++func TestLiteralInnerByte(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	text := strings.Repeat("00000000123456789", 256)
++	sample := samplePair(text, "6030005")
++	if sample.mid != 2 {
++		t.Fatalf("got inner position %d, want 2", sample.mid)
++	}
++	for off := 4; off < 32; off++ {
++		for mid := 1; mid < off-1; mid++ {
++			b := bytes.Repeat([]byte{'a'}, 135+off)
++			for pos := 0; pos < 135; pos++ {
++				b[pos+mid] = 'b'
++				if got := anchorString(string(b), off, 'a', 'b', 'a', 'a', byte(mid)); got != pos {
++					t.Fatalf("off %d mid %d got %d want %d", off, mid, got, pos)
++				}
++				b[pos+mid] = 'a'
++			}
++		}
++	}
++}
++
++// TestLiteralHeader checks that a two-byte header cannot force the native
++// search when the body has different bytes with the same low six bits.
++func TestLiteralHeader(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	const lit = "01101000"
++	header := strings.Repeat("01", 128)
++	re := MustCompile(lit)
++	for _, body := range []string{"x", "pq", "0", "01", "0123456789"} {
++		text := header + strings.Repeat(body, 32768) + lit
++		if got := samplePair(text, lit).native; got != (body == "01") {
++			t.Fatalf("native search on repeated %q = %t", body, got)
++		}
++		at := 0
++		for m := range re.AllStringIndex(text) {
++			if m[0] != at+strings.Index(text[at:], lit) || m[1] != m[0]+len(lit) {
++				t.Fatalf("body %q returned %v", body, m)
++			}
++			at = m[1]
++		}
++		if strings.Contains(text[at:], lit) {
++			t.Fatalf("missed literal on repeated %q", body)
++		}
++	}
++}
++
++// TestLiteralWordEnds checks lane order and the overlapping final block.
++// A prefix and suffix can agree even when the complete literal differs.
++func TestLiteralWordEnds(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for size := 8; size <= 32; size++ {
++		lit := "abcd" + strings.Repeat("z", size-8) + "0123"
++		for starts := wordLanes; starts <= 80; starts++ {
++			b := make([]byte, starts+size-1)
++			for pos := 0; pos < starts; pos++ {
++				clear(b)
++				copy(b[pos:], lit)
++				if i := wordEnds(string(b), lit); i != pos {
++					t.Fatalf("size %d, starts %d, want %d, got %d", size, starts, pos, i)
++				}
++			}
++			for i := 0; i < size; i++ {
++				b[starts-1+i] ^= 1
++				want := starts - 1
++				if i < wordPrefix || i >= size-4 {
++					want = -1
++				}
++				if got := wordEnds(string(b), lit); got != want {
++					t.Fatalf("size %d, byte %d, want %d, got %d", size, i, want, got)
++				}
++				b[starts-1+i] ^= 1
++			}
++		}
++		for _, text := range []string{lit, strings.Repeat(lit, 64), strings.Repeat("abcd0123", 128) + lit, strings.Repeat("abcd"+strings.Repeat("x", size-8)+"0123", 128) + lit, strings.Repeat("x", 50) + lit + lit} {
++			if got, want := denseIndex(text, lit, false), strings.Index(text, lit); got != want {
++				t.Fatalf("size %d, input %d, got %d, want %d", size, len(text), got, want)
++			}
++		}
++	}
++}
++
++// TestLiteralAlignment checks that a filter chosen for one alphabet can
++// still search a later region with frequent false positives or matches.
++func TestLiteralAlignment(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, tc := range []struct {
++		unit, lit string
++		hi        int
++		middle    byte
++	}{
++		{"01_", "00", 1, 0},
++		{"01_", "0010", 3, 1},
++		{"01_ABCD", "0010", 3, 1},
++		{"0011010100111", "0010", 3, 1},
++		{"0011010100111", "0010110", 6, 3},
++	} {
++		text := strings.Repeat(tc.unit, 8192)
++		sample := samplePair(text, tc.lit)
++		if sample.native || sample.hi != tc.hi || sample.mid != tc.middle {
++			t.Fatalf("filter for %q on repeated %q = %+v", tc.lit, tc.unit, sample)
++		}
++		for _, prefix := range []string{"", "0", "01", strings.Repeat("0!", 1024), strings.Repeat("00?", 4000), strings.Repeat("0010111", 1024), strings.Repeat("0011101", 2048)} {
++			for _, n := range []int{0, 1, 62, 63, 64, 65, 8190, 8191, 8192, 8193} {
++				s := prefix + strings.Repeat("?", n)
++				for _, tail := range []string{"", tc.lit, tc.lit[1:] + tc.lit} {
++					input := s + tail
++					if got, want := searchSample(input, tc.lit, sample), strings.Index(input, tc.lit); got != want {
++						t.Fatalf("search for %q after %d bytes = %d, want %d", tc.lit, len(s), got, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralPairChange makes the first and last bytes occur together
++// at a false start just after a different pair has failed. A subsequent
++// match may straddle a block or end at the final byte.
++func TestLiteralPairChange(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, tc := range []struct{ lit, block string }{
++		{"afab", "afaxbbbb"},
++		{"abaac", "abaabaccc"},
++		{"abac", "abaxc"},
++		{"a\x00a\xff", "a\x00ax\xff\xff"},
++		{"界語", "界誤"},
++	} {
++		for _, n := range []int{63, 64, 65, 255, 256, 257, 2047, 2048, 2049, 4095, 4096, 4097, 16383, 16384, 16385, 32767, 32768, 32769} {
++			prefix := strings.Repeat(tc.block, n/len(tc.block)+1)[:n]
++			for _, tail := range []string{tc.lit, tc.lit[1:], tc.lit + "!", strings.Repeat("!", n) + tc.lit} {
++				s := prefix + tail
++				want := strings.Index(s, tc.lit)
++				b := []byte("-" + s)
++				if i, j := indexComplete(s, tc.lit), indexComplete(b[1:], tc.lit); i != want || j != want {
++					t.Fatalf("literal %q prefix length %d total %d got %d and %d want %d", tc.lit, n, len(s), i, j, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralBinary covers every low-bit pattern, all alignments in a
++// vector, and a near match with equal low bits but different bytes.
++func TestLiteralBinary(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for mask := 0; mask < 256; mask++ {
++		var ends [8]byte
++		for j := range ends {
++			ends[j] = '0' + byte(mask>>j&1)
++		}
++		for _, width := range []int{8, 9, 16, 24, 32} {
++			lit := string(ends[:4]) + strings.Repeat("0", width-8) + string(ends[4:])
++			bad := []byte(lit)
++			bad[width-1] ^= 2
++			for _, gap := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65} {
++				before := strings.Repeat("!", gap) + string(bad) + "!"
++				for _, s := range []string{before, before + lit, before + lit + strings.Repeat("!", 64)} {
++					if got, want := denseIndex(s, lit, true), strings.Index(s, lit); got != want {
++						t.Fatalf("mask %02x width %d gap %d length %d got %d want %d", mask, width, gap, len(s), got, want)
++					}
++				}
++			}
++		}
++	}
++	for _, tc := range []struct {
++		s, lit string
++		binary bool
++	}{
++		{"01", "01101001", false}, {"01101001", "01101001", true}, {"02", "02202002", false}, {"012", "01101001", false},
++	} {
++		text := strings.Repeat(tc.s, 32768)
++		if got := samplePair(text, tc.lit); got.binary != tc.binary {
++			t.Fatalf("alphabet %q literal %q got %+v want binary %v", tc.s, tc.lit, got, tc.binary)
++		}
++	}
++}
++
++// TestOverlappingWords checks exact coverage when the first and last
++// four bytes overlap and the last candidate straddles a block boundary.
++func TestOverlappingWords(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for size := 4; size <= 8; size++ {
++		for _, lit := range []string{"abacdeff"[:size], strings.Repeat("a", size), "ab\x00\xffabcd"[:size]} {
++			for starts := wordLanes; starts <= wordLanes*3; starts++ {
++				buf := make([]byte, starts+size-1)
++				for pos := 0; pos < starts; pos++ {
++					clear(buf)
++					copy(buf[pos:], lit)
++					if got := wordEnds(string(buf), lit); got != pos {
++						t.Fatalf("width %d, starts %d, position %d, got %d", size, starts, pos, got)
++					}
++					for j := 0; j < size; j++ {
++						buf[pos+j] ^= 1
++						s := string(buf)
++						if got, want := wordEnds(s, lit), strings.Index(s, lit); got != want {
++							t.Fatalf("width %d, starts %d, position %d, byte %d, got %d, want %d", size, starts, pos, j, got, want)
++						}
++						buf[pos+j] ^= 1
++					}
++				}
++			}
++			partial := lit[:size-1] + "!"
++			for _, boundary := range []int{wordLanes, 256, 512, 1024, 1536, 2048, 4096, 8192, 32768} {
++				for shift := -size; shift <= size; shift++ {
++					n := boundary + shift
++					before := strings.Repeat(partial, 1+n/size)[:n]
++					for _, tail := range []string{"", lit, strings.Repeat("-", 8192), strings.Repeat("-", 8192) + lit + lit, strings.Repeat(lit[1:2], 1024) + lit} {
++						s := before + tail
++						for _, skip := range []int{0, min(len(s), 1), n} {
++							want := strings.Index(s[skip:], lit)
++							if want >= 0 {
++								want += skip
++							}
++							if got := indexWords(s, lit, skip); got != want {
++								t.Fatalf("width %d, position %d, skip %d, got %d, want %d", size, n, skip, got, want)
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralRestart checks starts that span the end of a search block,
++// including a false lead at the boundary and a match at the last byte.
++func TestLiteralRestart(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, lit := range []string{"ab", "abcd", "aaaaaaaaa", "aaaaaaaab", "aaaaaaaaaba", "abcabcabc", "0123456789abcdef", "日本語"} {
++		for _, pos := range []int{0, 1, 31} {
++			for gap := 8192 - len(lit); gap <= 8193; gap++ {
++				head := strings.Repeat("!", pos+gap)
++				for _, tail := range []string{lit, lit[:len(lit)-1] + "?", lit[:1] + strings.Repeat("_", 1024) + lit, strings.Repeat(lit[:1], 1024), strings.Repeat(lit[:1], 1024) + lit} {
++					text := head + tail
++					want := strings.Index(text, lit)
++					for _, distance := range []int{1, 255, 256, 4096} {
++						if got := finishLiteral(text, lit, pos, distance); got != want {
++							t.Fatalf("string %q at %d with gap %d and distance %d, got %d, want %d", lit, pos, gap, distance, got, want)
++						}
++						if got := finishLiteral([]byte(text), lit, pos, distance); got != want {
++							t.Fatalf("bytes %q at %d with gap %d and distance %d, got %d, want %d", lit, pos, gap, distance, got, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralDrift checks the transition from a frequent leading byte
++// to repeated interior pairs, with and without a late full match.
++func TestLiteralDrift(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	const lit = "bluegreen"
++	header := strings.Repeat("bl!egreen", 32)
++	for _, sep := range []string{"...", "\xe2\x82\xff", strings.Repeat("-", 55), strings.Repeat("-", 56), strings.Repeat("-", 256)} {
++		body := strings.Repeat(sep+lit[1:], 4096)
++		for _, tail := range []string{"", lit, lit + lit} {
++			s := header + body + tail
++			if samplePair(s, lit).hi != 0 {
++				t.Fatal("unexpected pair without the leading byte in the middle")
++			}
++			sample := literalSample{lo: 1, hi: 4}
++			if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
++				t.Fatalf("gap %d, tail %d, got %d, want %d", len(sep), len(tail), got, want)
++			}
++		}
++	}
++}
++
++// TestLiteralAfterBurst checks the first possible overlap after a dense
++// prefix and keeps a later match when the distribution changes again.
++func TestLiteralAfterBurst(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, lit := range []string{"aaaaab", "011101", "xyxyzxyzxy", "0000000000000001", "日本語日本語"} {
++		unit := lit[:1] + "!" + lit[2:]
++		for _, pad := range []string{"", strings.Repeat("-", 63)} {
++			prefix := strings.Repeat(unit+pad, 1+16448/(len(unit)+len(pad)))
++			for _, stop := range []int{1536, 3584, 8192, 16384} {
++				for _, shift := range []int{-len(lit) + 1, -1, 0, 1, 63, 64} {
++					body := prefix[:stop+shift]
++					for _, tail := range []string{"", lit, strings.Repeat(unit, 128) + lit, strings.Repeat("-", 8192) + lit + lit} {
++						text := body + tail
++						want := strings.Index(text, lit)
++						if got := indexBlocks(text, lit, 0); got != want {
++							t.Fatalf("block %q at %d, got %d, want %d", lit, len(body), got, want)
++						}
++						if got := indexComplete(text, lit); got != want {
++							t.Fatalf("string %q at %d, got %d, want %d", lit, stop+shift, got, want)
++						}
++						if got := indexComplete([]byte(text), lit); got != want {
++							t.Fatalf("bytes %q at %d, got %d, want %d", lit, stop+shift, got, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralInteriorPair checks that a missing pair in the middle
++// cannot hide matches before or after the sampled window.
++func TestLiteralInteriorPair(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	const lit = "xyxyzxyzxy"
++	damaged := strings.Repeat("x!xyzxyzxy", 4096)
++	sample := samplePair(damaged, lit)
++	if sample.mid != 1 || sample.hi != len(lit)-1 {
++		t.Fatalf("unexpected filter %+v", sample)
++	}
++	// A pair beyond the alphabet sample still counts in the wider check.
++	for _, at := range []int{64, 256, 1024 - len(lit)} {
++		i := len(damaged)/2 + at
++		text := damaged[:i] + lit + damaged[i+len(lit):]
++		if !samplePair(text, lit).native {
++			t.Fatalf("missed pair at offset %d", at)
++		}
++	}
++	for _, at := range []int{0, 1, 63, 64, 511, 512, 8191, 8192, len(damaged)} {
++		s := damaged[:at] + lit + damaged[at:] + lit
++		if got, want := searchSample(s, lit, sample), strings.Index(s, lit); got != want {
++			t.Fatalf("inserted at %d, got %d, want %d", at, got, want)
++		}
++	}
++}
++
++// TestLiteralBlockProbe checks that a byte pair chosen from a failed
++// candidate does not skip an overlapping or final complete match.
++func TestLiteralBlockProbe(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	// Only the final two bytes form a pair, too late to start a full match.
++	for _, width := range []int{65, 66, 127, 128, 129, 511, 512} {
++		text := []byte("!a!" + strings.Repeat("!", width) + "ab")
++		if n := nextBlock(text, "abcdef", 0, true); n != -1 {
++			t.Fatalf("incomplete suffix of %d bytes returned offset %d", len(text), n)
++		}
++	}
++	for _, lit := range []string{"abab", "aaaaab", "011101", "xyxyzxyzxy", "0123456789abcdefghijklmnopqrstuv"} {
++		for bad := 1; bad < len(lit); bad++ {
++			miss := lit[:bad] + "!" + lit[bad+1:]
++			for _, gap := range []int{0, 1, 15, 16, 63, 64, 255, 256, 257} {
++				text := strings.Repeat("-", gap) + miss + strings.Repeat("-", 128) + lit
++				for _, pos := range []int{0, gap, gap + 1, len(text) - len(lit)} {
++					n := nextBlock([]byte(text), lit, pos, true)
++					want := strings.Index(text[pos:], lit)
++					if n < 0 || n > want {
++						t.Fatalf("%q, byte %d, gap %d, start %d, probe %d, first match %d", lit, bad, gap, pos, n, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralInteriorLanes checks that rejecting a candidate in the
++// middle of the literal preserves later candidates in the same mask.
++func TestLiteralInteriorLanes(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for size := 9; size <= 12; size++ {
++		lit := strings.Repeat("a", size)
++		for gap := 4; gap < size-4; gap++ {
++			for pos := 0; pos < wordLanes; pos++ {
++				text := strings.Repeat("_", pos) + strings.Repeat("a", gap) + "!" + strings.Repeat("a", size+wordLanes)
++				want := pos + gap + 1
++				if got := denseIndex(text, lit, false); got != want {
++					t.Fatalf("size %d, gap %d, start %d: got %d, want %d", size, gap, pos, got, want)
++				}
++				if gap >= wordPrefix {
++					want = pos
++				}
++				if got := wordEnds(text, lit); got != want {
++					t.Fatalf("wordEnds size %d, gap %d, start %d: got %d, want %d", size, gap, pos, got, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralSparseRestart checks matches before, across and after the
++// window used to decide whether a burst has ended.
++func TestLiteralSparseRestart(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, lit := range []string{"abcdefghi", "abcdefghijkl", "日本語", "abcdefghijklm"} {
++		// The first miss selects a different probe. The next two
++		// include it but fail at different interior positions.
++		prefix := lit[:len(lit)-1] + "!" + lit[:2] + "!" + lit[3:] + lit[:1] + "!" + lit[2:]
++		for _, boundary := range []int{8192, 8192 + 2048} {
++			for shift := -len(lit); shift <= len(lit); shift++ {
++				tail := strings.Repeat(".", boundary+shift-len(lit))
++				for _, hit := range []string{"", lit, lit[:1] + "!" + lit} {
++					text := prefix + tail + hit + strings.Repeat(".", 4096)
++					want := strings.Index(text, lit)
++					a, b := indexComplete(text, lit), indexComplete([]byte(text), lit)
++					if a != want || b != want {
++						t.Fatalf("literal %q, boundary %d, shift %d: string %d, bytes %d, want %d", lit, boundary, shift, a, b, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralSparseStart checks exhaustion, an isolated hit and a run
++// of false pairs followed by a hit across a vector boundary.
++func TestLiteralSparseStart(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, width := range []int{2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 21, 31, 32, 33} {
++		for _, lit := range []string{"abcdefghijklmnopqrstuvwxyz0123456789"[:width], strings.Repeat("a", width-1) + "b"} {
++			for _, starts := range []int{63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 192, 193, 256} {
++				for _, fill := range []byte{'.', 'a'} {
++					for pos := -1; pos < starts; pos++ {
++						buf := bytes.Repeat([]byte{fill}, starts+width-1)
++						for j := 0; j < starts; j += width + 1 {
++							copy(buf[j:], lit[:width-1])
++						}
++						if pos >= 0 {
++							copy(buf[pos:], lit)
++						}
++						text := string(buf)
++						want := strings.Index(text, lit)
++						if got := indexBlocks(text, lit, 0); got != want {
++							t.Fatalf("literal %q, starts %d, fill %q, position %d: got %d, want %d", lit, starts, fill, pos, got, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralDenseRestart checks the first candidate after the block
++// and a later match that shares both ends with an earlier miss.
++func TestLiteralDenseRestart(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for size := 8; size <= 13; size++ {
++		lit := "abcd" + strings.Repeat("x", size-8) + "0123"
++		miss := lit[:4] + "!" + lit[5:]
++		for _, gap := range []int{0, 1, 15, 16, 63, 64, 65, 71, 95, 126, 127, 128, 129} {
++			for _, tail := range []string{"", lit, strings.Repeat(miss, 10) + lit} {
++				text := strings.Repeat(".", 8192+gap) + strings.Repeat(miss, 12) + tail
++				if got, want := indexBlocks(text, lit, 0), strings.Index(text, lit); got != want {
++					t.Fatalf("size %d, gap %d: got %d, want %d", size, gap, got, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralNearby checks that a false first candidate cannot hide a
++// later match, including one overlapping the first or the probe limit.
++func TestLiteralNearby(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, lit := range []string{"aaab", "abcde", "日本", "abacaba"} {
++		sample := literalSample{hi: len(lit) - 1, native: true, nearby: true}
++		for gap := 0; gap <= wordLanes+1; gap++ {
++			for _, miss := range []string{"", lit[:1], lit[:len(lit)-1]} {
++				for _, tail := range []string{"", lit, lit + lit, strings.Repeat("_", 128) + lit} {
++					text := strings.Repeat(".", gap) + miss + tail
++					if got, want := searchSample(text, lit, sample), strings.Index(text, lit); got != want {
++						t.Fatalf("literal %q, gap %d, prefix %q: got %d, want %d", lit, gap, miss, got, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralNearbySample checks both choices for the first probe.
++// Neither choice may depend on the rest of the text following the sample.
++func TestLiteralNearbySample(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, tc := range []struct {
++		unit   string
++		nearby bool
++	}{{"abaab", false}, {"abaab_", true}} {
++		const lit = "abaab"
++		sample := samplePair(strings.Repeat(tc.unit, 8192), lit)
++		if !sample.native || sample.nearby != tc.nearby {
++			t.Fatalf("unit %q: unexpected sample %+v", tc.unit, sample)
++		}
++		for _, prefix := range []string{"", "a", "a_", "abaa", "ab_", "aab", "aaaaab_"} {
++			for _, suffix := range []string{"", lit, strings.Repeat("_", 4096) + lit} {
++				text := prefix + suffix
++				if got, want := searchSample(text, lit, sample), strings.Index(text, lit); got != want {
++					t.Fatalf("unit %q, prefix %q, len %d: got %d, want %d", tc.unit, prefix, len(text), got, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_shift_test.go b/src/regexp/literal_shift_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_shift_test.go
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestLiteralShift compares every short binary literal at each position
++// around a failed byte, with overlaps and changing byte frequencies.
++func TestLiteralShift(t *testing.T) {
++	check := func(s, lit string) {
++		want := strings.Index(s, lit)
++		a, b := indexLiteral(s, lit), indexLiteral([]byte(s), lit)
++		if a != want || b != want {
++			t.Fatalf("literal %q in %d bytes = %d and %d, want %d", lit, len(s), a, b, want)
++		}
++	}
++	for n := 2; n <= 8; n++ {
++		for k := 0; k < 1<<n; k++ {
++			buf := make([]byte, n)
++			for j := range buf {
++				buf[j] = 'a' + byte(k>>j&1)
++			}
++			lit := string(buf)
++			for j := range buf {
++				buf[j] ^= 3
++				failed := string(buf)
++				buf[j] ^= 3
++				for _, gap := range []int{0, 1, 63, 64, 65, 129} {
++					s := strings.Repeat("!", gap) + failed
++					check(s+lit[j:]+strings.Repeat("!", 130)+lit, lit)
++					check(s+s+s+strings.Repeat("!", 130), lit)
++				}
++			}
++		}
++	}
++	for _, lit := range []string{"abac", "ababx", "aaaaaa", "abcdefg", "界界", "a界z", "\xffb\xff", "abcdefghijk", strings.Repeat("ab", 16)} {
++		for _, block := range []int{127, 128, 129, 2048, 4096, 8192, 16384, 32768} {
++			for j := -len(lit); j <= len(lit); j++ {
++				prefix := strings.Repeat(lit[:len(lit)-1]+"!", (block+len(lit)*2)/len(lit))
++				check(prefix[:block+j]+lit, lit)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_width_test.go b/src/regexp/literal_width_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_width_test.go
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestLiteralWidth checks that the shortcut preserves byte offsets, even
++// when the prefix spans captures or the input contains invalid UTF-8.
++func TestLiteralWidth(t *testing.T) {
++	for _, tc := range []struct {
++		expr, text string
++		want       [][]int
++	}{
++		{`(a)(b)`, "abxab", [][]int{{0, 2}, {3, 5}}},
++		{`(x){0}y`, "yy", [][]int{{0, 1}, {1, 2}}},
++		{`猫`, "\xff猫猫", [][]int{{1, 4}, {4, 7}}},
++		{`\x{D800}`, "\ufffd", nil},
++		{`a\x{DFFF}b`, "a\ufffdb", nil},
++		{`\x{FFFD}`, "\xff", [][]int{{0, 1}}},
++		{`^x$`, "xx", nil},
++		{`(?:)`, "猫", [][]int{{0, 0}, {3, 3}}},
++	} {
++		re := MustCompile(tc.expr)
++		for _, matches := range [][][]int{re.FindAllStringIndex(tc.text, -1), re.FindAllIndex([]byte(tc.text), -1)} {
++			if !reflect.DeepEqual(matches, tc.want) {
++				t.Errorf("%q on %q got %v, want %v", tc.expr, tc.text, matches, tc.want)
++			}
++		}
++		want := tc.want != nil
++		if re.MatchString(tc.text) != want || re.Match([]byte(tc.text)) != want || re.MatchReader(strings.NewReader(tc.text)) != want {
++			t.Errorf("%q on %q should match = %t", tc.expr, tc.text, want)
++		}
++	}
++	re := MustCompile(`(a)(b)`)
++	want := []int{1, 3, 1, 2, 2, 3}
++	if got := re.FindStringSubmatchIndex("xab"); !reflect.DeepEqual(got, want) {
++		t.Errorf("capture offsets %v, want %v", got, want)
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,6 +91,7 @@
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	literal        bool           // an unanchored search for prefix is sufficient
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -193,6 +194,9 @@
+ 	}
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
++		// Prefix encodes surrogate escapes such as \x{D800} as RuneError,
++		// but the corresponding instruction cannot match that rune.
++		regexp.literal = regexp.prefixComplete && !strings.Contains(regexp.prefix, "\uFFFD")
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+@@ -755,9 +759,23 @@
+ 		} else {
+ 			end = len(b)
+ 		}
++		prog := re.prog
++		var sample literalSample
++		if len(s) >= 32768 && max != 1 && ncap <= 2 && re.literal {
++			sample = samplePair(s, re.prefix)
++		}
+ 		var matches []int
+ 		for pos, prevMatchEnd := 0, -1; pos <= end; {
+-			matches = re.find(nil, b, s, pos, ncap, matches[:0])
++			// A callback can replace the compiled program between matches.
++			if sample.hi != 0 && re.prog == prog && len(s)-pos >= 128 {
++				at := searchSample(s[pos:], re.prefix, sample)
++				if at < 0 {
++					break
++				}
++				matches = append(matches[:0], pos+at, pos+at+len(re.prefix))
++			} else {
++				matches = re.find(nil, b, s, pos, ncap, matches[:0])
++			}
+ 			if len(matches) == 0 {
+ 				break
+ 			}
