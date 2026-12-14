@@ -1,7 +1,7 @@
-name: Compare parser bounds and child slice allocation
+name: Validate flattened groups and literal parsing
 on:
   push:
-    branches: [validate-parse-bounds-1213]
+    branches: [validate-parse-children-1213]
 permissions:
   contents: read
 jobs:

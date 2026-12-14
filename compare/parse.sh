@@ -12,8 +12,8 @@ go version
 test "$(go env GOHOSTARCH)" = "$TARGET"
 lscpu | grep -E 'Architecture:|^CPU\(s\):|Model name:|Vendor ID:'
 echo "f93b85f4b63a6f6ecb5c1452a6c0ded1fef5953f9c73e5d814dfc08207e7d1b6  $sourceRoot/src/regexp/syntax/parse.go" | sha256sum --check
-sha256sum parse.sh syntax_test.go gap_test.go compile_test.go parse_test.go once.patch tidy.patch reserve.patch
-for variant in stock once tidy reserve; do
+sha256sum parse.sh syntax_test.go gap_test.go compile_test.go parse_test.go exact-once.patch exact-tidy.patch exact.patch flatten_test.go
+for variant in stock exact-once exact-tidy exact; do
     folder="$work/$variant"
     mkdir -p "$folder/src/regexp/syntax"
     cp "$sourceRoot/src/regexp/syntax/parse.go" "$folder/src/regexp/syntax"
@@ -34,12 +34,13 @@ PY
         go vet regexp/...
     fi
     go test -c -o "$folder/control" syntax_test.go parse_test.go
+    go test -c -o "$folder/flatten" flatten_test.go
     go test -c -o "$folder/gap" gap_test.go
     go test -c -o "$folder/standard" regexp
     go test -c -o "$folder/build" compile_test.go
 done
 export GOMAXPROCS=1
-sides=(stock once tidy reserve)
+sides=(stock exact-once exact-tidy exact)
 for i in {0..11}; do
     for j in {0..3}; do
         k=$(((i+j)%4))
@@ -47,10 +48,11 @@ for i in {0..11}; do
         side="${sides[k]}"
         {
             echo "round $i"
-            "$work/$side/control" -test.run='^$' -test.bench=. -test.benchtime=80ms -test.benchmem
-            "$work/$side/gap" -test.run='^$' -test.bench='^BenchmarkGaps$/.*/^compile$' -test.benchtime=80ms -test.benchmem
-            "$work/$side/standard" -test.run='^$' -test.bench='^BenchmarkCompile$/^(Onepass|Medium|Hard)$' -test.benchtime=80ms -test.benchmem
-            "$work/$side/build" -test.run='^$' -test.bench='^BenchmarkBuild$' -test.benchtime=80ms -test.benchmem
+            "$work/$side/flatten" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem
+            "$work/$side/control" -test.run='^$' -test.bench=. -test.benchtime=60ms -test.benchmem
+            "$work/$side/gap" -test.run='^$' -test.bench='^BenchmarkGaps$/.*/^compile$' -test.benchtime=60ms -test.benchmem
+            "$work/$side/standard" -test.run='^$' -test.bench='^BenchmarkCompile$/^(Onepass|Medium|Hard)$' -test.benchtime=60ms -test.benchmem
+            "$work/$side/build" -test.run='^$' -test.bench='^BenchmarkBuild$' -test.benchtime=60ms -test.benchmem
         } >> "$out/$side.bench"
     done
     echo "completed round $i"

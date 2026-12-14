@@ -1,0 +1,275 @@
+diff --git a/src/regexp/syntax/batch_test.go b/src/regexp/syntax/batch_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/syntax/batch_test.go
+@@ -0,0 +1,125 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syntax
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestLiteralRun checks that a later repeat only applies to the last
++// character, even when an intervening construct contributes no atom.
++func TestLiteralRun(t *testing.T) {
++	for _, tt := range []struct{ expr, separate string }{
++		{"ab", "a[b]"},
++		{`\.Errorf\(`, `[.]Errorf[(]`},
++		{"界abc", "界a[b]c"},
++		{"x(?i)abc", "x(?i:a[b]c)"},
++		{"abcd", "a[b]c[d]"},
++		{"abc?", "ab[c]?"},
++		{"xyz+", "xy[z]+"},
++		{"xyz*", "xy[z]*"},
++		{"xyz{1,3}", "xy[z]{1,3}"},
++		{"abc(?i)?", "ab[c](?i)?"},
++		{"xy(?i)?", "x[y](?i)?"},
++		{"abc(?i)(?-i)+", "ab[c]+"},
++		{"abc\\Q\\E+", "ab[c]+"},
++		{"abc(def)?", "ab[c](de[f])?"},
++		{"xy界+", "x[y]界+"},
++		{"abc|abd", "a[b]c|a[b]d"},
++		{"abc]", "ab[c]\\]"},
++		{"abc{", "ab[c]\\{"},
++		{"123^xyz$", "12[3]^xy[z]$"},
++		{"(?i:ask)", "(?i:a\\x73k)"},
++		{"(?i:hello界)", "(?i:h[e]l[l]o界)"},
++		{"\x00\x01abc", "\x00\x01a[b]c"},
++		{"abc.d", "a[b]c.d"},
++	} {
++		got, err := Parse(tt.expr, Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		want, err := Parse(tt.separate, Perl)
++		if err != nil || !got.Equal(want) {
++			t.Errorf("%q parsed as %v, want %v (%v)", tt.expr, got, want, err)
++		}
++	}
++	for _, expr := range []string{"abc\xff", "x\xe2\xa0"} {
++		if _, err := Parse(expr, Perl); err == nil || err.(*Error).Code != ErrInvalidUTF8 {
++			t.Errorf("Parse(%q) got %v, want invalid UTF-8", expr, err)
++		}
++	}
++}
++
++// TestLiteralRunLimit exercises the rune budget without allocating an
++// expression large enough to exhaust it.
++func TestLiteralRunLimit(t *testing.T) {
++	p := parser{numRunes: maxRunes - 3}
++	if n := p.literalRun("abc."); n != 3 || p.numRunes != maxRunes {
++		t.Fatalf("consumed %d, count %d", n, p.numRunes)
++	}
++	defer func() {
++		if got := recover(); got != ErrLarge {
++			t.Fatalf("got %v, want %v", got, ErrLarge)
++		}
++	}()
++	p.literalRun("xxxx")
++}
++
++// TestLiteralRunErrors checks error precedence when a nested repetition
++// exceeds its count limit while the parser is tracking program size.
++func TestLiteralRunErrors(t *testing.T) {
++	for _, expr := range []string{
++		"a{1000}b{1000}((xyza+){500}){980}",
++		"a{1000}b{1000}(?:(?:xyza+){750}){980}",
++	} {
++		_, err := Parse(expr, Perl)
++		if e, ok := err.(*Error); !ok || e.Code != ErrInvalidRepeatSize || e.Expr != "{980}" {
++			t.Errorf("Parse(%q) got %v, want invalid repeat count at {980}", expr, err)
++		}
++	}
++}
++
++// TestLiteralByte checks the run boundary independently of the scanner.
++func TestLiteralByte(t *testing.T) {
++	for c := 0; c < 256; c++ {
++		want := c < 128
++		for _, op := range `*+?{()\|^$.[` {
++			if int(op) == c {
++				want = false
++			}
++		}
++		if literalByte(byte(c)) != want {
++			t.Errorf("literalByte(%#x) want %v", c, want)
++		}
++	}
++}
++
++// TestLiteralSizeGuard checks both sides of each instruction bound.
++// A brace in quotes conservatively counts as a potential repetition.
++func TestLiteralSizeGuard(t *testing.T) {
++	const limit = maxSize / (2 * 1000)
++	for _, tc := range []struct {
++		expr string
++		want bool
++	}{
++		{strings.Repeat("a", maxSize/2-1), true},
++		{strings.Repeat("a", maxSize/2), false},
++		{strings.Repeat("a", limit-7) + "{1000}", true},
++		{strings.Repeat("a", limit-6) + "{1000}", false},
++		{"ab{3}xy{5}", false},
++		{`\Q{{\E`, false},
++	} {
++		if got := canBatchLiterals(tc.expr); got != tc.want {
++			t.Errorf("length %d, canBatchLiterals = %v, want %v", len(tc.expr), got, tc.want)
++		}
++	}
++	for _, expr := range []string{strings.Repeat("abc", 1024), strings.Repeat("abc", 1024) + "{2}", "ab{3}xy{5}"} {
++		got, err := Parse(expr, Perl)
++		if err != nil || got.String() != expr {
++			t.Errorf("length %d, parse error %v or incorrect round trip", len(expr), err)
++		}
++	}
++}
+diff --git a/src/regexp/syntax/parse.go b/src/regexp/syntax/parse.go
+--- a/src/regexp/syntax/parse.go
++++ b/src/regexp/syntax/parse.go
+@@ -5,6 +5,7 @@
+ package syntax
+ 
+ import (
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -376,6 +377,85 @@
+ 	p.push(re)
+ }
+ 
++// canBatchLiterals excludes inputs where combining nodes can change the
++// order of size errors. Without counted repeats each source byte accounts
++// for at most two instructions. One repeat can multiply this by 1000.
++func canBatchLiterals(s string) bool {
++	if len(s) >= maxSize/2 {
++		return false
++	}
++	switch strings.Count(s, "{") {
++	case 0:
++		return true
++	case 1:
++		return len(s) < maxSize/(2*1000)
++	}
++	return false
++}
++
++// literalByte reports whether c is ordinary ASCII outside a character class.
++func literalByte(c byte) bool {
++	switch c {
++	case '*', '+', '?', '{', '(', ')', '\\', '|', '^', '$', '.', '[':
++		return false
++	}
++	return c < utf8.RuneSelf
++}
++
++// literalRun starts with two known ordinary bytes. Leave the last
++// character separate if a later repetition could bind to it.
++func (p *parser) literalRun(s string) int {
++	n := 2
++	for n < len(s) && literalByte(s[n]) {
++		n++
++	}
++	if n < len(s) {
++		switch s[n] {
++		case '*', '+', '?', '{':
++			n--
++		case '(', '\\':
++			// Flags and empty quoted strings need not add an atom.
++			if strings.HasPrefix(s[n:], "(?") || strings.HasPrefix(s[n:], `\Q`) {
++				n--
++			}
++		}
++	}
++	if n < 2 {
++		return 0
++	}
++	if n > maxRunes-p.numRunes {
++		panic(ErrLarge)
++	}
++	// Escapes and non-ASCII text can already have started a literal.
++	// Grow it once instead of allocating a second slice to append.
++	p.maybeConcat(-1, 0)
++	var re *Regexp
++	if len(p.stack) > 0 {
++		top := p.stack[len(p.stack)-1]
++		if top.Op == OpLiteral && (top.Flags^p.flags)&FoldCase == 0 {
++			re = top
++		}
++	}
++	if re == nil {
++		re = p.newRegexp(OpLiteral)
++		re.Flags = p.flags
++		re.Rune = re.Rune0[:0]
++		p.stack = append(p.stack, re)
++	}
++	start := len(re.Rune)
++	re.Rune = slices.Grow(re.Rune, n)[:start+n]
++	for i := range n {
++		c := rune(s[i])
++		if p.flags&FoldCase != 0 {
++			c = minFoldRune(c)
++		}
++		re.Rune[start+i] = c
++	}
++	p.numRunes += n
++	p.checkLimits(re)
++	return n
++}
++
+ // minFoldRune returns the minimum rune fold-equivalent to r.
+ func minFoldRune(r rune) rune {
+ 	if r < minFold || r > maxFold {
+@@ -551,7 +631,15 @@
+ 		return subs[0]
+ 	}
+ 	re := p.newRegexp(op)
+-	re.Sub = re.Sub0[:0]
++	// Flattening a non-capturing group can contribute more than one
++	// child. Count those children before reserving the result slice.
++	n := len(subs)
++	for _, sub := range subs {
++		if sub.Op == op {
++			n += len(sub.Sub) - 1
++		}
++	}
++	re.Sub = make([]*Regexp, 0, n)
+ 	for _, sub := range subs {
+ 		if sub.Op == op {
+ 			re.Sub = append(re.Sub, sub.Sub...)
+@@ -919,12 +1007,30 @@
+ 	)
+ 	p.flags = flags
+ 	p.wholeRegexp = s
++	checked, batch := false, true
+ 	t := s
+ 	for t != "" {
+ 		repeat := ""
+ 	BigSwitch:
+ 		switch t[0] {
+ 		default:
++			if t[0] < utf8.RuneSelf {
++				if batch && len(t) > 1 && literalByte(t[1]) {
++					if !checked {
++						batch = canBatchLiterals(s)
++						checked = true
++					}
++					if batch {
++						if n := p.literalRun(t); n > 0 {
++							t = t[n:]
++							break
++						}
++					}
++				}
++				p.literal(rune(t[0]))
++				t = t[1:]
++				break
++			}
+ 			if c, t, err = nextRune(t); err != nil {
+ 				return nil, err
+ 			}
