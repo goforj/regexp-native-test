@@ -1,0 +1,134 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -102,13 +102,25 @@
+ 	return op
+ }
+ 
++// wordLimit holds the exclusive upper bound for each candidate.
++// Non-word entries have a zero bound, which no unsigned rune can pass.
++var wordLimit = func() [utf8.RuneSelf]byte {
++	var limit [utf8.RuneSelf]byte
++	for r := range limit {
++		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' {
++			limit[r] = utf8.RuneSelf
++		}
++	}
++	return limit
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// Only the low bits select the limit. Compare the entire rune
++	// so negative and non-ASCII values always fail.
++	return uint32(r) < uint32(wordLimit[r&(utf8.RuneSelf-1)])
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
+diff --git a/src/regexp/syntax/word_bench_test.go b/src/regexp/syntax/word_bench_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/syntax/word_bench_test.go
+@@ -0,0 +1,63 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syntax
++
++import "testing"
++
++// wordCount retains a direct integer result to avoid interface assignment.
++var wordCount int
++
++// BenchmarkCountWords checks real uses of the predicate without boxing a bool.
++func BenchmarkCountWords(b *testing.B) {
++	for _, tc := range []struct{ name, text string }{
++		{"Sentence", "Don't communicate by sharing memory, share memory by communicating."},
++		{"Identifier", "a_randomNameWith32AsciiLetters01234_0123456789"},
++		{"Lower", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"},
++		{"Symbols", "{}[]\\^$\n-$%&^, .;:=+!<>()\t\n"},
++		{"Digits", "1983375259384914559391122122885408366439"},
++		{"Mixed", "a_Ж界7w_жé𐐀☀☁é123_ΑΒΓΣΦ⛅"},
++		{"Wide", "Σκέψου διαφορετικά. 大家好 こんにちは你們好"},
++		{"Malformed", "ab\xff\xe2\x80c中文!"}} {
++		b.Run(tc.name, func(b *testing.B) {
++			count := 0
++			for b.Loop() {
++				for _, r := range tc.text {
++					if IsWordChar(r) {
++						count++
++					}
++				}
++			}
++			wordCount = count
++		})
++	}
++}
++
++// contextSink keeps zero-width checks observable when the function inlines.
++var contextSink int
++
++// BenchmarkBoundaries includes the cost of using the assertion flags.
++func BenchmarkBoundaries(b *testing.B) {
++	for _, tc := range []struct{ name, text string }{
++		{"Sentence", "foo, bar, baz\nsome input text.\n"},
++		{"Word", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"},
++		{"Lines", "\n.,$?--\r\n___\n\n\n\n"},
++		{"Mixed", "Δ_界Hello, Привет! café 漢字 Ａ😀\n"},
++		{"Unicode", "世界は美しい。Привіт світові 山水 林森林"},
++		{"Malformed", "\xff\x80x\xc0y\xff\n\x80"},
++	} {
++		b.Run(tc.name, func(b *testing.B) {
++			sum := 0
++			for b.Loop() {
++				prev := rune(-1)
++				for _, r := range tc.text {
++					sum += int(EmptyOpContext(prev, r))
++					prev = r
++				}
++				sum += int(EmptyOpContext(prev, -1))
++			}
++			contextSink = sum
++		})
++	}
++}
+diff --git a/src/regexp/syntax/word_test.go b/src/regexp/syntax/word_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/syntax/word_test.go
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syntax
++
++import (
++	"testing"
++	"unicode"
++)
++
++// TestWordMembership checks the ASCII set and non-ASCII runes with
++// the same low bits, including values outside the Unicode range.
++func TestWordMembership(t *testing.T) {
++	// Include invalid runes that alias all ASCII word entries.
++	for _, base := range []rune{-1 << 31, -256, unicode.MaxRune + 1, 1<<31 - 256} {
++		for i := range rune(256) {
++			if IsWordChar(base + i) {
++				t.Fatalf("word character outside ASCII: %d", base+i)
++			}
++		}
++	}
++	for r := rune(-1); r <= unicode.MaxRune; r++ {
++		want := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++		if IsWordChar(r) != want {
++			t.Fatalf("word character %U, want %v", r, want)
++		}
++	}
++}

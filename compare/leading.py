@@ -53,6 +53,12 @@ cases+=[
  ('log-values','[A-Z]+_ID|[A-Z]+_NAME|[A-Z]+_TIME','USER_ID=5 SERVICE_NAME=abc START_TIME=12:02:46 EVENT=init '*18000),
  ('units','[0-9]+KB|[0-9]+MB|[0-9]+GB','download 200MB, wrote 121KB, disk usage 34GB, read 0 bytes. '*18000),
  ('boundary','[a-z]+end|[a-z]+ending', 'end sending backend ended ending frontend '*12000),
+    ('multibyte-miss','KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA','世界文書'*4096),
+    ('multibyte-absent','KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA','送信完了'*4096),
+    ('multibyte-dense','KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA','界文字KſK'*1024),
+    ('japanese','保存|開く|戻る|閉じる|取消|挿入|移動|削除|選択|選ぶ','本日は晴天です。'*2048+'削除'),
+    ('cyrillic','рынок|кошка|фото|школа|история|проект|мир|дом|рассказ','русский язык и литература. '*2048+'школа'),
+    ('emoji','🙃x|🙂y|🌎🌎|😀😁|🥳🚲|😇🎂|❄️|⚙️|🍃💚','⚡️😂 '*4096+'🍃💚'),
 ]
 names=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'

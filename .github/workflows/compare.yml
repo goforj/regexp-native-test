@@ -1,7 +1,7 @@
-name: Check regexp word membership and long sparse searches
+name: Compare UTF-8 lists, word lookup and counted repeats against pinned Go
 on:
   push:
-    branches: [validate-word-lookup-1213]
+    branches: [validate-word-lists-1213]
 permissions:
   contents: read
 jobs:
@@ -13,11 +13,35 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: lookup
+            suite: panel
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: lookup
+            suite: panel
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: timings
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: timings
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: distribution
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: distribution
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: isolated
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: isolated
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
@@ -38,8 +62,8 @@ jobs:
         with:
           go-version: '1.27.0'
           cache: false
-      - name: Build pinned Go and check selected scanner
-        run: bash compare/lookup.sh
+      - name: Test and compare on pinned Go sources
+        run: bash compare/check.sh
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -25,6 +25,15 @@ cases.extend([
     ('interior','abXYc',(b'-'*640+b'abXzcabXzc')*256+b'abXYc'),
     ('unicode-tail','ab界',(b'-'*768+b'ab!')*260+'ab界'.encode()),
 ])
+cases.extend([
+    ('alphabet-only','[ab]+abc|[ab]+aaa',b'c'*260000),
+    ('long-absence','[ab]+abc|[ab]+aaa',b'!'*260000),
+    ('dense-inside','[ab]+aaa|[ab]+abc',b'aaaa!'*8192),
+    ('near-start','[ab]+aaa|[ab]+abc',b'aaaab'+b'!'*50000),
+    ('dense-ends','[ab]+xyz|[ab]+abc',b'aabc'*8192),
+    ('late-suffix','[ab]+abc|[ab]+aaa',b'!'*160+b'b'*260000+b'abc'),
+    ('alias-word',r'\b[a-zA-Z0-9_]+\b',('ŧŁſ_49ήabc߿,Ůźfoo界'.encode()+b'\xff')*8192),
+])
 sides=['stock','proposed','trim','candidate']
 def run(side,name,mode):
     return sp.check_output([work/(side+'.warm'),work/name,work/(name+'.expr'),mode],timeout=40)

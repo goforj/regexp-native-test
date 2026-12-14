@@ -15,12 +15,14 @@ fetch() {
 }
 apply_combined() {
     case "$2" in
-        trial|trim) git -C "$1" apply --whitespace=error "$in/review.patch" ;;
-        proposed) git -C "$1" apply --whitespace=error "$in/go-865164.patch" ;;
-        probe|candidate)
-            for part in trim reserve pivot interior; do
+        trim) git -C "$1" apply --whitespace=error "$in/word.patch" ;;
+        trial|proposed|probe|candidate)
+            for part in trim reserve pivot interior limit; do
                 git -C "$1" apply --whitespace=error "$in/$part.patch"
             done
+            if test "$2" = probe || test "$2" = candidate; then
+                git -C "$1" apply --whitespace=error "$in/combined.patch"
+            fi
             ;;
         *) exit 1 ;;
     esac
@@ -46,15 +48,15 @@ bootstrap() {
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
     sha256sum "$work/stock/src/regexp/syntax/"{parse.go,compile.go,simplify.go,prog_test.go,prog.go,regexp.go,regexp_test.go}
-    sha256sum "$in"/{trim.patch,go-865164.patch,reserve.patch,pivot.patch,interior.patch,review.patch}
+    sha256sum "$in"/{trim.patch,reserve.patch,pivot.patch,interior.patch,limit.patch,combined.patch,word.patch}
     sha256sum "$in"/*.{sh,py,go,rs} "$in/Cargo.lock" "$in"/*.txt
     if test "$SUITE" = distribution || test "$SUITE" = isolated; then
         if test "$SUITE" = isolated; then
-            apply_combined "$work/stock" trial
-            patch=review
+            apply_combined "$work/stock" trim
+            patch=word
         else
             apply_combined "$work/stock" probe
-            patch=interior
+            patch=combined
         fi
         git -C "$work/stock" diff --check
         git -C "$work/stock" apply --reverse --check "$in/$patch.patch"
