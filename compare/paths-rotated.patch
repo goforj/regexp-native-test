@@ -1,0 +1,36 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -50,7 +50,16 @@
+ 	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
+ 	}
+-	if i >= 512 && sparseIndex {
++	// A shared prefix can make the leading byte a poor filter even
++	// when it is sparse. Sample a byte the first candidate lacked.
++	sample := 0
++	if i >= 512 && s[i+1] == lit[1] {
++		sample = len(lit) - 1
++		for sample > 2 && s[i+sample] == lit[sample] {
++			sample--
++		}
++	}
++	if i >= 512 && sparseIndex && sample == 0 {
+ 		// On sparse input, the standard search can skip most starts.
+ 		var next int
+ 		switch v := any(s).(type) {
+@@ -69,12 +78,12 @@
+ 		// Switch only after two consecutive short gaps.
+ 		near := false
+ 		for {
+-			n := literalLead(s[i+1:end], lit[0])
++			n := literalLead(s[i+1+sample:end+sample], lit[sample])
+ 			if n < 0 {
+ 				return -1, true
+ 			}
+ 			i += 1 + n
+-			if string(s[i:i+len(lit)]) == lit {
++			if s[i] == lit[0] && s[i+1] == lit[1] && string(s[i:i+len(lit)]) == lit {
+ 				return i, true
+ 			}
+ 			if near && n < 64 {

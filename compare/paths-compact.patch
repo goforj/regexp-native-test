@@ -1,0 +1,256 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -843,9 +843,9 @@
+ 			}
+ 		case repeatedByte:
+ 			if b != nil {
+-				start, end = searchByteRun(b, pos, p, re.prog)
+-			} else {
+-				start, end = searchByteRun(s, pos, p, re.prog)
++				start, end = searchByteRun(b, pos, p, re)
++			} else {
++				start, end = searchByteRun(s, pos, p, re)
+ 			}
+ 		case *groupSearch:
+ 			if b != nil {
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -50,31 +50,26 @@
+ 	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
+ 	}
+-	if i >= 512 && sparseIndex {
+-		// On sparse input, the standard search can skip most starts.
+-		var next int
+-		switch v := any(s).(type) {
+-		case string:
+-			next = strings.Index(v[i+1:], lit)
+-		case []byte:
+-			next = bytes.Index(v[i+1:], []byte(lit))
++	// A shared prefix can make the leading byte a poor filter even
++	// when it is sparse. Sample a byte the first candidate lacked.
++	sample := 0
++	if i >= 512 && s[i+1] == lit[1] {
++		sample = 2
++		for sample+1 < len(lit) && s[i+sample] == lit[sample] {
++			sample++
+ 		}
+-		if next < 0 {
+-			return -1, true
+-		}
+-		return i + 1 + next, true
+ 	}
+ 	if i >= 512 {
+ 		// A single close pair can occur even in a sparse input.
+ 		// Switch only after two consecutive short gaps.
+ 		near := false
+ 		for {
+-			n := literalLead(s[i+1:end], lit[0])
++			n := literalLead(s[i+1+sample:end+sample], lit[sample])
+ 			if n < 0 {
+ 				return -1, true
+ 			}
+ 			i += 1 + n
+-			if string(s[i:i+len(lit)]) == lit {
++			if s[i] == lit[0] && s[i+1] == lit[1] && string(s[i:i+len(lit)]) == lit {
+ 				return i, true
+ 			}
+ 			if near && n < 64 {
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1440,7 +1440,7 @@
+ 		}
+ 		return
+ 	}
+-	if c, ok := precedingByte(x, prog); ok {
++	if c, ok := precedingByte(x); ok {
+ 		re.plan = c
+ 		return
+ 	}
+diff --git a/src/regexp/repeat_test.go b/src/regexp/repeat_test.go
+--- a/src/regexp/repeat_test.go
++++ b/src/regexp/repeat_test.go
+@@ -14,7 +14,7 @@
+ // TestByteRun compares nested repetitions and every starting offset with
+ // the ordinary NFA. Requested captures still use the normal interpreter.
+ func TestByteRun(t *testing.T) {
+-	for _, pattern := range []string{"a*b", "a*?b", "(a+)*[b-z]", "((a?)*)*b", "(a*?)*?x", "a*[0-9]", "a*[\x00-\x1f]", "\x00*[a-z]"} {
++	for _, pattern := range []string{"a*b", "a+b", "a+b+", "a*?b+", "a+?b+", "a+[b-z]+", "(a?)+b+", "(a+)+[b-z]+", "a*?b", "(a+)*[b-z]", "((a?)*)*b", "(a*?)*?x", "a*[0-9]", "a*[\x00-\x1f]", "\x00*[a-z]"} {
+ 		re := MustCompile(pattern)
+ 		if _, ok := re.plan.(repeatedByte); !ok {
+ 			t.Fatalf("%q did not select the repeated byte search", pattern)
+@@ -23,7 +23,7 @@
+ 		ordinary.plan, ordinary.maxBitStateLen = nil, 0
+ 		for _, longest := range []bool{false, true} {
+ 			re.longest, ordinary.longest = longest, longest
+-			for _, text := range []string{"", "b", "aaabbb", "bbbbaabaax", "a0a9", "aa\x00\x00z", "éaé\x80aaaz", strings.Repeat("a", 72)} {
++			for _, text := range []string{"", "b", "aaabbb", "bccabcz!abbb", "aaacaaa!aab", "bbaaabbbbaab", "aaxx!aazzi", strings.Repeat("b", 120) + "abbb", "bbbbaabaax", "a0a9", "aa\x00\x00z", "éaé\x80aaaz", strings.Repeat("a", 72)} {
+ 				for at := 0; at <= len(text); at++ {
+ 					want := ordinary.find(nil, nil, text, at, 2, nil)
+ 					for _, got := range [][]int{re.find(nil, nil, text, at, 2, nil), re.find(nil, []byte(text), "", at, 2, nil)} {
+@@ -38,7 +38,7 @@
+ 			}
+ 		}
+ 	}
+-	for _, pattern := range []string{"(aa)*b", "a*a", "a*[a-z]", "a*[bcxz]", "a*bc", "(?i:a)*b", "(?i)a*b", "(a|b)*c", "(a{2})*b", "界*a", "a*界", "a*(b)", "a*.", "a*$"} {
++	for _, pattern := range []string{"(aa)*b", "a*a", "a+a+", "a+[a-z]+", "a+b+?", "a+(bc)+", "a+(?i:b)+", "(?i:a)+b+", "a+界+", "a*[a-z]", "a*[bcxz]", "a*bc", "(?i:a)*b", "(?i)a*b", "(a|b)*c", "(a{2})*b", "界*a", "a*界", "a*(b)", "a*.", "a*$"} {
+ 		if _, ok := MustCompile(pattern).plan.(repeatedByte); ok {
+ 			t.Errorf("%q selected an invalid shortcut", pattern)
+ 		}
+diff --git a/src/regexp/run.go b/src/regexp/run.go
+--- a/src/regexp/run.go
++++ b/src/regexp/run.go
+@@ -212,18 +212,21 @@
+ 	}
+ }
+ 
+-// repeatedByte is a single ASCII byte that can occur zero or more times
+-// before a disjoint ASCII byte or range. Captures use the ordinary matcher.
++// repeatedByte is an ASCII byte repeated before a disjoint terminal
++// byte or range. Submatch searches use the ordinary matcher.
+ type repeatedByte byte
+ 
+-// precedingByte recognizes a star of one byte, including nested unary
+-// repetitions. Every operand of the outer star must accept a single copy
+-// and cannot introduce a different rune.
+-func precedingByte(x *syntax.Regexp, prog *syntax.Prog) (repeatedByte, bool) {
+-	if x.Op != syntax.OpConcat || len(x.Sub) != 2 || x.Sub[0].Op != syntax.OpStar {
+-		return 0, false
+-	}
+-	sub := x.Sub[0].Sub[0]
++// precedingByte recognizes a run that accepts every positive length
++// and may also accept zero. Captures and nested unary repetitions can
++// affect the minimum but cannot introduce a different byte.
++func precedingByte(x *syntax.Regexp) (repeatedByte, bool) {
++	if x.Op != syntax.OpConcat || len(x.Sub) != 2 {
++		return 0, false
++	}
++	sub := x.Sub[0]
++	if sub.Op != syntax.OpStar && sub.Op != syntax.OpPlus {
++		return 0, false
++	}
+ 	for sub.Op == syntax.OpCapture || sub.Op == syntax.OpStar || sub.Op == syntax.OpPlus || sub.Op == syntax.OpQuest {
+ 		sub = sub.Sub[0]
+ 	}
+@@ -231,30 +234,58 @@
+ 		return 0, false
+ 	}
+ 	tail := x.Sub[1]
++	if tail.Op == syntax.OpPlus && tail.Flags&syntax.NonGreedy == 0 {
++		tail = tail.Sub[0]
++	}
+ 	if !(tail.Op == syntax.OpLiteral && len(tail.Rune) == 1 && tail.Flags&syntax.FoldCase == 0 || tail.Op == syntax.OpCharClass && len(tail.Rune) == 2) {
+ 		return 0, false
+ 	}
+-	inst := &prog.Inst[len(prog.Inst)-2]
+-	if inst.Rune[len(inst.Rune)-1] >= utf8.RuneSelf || inst.MatchRune(sub.Rune[0]) {
++	lo, hi := tail.Rune[0], tail.Rune[len(tail.Rune)-1]
++	if hi >= utf8.RuneSelf || lo <= sub.Rune[0] && sub.Rune[0] <= hi {
+ 		return 0, false
+ 	}
+ 	return repeatedByte(sub.Rune[0]), true
+ }
+ 
+-// searchByteRun finds the first possible end. A later end cannot start
+-// earlier because the repeated byte cannot consume the first end.
+-func searchByteRun[S string | []byte](s S, pos int, c repeatedByte, p *syntax.Prog) (int, int) {
+-	tail := p.Inst[len(p.Inst)-2].Rune
+-	lo, hi := byte(tail[0]), byte(tail[len(tail)-1])
++// searchByteRun finds the first valid transition between the disjoint
++// runs. A later transition cannot extend back across this one.
++func searchByteRun[S string | []byte](s S, pos int, c repeatedByte, re *Regexp) (int, int) {
++	prog := re.prog.Inst
++	tail := &prog[len(prog)-2]
++	extend := tail.Op == syntax.InstAlt
++	if extend {
++		tail = &prog[tail.Out]
++	}
++	lo, hi := byte(tail.Rune[0]), byte(tail.Rune[len(tail.Rune)-1])
+ 	at := pos
+-	if lo == hi {
+-		var delta int
+-		switch v := any(s[pos:]).(type) {
+-		case string:
+-			delta = strings.IndexByte(v, lo)
+-		case []byte:
+-			delta = bytes.IndexByte(v, lo)
+-		}
++	// The terminal always consumes at least one byte. The leading
++	// run is mandatory exactly when the pair needs two bytes.
++	if re.minInputLen == 2 && lo == hi && len(s)-pos >= 128 {
++		// Every transition contains this exact pair. Use the literal
++		// scanner to skip long stretches without either byte.
++		delta := indexComplete(s[pos:], string([]byte{byte(c), lo}))
++		if delta < 0 {
++			return -1, 0
++		}
++		at += delta + 1
++	} else if re.minInputLen == 2 {
++		at++
++		for at < len(s) {
++			if s[at-1] != byte(c) {
++				// Keep the final byte available for the second run.
++				n := runByteIndex(s[at:len(s)-1], byte(c))
++				if n < 0 {
++					return -1, 0
++				}
++				at += n + 1
++			}
++			if s[at]-lo <= hi-lo {
++				break
++			}
++			at++
++		}
++	} else if lo == hi {
++		delta := runByteIndex(s[pos:], lo)
+ 		if delta < 0 {
+ 			return -1, 0
+ 		}
+@@ -263,13 +294,29 @@
+ 		for at < len(s) && s[at]-lo > hi-lo {
+ 			at++
+ 		}
+-		if at == len(s) {
+-			return -1, 0
+-		}
++	}
++	if at >= len(s) {
++		return -1, 0
+ 	}
+ 	end := at + 1
++	if extend {
++		for end < len(s) && s[end]-lo <= hi-lo {
++			end++
++		}
++	}
+ 	for at > pos && s[at-1] == byte(c) {
+ 		at--
+ 	}
+ 	return at, end
+ }
++
++// runByteIndex skips impossible starts without converting the entire input.
++func runByteIndex[S string | []byte](s S, c byte) int {
++	switch v := any(s).(type) {
++	case string:
++		return strings.IndexByte(v, c)
++	case []byte:
++		return bytes.IndexByte(v, c)
++	}
++	return -1
++}
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -111,7 +111,7 @@
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	return uint32(r) < utf8.RuneSelf && contextBits[r].left&EmptyWordBoundary != 0
++	return uint32(r) < utf8.RuneSelf && contextBits[uint32(r)].left == EmptyWordBoundary|EmptyNoWordBoundary
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
