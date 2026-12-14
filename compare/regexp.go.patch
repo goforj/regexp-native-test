@@ -1,0 +1,30 @@
+diff --git a/src/regexp/syntax/regexp.go b/src/regexp/syntax/regexp.go
+--- a/src/regexp/syntax/regexp.go
++++ b/src/regexp/syntax/regexp.go
+@@ -476,8 +476,15 @@
+ const meta = `\.+*?()|[]{}^$`
+ 
+ func escape(b *strings.Builder, r rune, force bool) {
++	if ' ' <= r && r <= '~' {
++		if force || strings.IndexByte(meta, byte(r)) >= 0 {
++			b.WriteByte('\\')
++		}
++		b.WriteByte(byte(r))
++		return
++	}
+ 	if unicode.IsPrint(r) {
+-		if strings.ContainsRune(meta, r) || force {
++		if force {
+ 			b.WriteRune('\\')
+ 		}
+ 		b.WriteRune(r)
+@@ -508,7 +515,8 @@
+ 			break
+ 		}
+ 		b.WriteString(`\x{`)
+-		b.WriteString(strconv.FormatInt(int64(r), 16))
++		var buf [8]byte
++		b.Write(strconv.AppendInt(buf[:0], int64(r), 16))
+ 		b.WriteString(`}`)
+ 	}
+ }
