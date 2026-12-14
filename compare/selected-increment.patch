@@ -1,0 +1,469 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -844,6 +844,12 @@
+ 			} else {
+ 				start, end = searchGroups(s, pos, p)
+ 			}
++		case foldedTail:
++			if b != nil {
++				start, end = searchFoldedRun(b, pos, re.prog, p)
++			} else {
++				start, end = searchFoldedRun(s, pos, re.prog, p)
++			}
+ 		case *runSearch:
+ 			if re.longest {
+ 				goto General
+diff --git a/src/regexp/fold_start_test.go b/src/regexp/fold_start_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/fold_start_test.go
+@@ -0,0 +1,148 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"slices"
++	"strings"
++	"testing"
++	"unicode"
++)
++
++// TestFoldedStart checks both ASCII cases and every additional fold
++// partner across the transition to larger search blocks.
++func TestFoldedStart(t *testing.T) {
++	for _, c := range "aks" {
++		for _, suffix := range []string{"", "!", string(c)} {
++			re := MustCompile("(?i:" + string(c) + ")" + suffix + "([0-9]+)")
++			for r := c; ; {
++				word := string(r) + suffix + "26"
++				for _, gap := range []int{0, 16, 63, 128, 255, 270, 271, 272, 783, 4096} {
++					// A false second byte can follow a malformed rune. Neither
++					// byte may hide the next possible match.
++					prefix := "\xff\x80" + suffix + strings.Repeat(".", gap)
++					text := prefix + word + strings.Repeat("?", 129) + word
++					start := len(prefix)
++					end := start + len(word)
++					last := len(text)
++					want := [][]int{{start, end, end - 2, end}, {last - len(word), last, last - 2, last}}
++					for _, got := range [][][]int{re.FindAllStringSubmatchIndex(text, -1), re.FindAllSubmatchIndex([]byte(text), -1)} {
++						if !slices.EqualFunc(got, want, slices.Equal[[]int]) {
++							t.Fatalf("%s with %U after %d bytes = %v, want %v", re, r, gap, got, want)
++						}
++					}
++				}
++				r = unicode.SimpleFold(r)
++				if r == c {
++					break
++				}
++			}
++		}
++	}
++}
++
++// TestFoldedStartOverlap checks that the second byte can also start
++// the winning match and that an absent mandatory byte precludes a match.
++func TestFoldedStartOverlap(t *testing.T) {
++	for _, tc := range []struct {
++		expr, text string
++		start      int
++	}{
++		{"(?i:k)k[0-9]+", "Kkk7", 1},
++		{"(?i:s)s[0-9]+", "ſss7", 2},
++		{"(?i:k)![0-9]+", "Å!K!7", 4},
++		{"(?i:s)![0-9]+", "Ś!ſ!7", 3},
++		{"(?i:s)![0-9]+", "\xe2\x84!ſ!7", 3},
++		{"(?i:s)![0-9]+", "ſ.7", -1},
++		{"(?i:s)![0-9]+", "\xff!\x80!7", -1},
++		{"(?i:k)\\x00[0-9]+", "K\x007", 0},
++	} {
++		re := MustCompile(tc.expr)
++		for _, n := range []int{0, 64, 4095, 65536} {
++			text := strings.Repeat(".", n) + tc.text
++			var want []int
++			if tc.start >= 0 {
++				want = []int{n + tc.start, len(text)}
++			}
++			for _, got := range [][]int{re.FindStringIndex(text), re.FindIndex([]byte(text))} {
++				if !slices.Equal(got, want) {
++					t.Fatalf("%s on %q after %d bytes = %v, want %v", re, tc.text, n, got, want)
++				}
++			}
++		}
++	}
++}
++
++// TestFoldedRun checks the greedy range, including overlap after a failed
++// prefix, and excludes programs that require a different matching order.
++func TestFoldedRun(t *testing.T) {
++	for _, tc := range []struct {
++		expr, input string
++		want        []int
++	}{
++		{"(?i:k)[0-9]+", "xK01234!", []int{1, 9}},
++		{"(?i:kx)[0-9]+", "kKX01234!", []int{1, 10}},
++		{"(?i:ss)[0-9]+", "ſſS123", []int{2, 8}},
++		{"(?i:kk)[0-9]+", "kKk777", []int{1, 8}},
++		{"(?i:k)界[A-Z]+", "K界K界ABC", []int{4, 13}},
++		{"(?i:s)�[0-9]+", "ſ\xff12", []int{0, 5}},
++		{"(?i:s)![0-9]+", "S!\xff", nil},
++		{"(?i:s)[0-9]+", "ſ", nil},
++		{"(?i:s)1234567[0-9]+", "S123456789", []int{0, 10}},
++	} {
++		re := MustCompile(tc.expr)
++		if _, ok := re.plan.(foldedTail); !ok {
++			t.Fatalf("missed %s", tc.expr)
++		}
++		for _, n := range []int{0, 16, 63, 64, 127, 128, 255, 256, 271, 272, 767, 783, 4096, 65536} {
++			text := strings.Repeat(".", n) + tc.input
++			want := slices.Clone(tc.want)
++			for i := range want {
++				want[i] += n
++			}
++			for _, got := range [][]int{re.FindStringIndex(text), re.FindIndex([]byte(text))} {
++				if !slices.Equal(got, want) {
++					t.Fatalf("%s on %q after %d bytes = %v, want %v", re, tc.input, n, got, want)
++				}
++			}
++		}
++	}
++	for _, expr := range []string{"[a-z][0-9]+", "(?i:s)[0-9]+?", "(?i:s)[0-9]*", "(?i:s)[0-9]+!", "(?i:s)([0-9]+)", "(?i:s)[α-ω]+", "(?i:s)12345678[0-9]+", "(?i:s)[0-9A-Z]+", "(?i:s)\\b[0-9]+", "(?i:π)[0-9]+"} {
++		if foldedRun(MustCompile(expr).prog) != nil {
++			t.Fatalf("unexpected plan for %s", expr)
++		}
++	}
++}
++
++// BenchmarkFoldedStart includes both searches with no viable prefix
++// and scans that frequently switch between ASCII and wider fold partners.
++func BenchmarkFoldedStart(b *testing.B) {
++	for _, tc := range []struct {
++		name, expr, text string
++		count            int
++	}{
++		{"Absent", "(?i:s)1[0-9]+[A-Z]{2}", strings.Repeat("hello12345", 1024), 0},
++		{"Dense", "(?i:s)1[0-9]+[A-Z]{2}", strings.Repeat("s123AA", 1024), 1024},
++		{"Mixed", "(?i:k)x[0-9]+", strings.Repeat(strings.Repeat("0", 256)+"Kx1", 256), 256},
++		{"Overlap", "(?i:ss)[0-9]+", strings.Repeat("ſſS123", 1024), 1024},
++		{"Malformed", "(?i:s)1[0-9]+[A-Z]{2}", strings.Repeat("\xff\x80", 4096) + "ſ123AA", 1},
++		{"Tail", "(?i:k)x[0-9]+", strings.Repeat("kx!", 4096), 0},
++		{"Short", "(?i:k)x[0-9]+", "Kx12", 1},
++	} {
++		re := MustCompile(tc.expr)
++		b.Run(tc.name, func(b *testing.B) {
++			b.SetBytes(int64(len(tc.text)))
++			for b.Loop() {
++				n := 0
++				for range re.AllStringIndex(tc.text) {
++					n++
++				}
++				if n != tc.count {
++					b.Fatalf("got %d matches, want %d", n, tc.count)
++				}
++			}
++		})
++	}
++}
+diff --git a/src/regexp/infix.go b/src/regexp/infix.go
+--- a/src/regexp/infix.go
++++ b/src/regexp/infix.go
+@@ -8,6 +8,7 @@
+ 	"bytes"
+ 	"regexp/syntax"
+ 	"strings"
++	"unicode"
+ 	"unicode/utf8"
+ )
+ 
+@@ -375,10 +376,35 @@
+ 	if first.Op != syntax.InstRune {
+ 		return pos
+ 	}
++	if len(first.Rune) == 1 && first.Rune[0] < utf8.RuneSelf {
++		next := &re.prog.Inst[first.Out]
++		if next.Op == syntax.InstRune1 && next.Rune[0] < utf8.RuneSelf {
++			if b != nil {
++				return skipFoldedPair(b, pos, first, byte(next.Rune[0]))
++			}
++			return skipFoldedPair(s, pos, first, byte(next.Rune[0]))
++		}
++	}
+ 	if b != nil {
+ 		return skipInitial(b, pos, first.Rune, re.plan)
+ 	}
+ 	return skipInitial(s, pos, first.Rune, re.plan)
++}
++
++// skipFoldedPair uses a mandatory ASCII byte as a lower bound.
++// Its predecessor is one rune, which can take more than one byte
++// even when the compiled letter is ASCII (for example, K and K).
++func skipFoldedPair[S string | []byte](s S, pos int, first *syntax.Inst, c byte) int {
++	if s[pos+1] != c {
++		n := runByteIndex(s[pos+1:], c)
++		if n < 0 {
++			return len(s)
++		}
++		at := pos + 1 + n
++		_, w := previousRune(s[pos:at])
++		pos = at - w
++	}
++	return skipFirstRune(s, pos, first.Rune)
+ }
+ 
+ // skipInitial probes at a fixed distance from a one-byte ASCII range.
+@@ -400,7 +426,7 @@
+ 	return skipFirstRune(s, pos, r)
+ }
+ 
+-// skipFirstRune stops at non-ASCII input for a folded letter. For
++// skipFirstRune must account for non-ASCII fold partners. For
+ // example, the Kelvin sign also matches a case-insensitive K.
+ func skipFirstRune[S string | []byte](s S, pos int, r []rune) int {
+ 	if len(r) == 2 && r[1] < utf8.RuneSelf {
+@@ -409,10 +435,58 @@
+ 	if len(r) == 1 && r[0] < utf8.RuneSelf {
+ 		c := byte(r[0]) | 0x20
+ 		if 'a' <= c && c <= 'z' {
++			if len(s)-pos >= 128 {
++				for end := pos + 16; pos < end; pos++ {
++					if s[pos] >= utf8.RuneSelf {
++						break
++					}
++					if s[pos]|0x20 == c {
++						return pos
++					}
++				}
++				pos = skipFolded(s, pos, c)
++			}
+ 			for pos < len(s) && s[pos] < utf8.RuneSelf && s[pos]|0x20 != c {
+ 				pos++
+ 			}
+ 		}
++	}
++	return pos
++}
++
++// skipFolded scans both ASCII cases and the full encoding of any
++// additional fold partner. A larger fold cycle falls back to decoding.
++// Bounded windows limit lookahead when one of the cases is frequent.
++func skipFolded[S string | []byte](s S, pos int, c byte) int {
++	upper := c - 'a' + 'A'
++	fold := unicode.SimpleFold(rune(c))
++	var extra string
++	if fold != rune(upper) {
++		if fold < utf8.RuneSelf || unicode.SimpleFold(fold) != rune(upper) {
++			return pos
++		}
++		extra = string(fold)
++	}
++	for size := 256; pos < len(s); size = min(4096, size*2) {
++		end := pos + min(size, len(s)-pos)
++		next := end
++		if n := runByteIndex(s[pos:next], c); n >= 0 {
++			next = pos + n
++		}
++		if n := runByteIndex(s[pos:next], upper); n >= 0 {
++			next = pos + n
++		}
++		if extra != "" {
++			// A candidate can straddle the end of the current block.
++			stop := next + min(len(s)-next, len(extra)-1)
++			if n := indexLiteral(s[pos:stop], extra); n >= 0 {
++				next = pos + n
++			}
++		}
++		if next < end {
++			return next
++		}
++		pos = end
+ 	}
+ 	return pos
+ }
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -194,10 +194,30 @@
+ 			present[s[i]] = true
+ 		}
+ 	}
+-	if distinct >= 2 && distinct <= 4 && len(lit) <= bytealg.MaxLen {
++	limit := 4
++	if len(lit) < 8 {
++		limit = 7
++	}
++	if distinct >= 2 && distinct <= limit && len(lit) <= bytealg.MaxLen {
+ 		for i := 0; i < len(lit); i++ {
+ 			if !present[lit[i]] {
+ 				return literalSample{}
++			}
++		}
++		// A small alphabet can contain every byte yet have no
++		// matches for a pair or a longer group. Try the same filters
++		// used by searchSample on 64 consecutive starting positions.
++		if len(lit) < 8 {
++			if len(lit) == 2 && pairString(s[mid:mid+65], 1, lit[0], lit[1]) < 0 {
++				return literalSample{hi: 1}
++			}
++			last := len(lit) - 1
++			for off := 1; off < last; off++ {
++				a, b, c, d := lit[0], lit[off], lit[last], lit[last-1]
++				if anchorString(s[mid:mid+64+last], last, a, b, c, d, byte(off)) < 0 &&
++					anchorString(s[:64+last], last, a, b, c, d, byte(off)) < 0 {
++					return literalSample{hi: last, mid: byte(off)}
++				}
+ 			}
+ 		}
+ 		return literalSample{hi: len(lit) - 1, native: true}
+@@ -322,7 +342,9 @@
+ 			return pos
+ 		}
+ 		pos++
+-		if delta < 8 {
++		// Short literals are cheap to verify in bulk. Switch earlier
++		// if the sampled filters keep returning false positives.
++		if delta < 8 || len(lit) < 8 && delta < 128 {
+ 			close++
+ 			if close == 4 {
+ 				break
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -439,3 +439,39 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralAlignment checks that a filter chosen for one alphabet can
++// still search a later region with frequent false positives or matches.
++func TestLiteralAlignment(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for _, tc := range []struct {
++		unit, lit string
++		hi        int
++		middle    byte
++	}{
++		{"01_", "00", 1, 0},
++		{"01_", "0010", 3, 1},
++		{"01_ABCD", "0010", 3, 1},
++		{"0011010100111", "0010", 3, 1},
++		{"0011010100111", "0010110", 6, 3},
++	} {
++		text := strings.Repeat(tc.unit, 8192)
++		sample := samplePair(text, tc.lit)
++		if sample.native || sample.hi != tc.hi || sample.mid != tc.middle {
++			t.Fatalf("filter for %q on repeated %q = %+v", tc.lit, tc.unit, sample)
++		}
++		for _, prefix := range []string{"", "0", "01", strings.Repeat("0!", 1024), strings.Repeat("00?", 4000), strings.Repeat("0010111", 1024), strings.Repeat("0011101", 2048)} {
++			for _, n := range []int{0, 1, 62, 63, 64, 65, 8190, 8191, 8192, 8193} {
++				s := prefix + strings.Repeat("?", n)
++				for _, tail := range []string{"", tc.lit, tc.lit[1:] + tc.lit} {
++					input := s + tail
++					if got, want := searchSample(input, tc.lit, sample), strings.Index(input, tc.lit); got != want {
++						t.Fatalf("search for %q after %d bytes = %d, want %d", tc.lit, len(s), got, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1601,6 +1601,10 @@
+ 		}
+ 		return
+ 	}
++	if tail := foldedRun(p); tail != nil {
++		re.plan = tail
++		return
++	}
+ 	if original.Op == syntax.OpLiteral && original.Flags&syntax.FoldCase != 0 {
+ 		if starts := foldedStarts(p, original.Rune); starts != nil {
+ 			re.plan = starts
+diff --git a/src/regexp/run.go b/src/regexp/run.go
+--- a/src/regexp/run.go
++++ b/src/regexp/run.go
+@@ -672,3 +672,78 @@
+ 	}
+ 	return pos
+ }
++
++// foldedTail identifies the final greedy range in the compiled program.
++type foldedTail *syntax.Inst
++
++// foldedRun recognizes a short sequence of literal runes followed by
++// a greedy ASCII range. Requiring a single path until the final loop
++// keeps the cost of a failed start bounded and excludes captures.
++func foldedRun(p *syntax.Prog) foldedTail {
++	i := &p.Inst[p.Start]
++	if i.Op != syntax.InstRune || len(i.Rune) != 1 || i.Rune[0] >= utf8.RuneSelf {
++		return nil
++	}
++	pc := i.Out
++	for n := 1; n <= 8; n++ {
++		j := &p.Inst[pc]
++		if j.Op == syntax.InstRune && len(j.Rune) == 2 && j.Rune[1] < utf8.RuneSelf {
++			if end, ok := greedyRun(p, pc); ok && p.Inst[end].Op == syntax.InstMatch {
++				return j
++			}
++			return nil
++		}
++		if (j.Op != syntax.InstRune && j.Op != syntax.InstRune1) || len(j.Rune) != 1 {
++			return nil
++		}
++		pc = j.Out
++	}
++	return nil
++}
++
++// searchFoldedRun retries at the next rune on a prefix mismatch. The
++// final range is greedy and cannot fail after consuming its first byte.
++func searchFoldedRun[S string | []byte](text S, pos int, prog *syntax.Prog, tail foldedTail) (int, int) {
++	first := &prog.Inst[prog.Start]
++	next := &prog.Inst[first.Out]
++	lo, span := byte(tail.Rune[0]), byte(tail.Rune[1]-tail.Rune[0])
++search:
++	for pos < len(text)-1 {
++		if len(text)-pos >= 64 && next.Op == syntax.InstRune1 && next.Rune[0] < utf8.RuneSelf {
++			pos = skipFoldedPair(text, pos, first, byte(next.Rune[0]))
++		} else {
++			pos = skipFirstRune(text, pos, first.Rune)
++		}
++		start := pos
++		at := pos
++		for inst := first; inst != tail; inst = &prog.Inst[inst.Out] {
++			if at >= len(text) {
++				return -1, 0
++			}
++			r, w := rune(text[at]), 1
++			if r >= utf8.RuneSelf {
++				switch v := any(text).(type) {
++				case string:
++					r, w = utf8.DecodeRuneInString(v[at:])
++				case []byte:
++					r, w = utf8.DecodeRune(v[at:])
++				}
++			}
++			if inst == first {
++				pos += w
++			}
++			if !inst.MatchRune(r) {
++				continue search
++			}
++			at += w
++		}
++		if at < len(text) && text[at]-lo <= span {
++			at++
++			for at < len(text) && text[at]-lo <= span {
++				at++
++			}
++			return start, at
++		}
++	}
++	return -1, 0
++}
