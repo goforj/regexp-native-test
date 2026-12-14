@@ -67,34 +67,50 @@ bootstrap() {
     sha256sum "$in/"{changes.patch,counted.patch,parser.patch,pair_guard_linux_test.go,check.sh}
     sha256sum "$work/stock/src/regexp/syntax/"{parse.go,simplify.go,compile.go}
     sha256sum "$in/"{guard-and-plan.patch,guarded.patch,repetition.patch,syntax_test.go}
-    if test "$SUITE" = distribution; then
-        apply_combined "$work/stock" probe
-        git -C "$work/stock" diff --check
-        git -C "$work/stock" apply --reverse --check "$in/guard-and-plan.patch"
-        (cd "$work/stock/src" && bash all.bash)
-        exit 0
-    fi
+    sha256sum "$in/"{density.patch,escape.patch,batching.patch,focused.py,scan.go}
+    test "$SUITE" = focused
     (cd "$work/stock/src" && ./make.bash)
-    if test "$SUITE" = timings; then
-        cd "$in"
-        source ./timings.sh
-        exit 0
-    fi
-    test "$SUITE" = panel
-    for side in trial probe; do
-        cp -a "$work/stock" "$work/$side"
-        apply_combined "$work/$side" "$side"
-    done
-    export SOURCE="$work/stock" TRIAL="$work/trial" doc="$work/doc"
-    fetch "$doc" AndrewSav/regex-benchmark 5e1b963694a3624be123c10e95554b5377a72090
-    rustc -vV
+    fetch "$work/rebar" BurntSushi/rebar 463d00f31887e84c38467805b9e3122c314b9521
     cd "$in"
-    source ./documents.sh
-    mkdir "$out/gosrc"
-    python3 source.py "$work" "$work/rebar" "$out/gosrc" gosrc
-    mkdir -p "$out/lists/source" "$out/lists/gosrc"
-    python3 prefix_cases.py "$work" "$out/lists"
-    python3 prefix_source.py "$work" "$work" "$out/lists/source"
-    GOSRC=1 python3 prefix_source.py "$work" "$work" "$out/lists/gosrc"
+    for side in stock fused clusters steady batching; do
+        if test "$side" != stock; then
+            cp -a "$work/stock" "$work/$side"
+            if test "$side" = batching; then
+                git -C "$work/$side" apply --whitespace=error "$in/batching.patch"
+            else
+                apply_combined "$work/$side" probe
+                if test "$side" != fused; then
+                    git -C "$work/$side" apply --whitespace=error "$in/density.patch"
+                    if test "$side" = steady; then
+                        git -C "$work/$side" apply --whitespace=error "$in/escape.patch"
+                    fi
+                fi
+            fi
+            git -C "$work/$side" diff --check
+        fi
+        (
+            export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
+            if test "$side" = clusters || test "$side" = steady; then
+                cp pair_guard_linux_test.go oracle_test.go "$GOROOT/src/regexp/"
+            fi
+            if test "$side" != stock; then
+                go test -count=1 regexp/...
+                go vet regexp/...
+                go test -count=1 -v -run '^Test(IgnoredCaptureRune|LiteralClusters|LiteralLead|LiteralGuard|LiteralRun)' regexp/...
+                for folder in regexp regexp/syntax; do
+                    for f in "$GOROOT/src/$folder/"*_test.go; do
+                        test -f "$work/stock/src/$folder/${f##*/}" || rm "$f"
+                    done
+                done
+            fi
+            go test -c -o "$work/$side.std" regexp
+            for suite in scan syntax gap; do
+                go test -c -o "$work/$side.$suite" "${suite}_test.go"
+            done
+            go build -o "$work/$side.warm" scan.go
+        )
+    done
+    export GOMAXPROCS=1
+    python3 focused.py
 }
 bootstrap

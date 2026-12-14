@@ -1,7 +1,7 @@
-name: Verify regexp compiler and sparse paths against Go and Rust
+name: Compare sparse literal searches and capture costs
 on:
   push:
-    branches: [validate-counted-compiler]
+    branches: [validate-literal-density]
 permissions:
   contents: read
 jobs:
@@ -13,27 +13,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: panel
+            suite: focused
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: panel
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: timings
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: timings
-          - runner: ubuntu-24.04
-            arch: amd64
-            os: linux
-            suite: distribution
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            os: linux
-            suite: distribution
+            suite: focused
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

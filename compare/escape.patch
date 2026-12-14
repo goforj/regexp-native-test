@@ -1,0 +1,38 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -51,23 +51,18 @@
+ 		return i, true
+ 	}
+ 	if i >= 512 {
+-		// A single close pair can occur even in a sparse input.
+-		// Switch only after two consecutive short gaps.
+-		near := false
+-		for {
+-			n := literalLead(s[i+1:end], lit[0])
+-			if n < 0 {
+-				return -1, true
+-			}
+-			i += 1 + n
+-			if string(s[i:i+len(lit)]) == lit {
+-				return i, true
+-			}
+-			if near && n < 64 {
+-				break
+-			}
+-			near = n < 64
++		// On sparse input, the standard search can skip most starts.
++		var next int
++		switch v := any(s).(type) {
++		case string:
++			next = strings.Index(v[i+1:], lit)
++		case []byte:
++			next = bytes.Index(v[i+1:], []byte(lit))
+ 		}
++		if next < 0 {
++			return -1, true
++		}
++		return i + 1 + next, true
+ 	}
+ 	off := len(lit) - 1
+ 	for off > 1 && lit[off] == lit[0] {
