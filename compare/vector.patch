@@ -1,0 +1,58 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -26,19 +26,15 @@
+ // literalLead skips long stretches without the leading byte. With a
+ // zero offset the pair scanner can test twice as many positions per load.
+ func literalLead[S string | []byte](s S, c byte) int {
+-	switch v := any(s).(type) {
+-	case string:
+-		if len(v) >= 512 {
++	if len(s) >= 512 && literalSIMD() {
++		switch v := any(s).(type) {
++		case string:
+ 			return pairString(v, 0, c, c)
+-		}
+-		return strings.IndexByte(v, c)
+-	case []byte:
+-		if len(v) >= 512 {
++		case []byte:
+ 			return pairBytes(v, 0, c, c)
+ 		}
+-		return bytes.IndexByte(v, c)
+ 	}
+-	return -1
++	return runByteIndex(s, c)
+ }
+ 
+ // filterLiteral tests two bytes per candidate. Only a full comparison
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+--- a/src/regexp/literal_filter_stub.go
++++ b/src/regexp/literal_filter_stub.go
+@@ -15,3 +15,6 @@
+ 
+ // filterLiteral leaves every candidate for the ordinary search.
+ func filterLiteral[S string | []byte](s S, lit string) (int, bool) { return 0, false }
++
++// literalLead uses the standard byte search without a pair scanner.
++func literalLead[S string | []byte](s S, c byte) int { return runByteIndex(s, c) }
+diff --git a/src/regexp/run.go b/src/regexp/run.go
+--- a/src/regexp/run.go
++++ b/src/regexp/run.go
+@@ -272,12 +272,13 @@
+ 		at++
+ 		for at < len(s) {
+ 			if s[at-1] != byte(c) {
+-				// Keep the final byte available for the second run.
+-				n := runByteIndex(s[at:len(s)-1], byte(c))
++				// Include the failed byte so the first skip preserves
++				// the input alignment. Leave a byte for the second run.
++				n := literalLead(s[at-1:len(s)-1], byte(c))
+ 				if n < 0 {
+ 					return -1, 0
+ 				}
+-				at += n + 1
++				at += n
+ 			}
+ 			if s[at]-lo <= hi-lo {
+ 				break

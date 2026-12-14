@@ -1,0 +1,20 @@
+diff --git a/src/regexp/run.go b/src/regexp/run.go
+--- a/src/regexp/run.go
++++ b/src/regexp/run.go
+@@ -272,12 +272,13 @@
+ 		at++
+ 		for at < len(s) {
+ 			if s[at-1] != byte(c) {
+-				// Keep the final byte available for the second run.
+-				n := runByteIndex(s[at:len(s)-1], byte(c))
++				// Include the failed byte so the first skip preserves
++				// the input alignment. Leave a byte for the second run.
++				n := runByteIndex(s[at-1:len(s)-1], byte(c))
+ 				if n < 0 {
+ 					return -1, 0
+ 				}
+-				at += n + 1
++				at += n
+ 			}
+ 			if s[at]-lo <= hi-lo {
+ 				break

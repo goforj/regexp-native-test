@@ -22,13 +22,13 @@ test "$(go env GOROOT)" = "$work/go"
 test "$(git -C "$work/go" rev-parse FETCH_HEAD)" = "$rev"
 echo "$rev"
 cd compare
-sha256sum paths.sh checks.py proof_test.go controls_test.go words_test.go scan.go used_test.go syntax_test.go paths-runs.patch paths-sample.patch go-865164.patch adapted.patch
+sha256sum paths.sh checks.py proof_test.go controls_test.go words_test.go scan.go used_test.go syntax_test.go paths-runs.patch aligned.patch vector.patch offset_test.go caller_test.go go-865164.patch adapted.patch
 sha256sum "$work/go/src/regexp/syntax/"{prog.go,regexp.go,parse.go,compile.go,regexp_test.go}
 export work out
 git init -q "$work/rebar"
 git -C "$work/rebar" fetch -q --depth=1 https://github.com/BurntSushi/rebar.git 463d00f31887e84c38467805b9e3122c314b9521
 git -C "$work/rebar" checkout -q FETCH_HEAD -- benchmarks/haystacks
-sides=(stock adapted runs sample)
+sides=(stock runs aligned vector)
 for side in "${sides[@]}"; do
     dir="$work/$side"
     cp -a "$work/go" "$dir"
@@ -36,10 +36,11 @@ for side in "${sides[@]}"; do
     if test "$side" != stock; then
         git -C "$dir" apply --whitespace=error "$PWD/go-865164.patch"
         git -C "$dir" apply --whitespace=error "$PWD/adapted.patch"
-        if test "$side" != adapted; then git -C "$dir" apply --whitespace=error "$PWD/paths-$side.patch"; fi
+        git -C "$dir" apply --whitespace=error "$PWD/paths-runs.patch"
+        if test "$side" != runs; then git -C "$dir" apply --whitespace=error "$PWD/$side.patch"; fi
         cp proof_test.go "$dir/src/regexp"
     fi
-    cp controls_test.go "$dir/src/regexp"
+    cp offset_test.go controls_test.go "$dir/src/regexp"
     cp used_test.go words_test.go "$dir/src/regexp/syntax"
     test "$(go env GOROOT)" = "$dir"
     if test "$side" != stock; then
@@ -51,15 +52,30 @@ for side in "${sides[@]}"; do
     if test "$side" != stock; then
         go test -count=1 -run '^Test(RunTransitions|SparseSamples|ByteRun|WordMembership|AssertionPairs|LiteralClusters)$' -v regexp/...
     fi
+    go test -count=1 -v -run '^TestRunOffsets$' regexp
     go test -count=1 regexp/...
     go vet regexp/...
+    # Include the same correctness and benchmark sources in every timing binary.
+    for p in regexp regexp/syntax; do
+        mkdir -p "$work/tests/$side/$p"
+        mv "$dir/src/$p/"*_test.go "$work/tests/$side/$p/"
+        cp "$work/go/src/$p/"*_test.go "$dir/src/$p/"
+    done
+    cp offset_test.go controls_test.go "$dir/src/regexp"
+    cp used_test.go words_test.go "$dir/src/regexp/syntax"
+    (cd "$dir/src" && sha256sum regexp/*_test.go regexp/syntax/*_test.go) > "$out/$side.tests"
+    cmp "$out/stock.tests" "$out/$side.tests"
+    go test -c -o "$dir/caller" caller_test.go
     go test -c -o "$dir/context" regexp/syntax
     go test -c -o "$dir/text" regexp
     go test -c -o "$dir/tree" syntax_test.go
     go build -o "$work/$side.warm" scan.go
-    for spec in 'context:regexp/syntax.BenchmarkIsWordChar' 'text:regexp.BenchmarkFindAllNoMatches'; do
+    for spec in 'caller:.*BenchmarkCaller.func1' 'context:regexp/syntax.BenchmarkIsWordChar' 'text:regexp.BenchmarkFindAllNoMatches'; do
         go tool objdump -s "^${spec#*:}$" "$dir/${spec%:*}" > "$out/$side.${spec%:*}.asm"
     done
+    go tool objdump -s 'BenchmarkCountWords.func1$' "$dir/context" > "$out/$side.count.asm"
+    test -s "$out/$side.caller.asm"
+    test -s "$out/$side.count.asm"
 done
 export GOMAXPROCS=1
 for i in {0..11}; do
@@ -69,8 +85,9 @@ for i in {0..11}; do
         side="${sides[k]}"
         {
             echo "round $i"
+            "$work/$side/caller" -test.run='^$' -test.bench='^BenchmarkCaller$' -test.benchmem -test.benchtime=60ms
             "$work/$side/context" -test.run='^$' -test.bench='^Benchmark(IsWordChar|EmptyOpContext|CountWords|Boundaries)$' -test.benchmem -test.benchtime=60ms
-            "$work/$side/text" -test.run='^$' -test.bench='^Benchmark(FindAllNoMatches|RunSearch)$' -test.benchmem -test.benchtime=60ms
+            "$work/$side/text" -test.run='^$' -test.bench='^Benchmark(FindAllNoMatches|RunSearch|Missing)$' -test.benchmem -test.benchtime=60ms
             "$work/$side/tree" -test.run='^$' -test.bench='^BenchmarkSyntax$/^Nested$/^Parse$' -test.benchmem -test.benchtime=60ms
         } >> "$out/$side.bench"
     done

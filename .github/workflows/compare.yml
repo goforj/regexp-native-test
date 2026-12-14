@@ -1,7 +1,7 @@
-name: Check regexp regressions and sparse and dense controls
+name: Check regexp alignment and matched benchmark inputs
 on:
   push:
-    branches: [validate-native-paths-1213]
+    branches: [validate-match-inputs-1213]
 permissions:
   contents: read
 jobs:

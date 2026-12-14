@@ -26,7 +26,7 @@ cases.extend([
     ('adjacent','a+[0-9]+',b'abcd'*60000+b'aaa345'),
     ('unicode-word',r'\bhello\b',('世界hello, hellox 👤 '*5000).encode())
 ])
-sides=['stock','adapted','runs','sample']
+sides=['stock','runs','aligned','vector']
 def run(side,name,mode):
     return sp.check_output([work/(side+'.warm'),work/name,work/(name+'.expr'),mode],timeout=40)
 def digest(b):return hashlib.sha256(b).hexdigest()
