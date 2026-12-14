@@ -1,0 +1,234 @@
+diff --git a/src/regexp/common_test.go b/src/regexp/common_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/common_test.go
+@@ -0,0 +1,92 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"math/rand/v2"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestCommonRun compares the start recovered after a successful suffix
++// with the unfiltered machine, including captures after the literal.
++func TestCommonRun(t *testing.T) {
++	for _, expr := range []string{
++		"[ab]+abc|[ab]+xyz", "[ab]+xyz|[ab]+abc",
++		"[ab]+abc(123)|[ab]+xyz(45)", "[ab]+abc(123)|[ab]+abc",
++		"[ab]+abc|[ab]+aaa|[ab]+xyz", "[ab]+aaa|[ab]+abc|[ab]+xyz",
++		"[^!]+abc|[^!]+xyz", "[a-z]+abc$|[a-z]+xyz",
++		"\\pL+herloc\\pL+|\\pL+olme\\pL+", "[a-z]+(?i:abc)|[a-z]+(?i:xyz)",
++	} {
++		re := MustCompile(expr)
++		f, ok := re.plan.(*startFilter)
++		if !ok || !f.common {
++			t.Errorf("missing common run for %s", expr)
++			continue
++		}
++		re.maxBitStateLen = 0
++		ref := *re
++		ref.plan = nil
++		rng := rand.New(rand.NewPCG(419, 1729))
++		parts := []string{"aa", "bb", "xyz", "abc", "123", "45", "AA", "XYZ", "Ж", "Holmes", "!", "\xff", "\xc2", "\x80", "aabc", "herloc", "olme", "界"}
++		for j := range 512 {
++			var text strings.Builder
++			if j%4 == 0 {
++				text.WriteString(strings.Repeat(parts[j%len(parts)], 136))
++			}
++			for range 18 {
++				text.WriteString(parts[rng.IntN(len(parts))])
++			}
++			s := text.String()
++			data := []byte(s)
++			pos := rng.IntN(len(s) + 1)
++			if j%3 == 0 {
++				pos = 0
++			}
++			re.longest, ref.longest = j%2 == 0, j%2 == 0
++			for _, ncap := range []int{0, 2, re.matchcap} {
++				want := ref.find(nil, nil, s, pos, ncap, nil)
++				for _, got := range [][]int{re.find(nil, nil, s, pos, ncap, nil), re.find(nil, data, "", pos, ncap, nil)} {
++					if !reflect.DeepEqual(got, want) {
++						t.Fatalf("%q at %d in %q longest %t got %v want %v", expr, pos, s, re.longest, got, want)
++					}
++				}
++			}
++			if j%16 == 0 && !reflect.DeepEqual(re.FindAllStringSubmatchIndex(s, -1), ref.FindAllStringSubmatchIndex(s, -1)) {
++				t.Fatalf("iteration mismatch for %q in %q", expr, s)
++			}
++		}
++	}
++}
++
++// TestUnsharedRun requires verification from the original candidate for
++// different classes, optional prefixes, captures and leading assertions.
++func TestUnsharedRun(t *testing.T) {
++	for _, expr := range []string{
++		"[ab]+xyz|[ac]+abc", "[ab]*xyz|[ab]+abc", "[ab]+xyz|abc",
++		"([ab]+)xyz|[ab]+abc", "\\b[ab]+xyz|[ab]+abc", "[ab]+?xyz|[ab]+abc",
++		"[ab]+.abc|[ab]+xyz", "[ab]+[ab]+abc|[ab]+xyz", "[ab]+aa|[ab]+xyz",
++	} {
++		re := MustCompile(expr)
++		if f, ok := re.plan.(*startFilter); ok && f.common {
++			t.Errorf("unproved common run for %s", expr)
++		}
++	}
++}
++
++// TestCommonRunWindow checks that narrow alphabets keep the existing
++// initial-window filter and still obey branch priority.
++func TestCommonRunWindow(t *testing.T) {
++	for _, expr := range []string{"[ab]+abc|[ab]+aaa", "[ab]+aaa|[ab]+abc"} {
++		re := MustCompile(expr)
++		if re.window.size == 0 {
++			t.Fatalf("%q has no initial window", expr)
++		}
++		for _, s := range []string{"aaaaabc", "!aaabc", "ababc", strings.Repeat("a", 16000) + "bc"} {
++			checkSearch(t, re, s)
++		}
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -207,6 +207,7 @@
+ 	} else {
+ 		flag = i.context(pos)
+ 	}
++	from := pos
+ 	window := m.re.window
+ 	starts, _ := m.re.plan.(*startFilter)
+ 	if g, ok := m.re.plan.(*gapSearch); ok {
+@@ -288,6 +289,14 @@
+ 		runq, nextq = nextq, runq
+ 	}
+ 	m.clear(nextq)
++	if m.matched && len(m.matchcap) > 0 && starts != nil && starts.common && search {
++		switch in := i.(type) {
++		case *inputString:
++			m.matchcap[0] = extendRun(in.str, from, m.matchcap[0], starts.run)
++		case *inputBytes:
++			m.matchcap[0] = extendRun(in.str, from, m.matchcap[0], starts.run)
++		}
++	}
+ 	return m.matched
+ }
+ 
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -1564,6 +1564,7 @@
+ 	op := p.Inst[p.Start].Op
+ 	if re.minInputLen >= 3 && (op == syntax.InstAlt || op == syntax.InstCapture || op == syntax.InstRuneAny || op == syntax.InstRuneAnyNotNL || op == syntax.InstEmptyWidth || (op == syntax.InstRune && len(p.Inst[p.Start].Rune) == 1)) {
+ 		if starts := compileStarts(p); starts != nil {
++			starts.common = starts.run != nil && starts.skip == 0 && commonRun(original)
+ 			re.plan = starts
+ 			return
+ 		}
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -21,6 +21,7 @@
+ 	skip   int          // maximum fixed runes after the leading run
+ 	upper  [2][16]byte  // high nibbles of the last two samples
+ 	tables [4][16]byte  // three low nibbles and the first high nibble
++	common bool         // every branch begins with the same mandatory class run
+ }
+ 
+ // foldedStarts handles a single literal without walking alternatives
+@@ -250,13 +251,86 @@
+ 	return at, next
+ }
+ 
++// commonRun requires a class followed immediately by the sampled literal
++// on every branch. compileStarts has already checked that all repeated
++// classes agree. In particular there is no initial assertion or capture
++// whose result would depend on where in the run we start.
++func commonRun(x *syntax.Regexp) bool {
++	if x.Op != syntax.OpAlternate {
++		return false
++	}
++	for _, branch := range x.Sub {
++		if branch.Op != syntax.OpConcat || len(branch.Sub) < 2 {
++			return false
++		}
++		head, lit := branch.Sub[0], branch.Sub[1]
++		if head.Op != syntax.OpPlus || head.Flags&syntax.NonGreedy != 0 || head.Sub[0].Op != syntax.OpCharClass ||
++			lit.Op != syntax.OpLiteral || len(lit.Rune) < 3 {
++			return false
++		}
++	}
++	return true
++}
++
++// candidateStart leaves one rune of a shared leading run for the matcher.
++// No earlier end of the run could satisfy the literal filter. Extending a
++// successful start to the left cannot change the priority of the branches.
++func candidateStart[S string | []byte](s S, pos int, f *startFilter) (int, int) {
++	if !f.common {
++		return earliestStart(s, pos, f)
++	}
++	at, _ := nextStart(s, pos, f)
++	if at <= pos {
++		return at, at + 1
++	}
++	_, w := previousRune(s[pos:at])
++	return at - w, at + 1
++}
++
++// previousRune respects the lower bound even when a search starts
++// inside a malformed UTF-8 sequence.
++func previousRune[S string | []byte](s S) (rune, int) {
++	if c := s[len(s)-1]; c < utf8.RuneSelf {
++		return rune(c), 1
++	}
++	switch v := any(s).(type) {
++	case string:
++		return utf8.DecodeLastRuneInString(v)
++	case []byte:
++		return utf8.DecodeLastRune(v)
++	}
++	return utf8.RuneError, 1
++}
++
++// extendRun recovers the leftmost start once per successful search.
++// Examining the run on every rejected candidate could take quadratic time.
++func extendRun[S string | []byte](s S, pos, at int, class *syntax.Inst) int {
++	if len(class.Rune) == 2 && class.Rune[1] < utf8.RuneSelf {
++		lo, hi := byte(class.Rune[0]), byte(class.Rune[1])
++		for at > pos && s[at-1]-lo <= hi-lo {
++			at--
++		}
++		return at
++	}
++	var last rune = -1
++	for at > pos {
++		r, w := previousRune(s[pos:at])
++		if r != last && !class.MatchRune(r) {
++			break
++		}
++		at -= w
++		last = r
++	}
++	return at
++}
++
+ // index leaves readers on their existing sequential path.
+ func (f *startFilter) index(i input, pos int) (int, int) {
+ 	switch in := i.(type) {
+ 	case *inputString:
+-		return earliestStart(in.str, pos, f)
++		return candidateStart(in.str, pos, f)
+ 	case *inputBytes:
+-		return earliestStart(in.str, pos, f)
++		return candidateStart(in.str, pos, f)
+ 	}
+ 	return pos, pos
+ }
