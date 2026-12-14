@@ -1,0 +1,130 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -425,7 +425,7 @@
+ 		}
+ 	}
+ 
+-	if len(s)-pos >= 64 && (prevMatchEnd < 0 || re.plan == nil) {
++	if len(s)-pos >= 64 {
+ 		pos = re.skipStart(nil, s, pos)
+ 		if pos == len(s) {
+ 			return nil
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -176,6 +176,11 @@
+ 	infix, _ := m.re.plan.(*infixFilter)
+ 	search := (infix != nil || starts != nil || m.re.prefix != "" || window.size != 0) && i.canCheckPrefix()
+ 	next := pos
++	// Adjacent matches can start right at the previous match end.
++	// Try that position before scanning for another required literal.
++	if infix != nil && pos > 0 {
++		next++
++	}
+ 	for {
+ 		if !runq.used {
+ 			if startCond&syntax.EmptyBeginText != 0 && pos != 0 {
+diff --git a/src/regexp/iterator_state_test.go b/src/regexp/iterator_state_test.go
+--- a/src/regexp/iterator_state_test.go
++++ b/src/regexp/iterator_state_test.go
+@@ -185,3 +185,48 @@
+ 		}
+ 	}
+ }
++
++// TestIteratorLargeInfix checks retained captures, nested iteration, early
++// termination and changes to the regexp while an iterator owns the NFA.
++func TestIteratorLargeInfix(t *testing.T) {
++	s := strings.Repeat("Xxab", 12000)
++	for _, expr := range []string{"[A-Z]x(a|ab)+", "[A-Z]x(a|ab)*", "[A-Z]x(a)?(b)", "[A-Z]x(a|ab)+$"} {
++		re := MustCompile(expr)
++		if f, ok := re.plan.(*infixFilter); !ok || f.minRunes != 0 || f.runs != nil || len(s) < re.maxBitStateLen {
++			t.Fatalf("expected an infix filter on large input for %q", expr)
++		}
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			for _, n := range []int{1, 2, 3, -1} {
++				got := re.FindAllStringSubmatchIndex(s, n)
++				want := re.FindAllSubmatchIndex([]byte(s), n)
++				if !reflect.DeepEqual(got, want) {
++					t.Fatalf("%q limit=%d longest=%v got %d results, want %d", expr, n, longest, len(got), len(want))
++				}
++			}
++		}
++	}
++	re := MustCompile("[A-Z]x(a|ab)+")
++	var got [][]int
++	for m := range re.AllStringSubmatchIndex(s) {
++		got = append(got, m)
++		switch len(got) {
++		case 1:
++			re.Longest()
++			if nested := re.FindAllStringSubmatchIndex(s, 2); !reflect.DeepEqual(nested, [][]int{{0, 4, 2, 4}, {4, 8, 6, 8}}) {
++				t.Fatalf("nested results %v", nested)
++			}
++		case 2:
++			if err := re.UnmarshalText([]byte("(b)")); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if len(got) == 3 {
++			break
++		}
++	}
++	want := [][]int{{0, 3, 2, 3}, {4, 8, 6, 8}, {11, 12, 11, 12}}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("results after callback %v, want %v", got, want)
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -786,6 +786,15 @@
+ 		if len(s) != 0 {
+ 			back = re.stringState(s, max, ncap)
+ 		}
++		// Reuse the NFA queues across large infix searches. Each
++		// match still starts with empty queues and fresh captures.
++		var m *machine
++		if f, ok := re.plan.(*infixFilter); ok && f.runs == nil && f.minRunes == 0 &&
++			max != 1 && len(s) > 0 && len(s) >= re.maxBitStateLen && re.onepass == nil {
++			m = re.get()
++			m.init(ncap)
++			m.inputs.newString(s)
++		}
+ 		var matches []int
+ 		for pos, prevMatchEnd := 0, -1; pos <= end; {
+ 			if back != nil && re.prog != prog {
+@@ -794,7 +803,20 @@
+ 				freeBitState(back)
+ 				back, matches = nil, nil
+ 			}
+-			if back != nil {
++			if m != nil && re.prog != prog {
++				// A replacement program can use a different pool.
++				m, matches = nil, nil
++			}
++			if m != nil {
++				start := pos
++				if len(s)-pos >= 64 {
++					start = re.skipStart(nil, s, pos)
++				}
++				if !m.match(&m.inputs.string, start) {
++					break
++				}
++				matches = m.matchcap
++			} else if back != nil {
+ 				matches = re.nextBacktrack(back, s, pos, prevMatchEnd)
+ 			} else {
+ 				matches = re.find(nil, b, s, pos, ncap, matches[:0])
+@@ -846,6 +868,9 @@
+ 		if back != nil {
+ 			freeBitState(back)
+ 		}
++		if m != nil && re.prog == prog {
++			re.put(m)
++		}
+ 	}
+ }
+ 
