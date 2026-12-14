@@ -1,0 +1,155 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -16,7 +16,9 @@
+ 
+ import (
+ 	"regexp/syntax"
++	"strings"
+ 	"sync"
++	"unicode/utf8"
+ )
+ 
+ // A job is an entry on the backtracker's job stack. It holds
+@@ -301,6 +303,40 @@
+ 	return longest && len(b.matchcap) > 1 && b.matchcap[1] >= 0
+ }
+ 
++// backtrackPrefix checks the beginning of the expression when the
++// program starts with the same literal bytes. The backtracker can
++// then skip those instructions after its prefix search succeeds.
++func (re *Regexp) backtrackPrefix() (string, bool) {
++	pc := uint32(re.prog.Start)
++	i := &re.prog.Inst[pc]
++	n := 0
++	for i.Op == syntax.InstRune1 && len(i.Rune) == 1 {
++		r, width := utf8.DecodeRuneInString(re.expr[n:])
++		if r != i.Rune[0] || r == utf8.RuneError {
++			break
++		}
++		n += width
++		pc = i.Out
++		i = &re.prog.Inst[pc]
++	}
++	// A program of at most maxBacktrackProg instructions consumes at
++	// most maxBacktrackProg * utf8.UTFMax bytes before its first branch.
++	re.prefixSkip = uint16(n)
++	re.prefixEnd = pc
++
++	// The required prefix can extend beyond a capture or include
++	// escapes. Let Prog.Prefix build it in full in those cases.
++	for i.Op == syntax.InstCapture || i.Op == syntax.InstNop {
++		i = &re.prog.Inst[i.Out]
++	}
++	if len(i.Rune) == 1 {
++		return re.prog.Prefix()
++	}
++	// A caller may retain LiteralPrefix after dropping the Regexp.
++	// Avoid keeping the entire input to Compile alive in that case.
++	return strings.Clone(re.expr[:n]), i.Op == syntax.InstMatch
++}
++
+ // backtrack runs a backtracking search of prog on the input starting at pos.
+ func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []int) []int {
+ 	startCond := re.cond
+@@ -348,7 +384,8 @@
+ 			if len(b.cap) > 0 {
+ 				b.cap[0] = pos
+ 			}
+-			if re.tryBacktrack(b, i, uint32(re.prog.Start), pos) {
++			// Keep pos for capture zero and for overlapping attempts.
++			if re.tryBacktrack(b, i, re.prefixEnd, pos+int(re.prefixSkip)) {
+ 				// Match must be leftmost; done.
+ 				goto Match
+ 			}
+diff --git a/src/regexp/prefix_check_test.go b/src/regexp/prefix_check_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/prefix_check_test.go
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"testing"
++)
++
++// TestBacktrackPrefix verifies captures, repeated starts and the distinction
++// between a literal RuneError and malformed bytes at every starting offset.
++func TestBacktrackPrefix(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		skip int
++	}{
++		{"a(a+b+)b", 1}, {"a+(bc)", 1}, {"(foo)bar", 0}, {"foo(bar)", 3},
++		{"(a+)b", 0}, {"(a)+b", 0}, {"((a?)*)b", 0}, {"(a|xy)+b", 0},
++		{"界界([0-9]+)", 6}, {"a🌳(x)", 5}, {"é(é)b", 2}, {"界(?:a|b)+", 3},
++		{"abc", 3}, {"foo界(bar)", 6}, {"界abc", 6}, {"a(?:bc)?d", 1},
++		{"a(?:bc|bd)+", 1}, {"(?i:foo)", 0}, {"foo(?i:bar)", 3},
++		{"a()b", 1}, {"ab(cd|c)", 2}, {"aa(ab|x)", 2}, {"a+?", 1},
++		{"aa(?:a+?b|x)", 2}, {"abc$", 3}, {"foo\\b", 3},
++		{"a\\x{fffd}b", 1}, {"a\\x{d800}b", 1}, {"\\x{d800}b", 0}, {"", 0},
++		{`a\\b`, 2}, {`a\x62c`, 1}, {`[a]b`, 0}, {`(?:a)b`, 0}, {"a�b", 1}, {"a(b)c", 1},
++		{"a(?i:b)c", 1}, {"a(?:b)c", 1}, {"αβγδ", 8}, {"([ab])", 0}, {"a(?:)b", 1},
++	} {
++		re := MustCompile(tc.expr)
++		if re.onepass != nil || int(re.prefixSkip) != tc.skip {
++			t.Errorf("%q: got skip %d, want %d", tc.expr, re.prefixSkip, tc.skip)
++		}
++		if prefix, complete := re.prog.Prefix(); re.prefix != prefix || re.prefixComplete != complete {
++			t.Fatalf("%q: prefix %q, %v, want %q, %v", tc.expr, re.prefix, re.prefixComplete, prefix, complete)
++		}
++		ref := *re
++		ref.prefixEnd, ref.prefixSkip = uint32(re.prog.Start), 0
++		for _, text := range []string{"", "a", "aaaa", "xaaaabbb", "aaaax", "axaaaab", "abd", "abc", "abcd", "abdbcd", "xfoobar", "FOObar", "foobAR", "foo!", "foo界bar", "界界界123", "aaaxyb", "a🌳x", "ééb", "界aaa", "a\xff界界123", "界abc", "a\xffb", "a�b", "�b", "\x80abc\xc0aab", "xabcabc"} {
++			for _, longest := range []bool{false, true} {
++				re.longest, ref.longest = longest, longest
++				for pos := 0; pos <= len(text); pos++ {
++					for _, n := range []int{0, 2, re.prog.NumCap} {
++						want := ref.find(nil, nil, text, pos, n, nil)
++						got := re.find(nil, nil, text, pos, n, nil)
++						raw := re.find(nil, []byte(text), "", pos, n, nil)
++						if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(raw, want) {
++							t.Fatalf("%q on %q, pos=%d ncap=%d longest=%v: got %v, %v, want %v", tc.expr, text, pos, n, longest, got, raw, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -86,11 +86,12 @@
+ 	prefix         string         // required prefix in unanchored matches
+ 	prefixBytes    []byte         // prefix, as a []byte
+ 	prefixRune     rune           // first rune in prefix
+-	prefixEnd      uint32         // pc for last rune in prefix
++	prefixEnd      uint32         // pc after the skippable prefix
+ 	mpool          int            // pool for machines
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	prefixSkip     uint16         // bytes verified before the first capture in the backtracker
+ 	minInputLen    int            // minimum length of the input in bytes
+ 
+ 	// This field can be modified by the Longest method,
+@@ -192,8 +193,12 @@
+ 		minInputLen: minInputLen(re),
+ 	}
+ 	if regexp.onepass == nil {
+-		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
++		if regexp.maxBitStateLen > 0 {
++			regexp.prefix, regexp.prefixComplete = regexp.backtrackPrefix()
++		} else {
++			regexp.prefix, regexp.prefixComplete = prog.Prefix()
++		}
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+ 	}

@@ -1,0 +1,112 @@
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -266,13 +266,11 @@
+ 	return a
+ }
+ 
+-// searchCounted reads each maximal class run once. A bounded repetition
+-// can end in the middle of a run unless it requires a word boundary.
++// searchCounted considers one maximal class run at a time. Without a
++// trailing boundary a bounded repetition can end in the middle of a run.
+ func searchCounted[S string | []byte](a *atomSearch, s S, pos int, exists bool) (int, int) {
+-	if a.word && pos > 0 && syntax.IsWordChar(rune(s[pos-1])) {
+-		for pos < len(s) && syntax.IsWordChar(rune(s[pos])) {
+-			pos++
+-		}
++	if a.word {
++		return searchWhole(s, pos, a.min, a.max)
+ 	}
+ 	start, n := pos, 0
+ 	for pos < len(s) {
+@@ -297,7 +295,7 @@
+ 		if ok {
+ 			n++
+ 			pos += w
+-			if !a.word && (n == a.max || exists && n >= a.min) {
++			if n == a.max || exists && n >= a.min {
+ 				return start, pos
+ 			}
+ 			continue
+@@ -313,3 +311,42 @@
+ 	}
+ 	return -1, 0
+ }
++
++// searchWhole checks whole ASCII words. Even on malformed input no
++// UTF-8 continuation byte can start or extend an ASCII word.
++func searchWhole[S string | []byte](s S, pos, minLen, maxLen int) (int, int) {
++	if pos > 0 && syntax.IsWordChar(rune(s[pos-1])) {
++		// A search starting inside a word must skip the rest of it.
++		for pos < len(s) && syntax.IsWordChar(rune(s[pos])) {
++			pos++
++		}
++	}
++	for pos <= len(s)-minLen {
++		start := pos
++		if minLen >= 4 {
++			// A separator rules out all earlier starts in this window.
++			// Any overlap with the next window is all word bytes, so
++			// each byte participates in at most two backward scans.
++			i := pos + minLen - 1
++			for i >= pos && syntax.IsWordChar(rune(s[i])) {
++				i--
++			}
++			if i >= pos {
++				pos = i + 1
++				continue
++			}
++			pos += minLen
++		}
++		for pos < len(s) && syntax.IsWordChar(rune(s[pos])) {
++			pos++
++		}
++		if pos-start >= minLen && (maxLen < 0 || pos-start <= maxLen) {
++			return start, pos
++		}
++		if pos == len(s) {
++			break
++		}
++		pos++
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/word_min_test.go b/src/regexp/word_min_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/word_min_test.go
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestWordMinimum compares exact, bounded and unbounded whole words
++// at every byte offset, including malformed text and multibyte runes.
++func TestWordMinimum(t *testing.T) {
++	for _, expr := range []string{`\b\w{4,6}\b`, `\b\w{4,}\b`, `\b\w{12,}\b`, `\b\w{1,5}\b`, `\b\w+\b`, `\b\w{3}\b`, `\b\w{2,5}\b`, `\b[0-9A-Z_a-z]{2,}\b`} {
++		re := MustCompile(expr)
++		if a, ok := re.plan.(*atomSearch); !ok || !a.word {
++			t.Fatalf("missing counted word plan for %q: %T", expr, re.plan)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, s := range []string{"", "a", "B Foo BadZ Foo.Abcdefgh Bla", "a b12 a0b12 c3456 z01 2a33", "abcdef abc é界\xff\x80abc\xfe0123 01234", "_A1.B_1 0Abc abXYZ _ 23.55", "one twelve_bytes more twelve_bytesx", strings.Repeat("!", 64) + "abcdefghijkl" + strings.Repeat("-", 66) + "abc", strings.Repeat("a", 130) + " a1.a22 x0_ Abc"} {
++			raw := []byte(s)
++			for pos := 0; pos <= len(s); pos++ {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, 2, nil), want) || !reflect.DeepEqual(re.find(nil, raw, "", pos, 2, nil), want) {
++					t.Fatalf("%q in %q at %d, want %v", expr, s, pos, want)
++				}
++			}
++			checkSearch(t, re, s)
++		}
++	}
++}

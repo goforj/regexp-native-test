@@ -1,0 +1,67 @@
+diff --git a/src/regexp/atom.go b/src/regexp/atom.go
+--- a/src/regexp/atom.go
++++ b/src/regexp/atom.go
+@@ -18,6 +18,7 @@
+ 	ascii         [16]byte
+ 	empty, repeat bool
+ 	leads         bool // ascii indexes UTF-8 leading bytes instead of ASCII
++	singleLead    byte // common first UTF-8 byte, or zero if there are several
+ 	min, max      int
+ 	word          bool
+ 	short         *[32]uint64
+@@ -55,6 +56,9 @@
+ 	// bytes can start a match. Reuse the otherwise empty ASCII table.
+ 	if !empty && inst.Op == syntax.InstRune && len(inst.Rune) >= 2 && inst.Rune[0] >= utf8.RuneSelf && !inst.MatchRune(utf8.RuneError) {
+ 		a.leads = true
++		if c := classLead(inst.Rune[0]); c == classLead(inst.Rune[len(inst.Rune)-1]) {
++			a.singleLead = c
++		}
+ 		for i := 0; i < len(inst.Rune); i += 2 {
+ 			lo, hi := classLead(inst.Rune[i]), classLead(inst.Rune[i+1])
+ 			for c := lo; c <= hi; c++ {
+@@ -111,7 +115,15 @@
+ 			pos++
+ 			// Short gaps between matches rarely repay vector setup.
+ 			if pos-last >= 64 && len(s)-pos >= 64 {
+-				pos = skipLeads(s, pos, &a.ascii)
++				if a.singleLead != 0 {
++					n := runByteIndex(s[pos:], a.singleLead)
++					if n < 0 {
++						break
++					}
++					pos += n
++				} else {
++					pos = skipLeads(s, pos, &a.ascii)
++				}
+ 				last = pos
+ 			}
+ 			continue
+diff --git a/src/regexp/lead_test.go b/src/regexp/lead_test.go
+--- a/src/regexp/lead_test.go
++++ b/src/regexp/lead_test.go
+@@ -62,3 +62,25 @@
+ 		}
+ 	}
+ }
++
++// TestSingleLead checks classes on both sides of a UTF-8 lead boundary,
++// including truncated sequences and false hits before a real match.
++func TestSingleLead(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		lead byte
++	}{
++		{"∞|✓", 0xe2}, {"[α-ο]+", 0xce}, {"[α-ω]+", 0}, {"[☀-⛅]+", 0xe2}, {"[🐈🐶]+", 0xf0}, {"[\\x{80}-\\x{bf}]", 0xc2}, {"[\\x{80}-\\x{c0}]", 0},
++	} {
++		re := MustCompile(tc.expr)
++		a, ok := re.plan.(*atomSearch)
++		if !ok || a.singleLead != tc.lead {
++			t.Fatalf("%s: got %#v, want lead %x", tc.expr, re.plan, tc.lead)
++		}
++		for _, n := range []int{0, 7, 8, 9, 63, 64, 65, 127, 128, 129, 512} {
++			for _, tail := range []string{"", "\xe2", "\xf0\x90", "αβ", "🐈🐶", "∞✓∞", "☀⛅", "\xc2\x80\xc2\xbf", "\xe2\x80\x80\xe2\xff✓"} {
++				checkSearch(t, re, "\xce\xff"+strings.Repeat(".", n)+tail)
++			}
++		}
++	}
++}
