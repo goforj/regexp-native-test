@@ -117,7 +117,7 @@ cases.extend([
     ('capture-pair','[A-Z]x(a|ab)*',b'XxXxaXxab'*1024),
     ('nullable-run','[ab]*xy(a|ab)+',b'xyaxaaxyaxyab'*512),
     ('word-assert',r'\b[A-Z]x(?:a|ab)+',b' Xxa Xxab'*1024),
-    ('non-ascii','[A-Z界]x(?:a|ab)+',('Xxa界xab'*512).encode()),
+    ('infix-non-ascii','[A-Z界]x(?:a|ab)+',('Xxa界xab'*512).encode()),
     ('dense-class','[a-z]+x(?:a|ab)+',b'xa'*4096),
     ('adjoining','[a-c]{1,4}xy(?:a|ab)+',b'axyaaaxyab'*512),
     ('newline-class','[A-Z]x.*q',b'Xxaq\nXxzq\n'*1024),
