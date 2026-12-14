@@ -1,0 +1,232 @@
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -771,116 +771,122 @@
+ 		if max == 0 || len(s)+len(b) < re.minInputLen {
+ 			return
+ 		}
+-		var end int
+-		if b == nil {
+-			end = len(s)
++		re.yieldMatches(s, b, max, submatch, yield)
++	}
++}
++
++// yieldMatches keeps the interpreter state off the stack until the
++// input is long enough to contain a match.
++func (re *Regexp) yieldMatches(s string, b []byte, max int, submatch bool, yield func([]int) bool) {
++	var end int
++	if b == nil {
++		end = len(s)
++	} else {
++		end = len(b)
++	}
++	ncap := 2
++	if submatch {
++		ncap = re.prog.NumCap
++	}
++	prog := re.prog
++	var back *bitState
++	if len(s) != 0 {
++		back = re.stringState(s, max, ncap)
++	}
++	// Reuse the NFA queues across large infix searches. Each
++	// match still starts with empty queues and fresh captures.
++	var m *machine
++	if f, ok := re.plan.(*infixFilter); ok && f.runs == nil && f.minRunes == 0 &&
++		max != 1 && len(s) > 0 && len(s) >= re.maxBitStateLen && re.onepass == nil {
++		m = re.get()
++		m.init(ncap)
++		m.inputs.newString(s)
++	}
++	var matches []int
++	lo, hi := 0, 0
++	if len(s) >= 32768 && max != 1 && ncap <= 2 && re.prefixComplete && re.plan == nil && re.onepass == nil && useLiteralFilter(len(s), re.prefix) {
++		lo, hi = samplePair(s, re.prefix)
++	}
++	for pos, prevMatchEnd := 0, -1; pos <= end; {
++		if back != nil && re.prog != prog {
++			// A callback can replace the program. The visit marks
++			// and the result buffer both belong to the old one.
++			freeBitState(back)
++			back, matches = nil, nil
++		}
++		if m != nil && re.prog != prog {
++			// A replacement program can use a different pool.
++			m, matches = nil, nil
++		}
++		if hi != 0 && re.prog == prog && len(s)-pos >= 128 {
++			at := searchSample(s[pos:], re.prefix, lo, hi)
++			if at < 0 {
++				break
++			}
++			matches = append(matches[:0], pos+at, pos+at+len(re.prefix))
++		} else if m != nil {
++			start := pos
++			if len(s)-pos >= 64 {
++				start = re.skipStart(nil, s, pos)
++			}
++			if !m.match(&m.inputs.string, start) {
++				break
++			}
++			matches = m.matchcap
++		} else if back != nil {
++			matches = re.nextBacktrack(back, s, pos, prevMatchEnd)
+ 		} else {
+-			end = len(b)
+-		}
+-		ncap := 2
+-		if submatch {
+-			ncap = re.prog.NumCap
+-		}
+-		prog := re.prog
+-		var back *bitState
+-		if len(s) != 0 {
+-			back = re.stringState(s, max, ncap)
+-		}
+-		// Reuse the NFA queues across large infix searches. Each
+-		// match still starts with empty queues and fresh captures.
+-		var m *machine
+-		if f, ok := re.plan.(*infixFilter); ok && f.runs == nil && f.minRunes == 0 &&
+-			max != 1 && len(s) > 0 && len(s) >= re.maxBitStateLen && re.onepass == nil {
+-			m = re.get()
+-			m.init(ncap)
+-			m.inputs.newString(s)
+-		}
+-		var matches []int
+-		lo, hi := 0, 0
+-		if len(s) >= 32768 && max != 1 && ncap <= 2 && re.prefixComplete && re.plan == nil && re.onepass == nil && useLiteralFilter(len(s), re.prefix) {
+-			lo, hi = samplePair(s, re.prefix)
+-		}
+-		for pos, prevMatchEnd := 0, -1; pos <= end; {
+-			if back != nil && re.prog != prog {
+-				// A callback can replace the program. The visit marks
+-				// and the result buffer both belong to the old one.
+-				freeBitState(back)
+-				back, matches = nil, nil
+-			}
+-			if m != nil && re.prog != prog {
+-				// A replacement program can use a different pool.
+-				m, matches = nil, nil
+-			}
+-			if hi != 0 && re.prog == prog && len(s)-pos >= 128 {
+-				at := searchSample(s[pos:], re.prefix, lo, hi)
+-				if at < 0 {
+-					break
+-				}
+-				matches = append(matches[:0], pos+at, pos+at+len(re.prefix))
+-			} else if m != nil {
+-				start := pos
+-				if len(s)-pos >= 64 {
+-					start = re.skipStart(nil, s, pos)
+-				}
+-				if !m.match(&m.inputs.string, start) {
+-					break
+-				}
+-				matches = m.matchcap
+-			} else if back != nil {
+-				matches = re.nextBacktrack(back, s, pos, prevMatchEnd)
++			matches = re.find(nil, b, s, pos, ncap, matches[:0])
++		}
++		if len(matches) == 0 {
++			break
++		}
++
++		accept := true
++		if matches[1] == pos {
++			// We've found an empty match.
++			if matches[0] == prevMatchEnd {
++				// We don't allow an empty match right
++				// after a previous match, so ignore it.
++				accept = false
++			}
++			var width int
++			if b == nil {
++				is := inputString{str: s}
++				_, width = is.step(pos)
+ 			} else {
+-				matches = re.find(nil, b, s, pos, ncap, matches[:0])
+-			}
+-			if len(matches) == 0 {
++				ib := inputBytes{str: b}
++				_, width = ib.step(pos)
++			}
++			if width > 0 {
++				pos += width
++			} else {
++				pos = end + 1
++			}
++		} else {
++			pos = matches[1]
++		}
++		prevMatchEnd = matches[1]
++
++		if accept {
++			// Simplification can remove all captures, so ncap alone
++			// cannot distinguish a request for submatches.
++			if submatch {
++				matches = re.pad(matches)
++			}
++			if !yield(matches) || max == 1 {
+ 				break
+ 			}
+-
+-			accept := true
+-			if matches[1] == pos {
+-				// We've found an empty match.
+-				if matches[0] == prevMatchEnd {
+-					// We don't allow an empty match right
+-					// after a previous match, so ignore it.
+-					accept = false
+-				}
+-				var width int
+-				if b == nil {
+-					is := inputString{str: s}
+-					_, width = is.step(pos)
+-				} else {
+-					ib := inputBytes{str: b}
+-					_, width = ib.step(pos)
+-				}
+-				if width > 0 {
+-					pos += width
+-				} else {
+-					pos = end + 1
+-				}
+-			} else {
+-				pos = matches[1]
+-			}
+-			prevMatchEnd = matches[1]
+-
+-			if accept {
+-				// Simplification can remove all captures, so ncap alone
+-				// cannot distinguish a request for submatches.
+-				if submatch {
+-					matches = re.pad(matches)
+-				}
+-				if !yield(matches) || max == 1 {
+-					break
+-				}
+-				if max > 0 {
+-					max--
+-				}
+-			}
+-		}
+-		if back != nil {
+-			freeBitState(back)
+-		}
+-		if m != nil && re.prog == prog {
+-			re.put(m)
+-		}
++			if max > 0 {
++				max--
++			}
++		}
++	}
++	if back != nil {
++		freeBitState(back)
++	}
++	if m != nil && re.prog == prog {
++		re.put(m)
+ 	}
+ }
+ 

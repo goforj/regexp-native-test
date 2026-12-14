@@ -1,0 +1,176 @@
+diff --git a/src/regexp/padding_test.go b/src/regexp/padding_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/padding_test.go
+@@ -0,0 +1,96 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// TestIteratorPadding checks captures that disappear from the compiled
++// program, including the case where only the whole match remains.
++func TestIteratorPadding(t *testing.T) {
++	const text = "a界a"
++	for _, tc := range []struct {
++		expr string
++		want [][]int
++	}{
++		{`a`, [][]int{{0, 1}, {4, 5}}},
++		{`a(b){0}`, [][]int{{0, 1, -1, -1}, {4, 5, -1, -1}}},
++		{`(a)(b){0}`, [][]int{{0, 1, 0, 1, -1, -1}, {4, 5, 4, 5, -1, -1}}},
++		{`(b){0}`, [][]int{{0, 0, -1, -1}, {1, 1, -1, -1}, {4, 4, -1, -1}, {5, 5, -1, -1}}},
++	} {
++		re := MustCompile(tc.expr)
++		raw := []byte(text)
++		for _, got := range [][][]int{slices.Collect(re.AllStringSubmatchIndex(text)), slices.Collect(re.AllSubmatchIndex(raw))} {
++			if !reflect.DeepEqual(got, tc.want) {
++				t.Fatalf("%q: got %v, want %v", tc.expr, got, tc.want)
++			}
++		}
++		for _, got := range [][][]int{slices.Collect(re.AllStringIndex(text)), slices.Collect(re.AllIndex(raw))} {
++			if len(got) != len(tc.want) {
++				t.Fatalf("%q: got %d matches, want %d", tc.expr, len(got), len(tc.want))
++			}
++			for i, m := range got {
++				if !slices.Equal(m, tc.want[i][:2]) {
++					t.Fatalf("%q: got %v, want %v", tc.expr, m, tc.want[i][:2])
++				}
++			}
++		}
++		words := re.FindAllStringSubmatch(text, -1)
++		bytes := re.FindAllSubmatch(raw, -1)
++		for i, m := range tc.want {
++			if len(words[i]) != len(m)/2 || len(bytes[i]) != len(m)/2 {
++				t.Fatalf("%q: missing submatch in %v or %v", tc.expr, words[i], bytes[i])
++			}
++			for j := range words[i] {
++				lo, hi := m[2*j], m[2*j+1]
++				if lo < 0 {
++					if words[i][j] != "" || bytes[i][j] != nil {
++						t.Fatalf("%q: capture %d should be absent", tc.expr, j)
++					}
++				} else if words[i][j] != text[lo:hi] || string(bytes[i][j]) != text[lo:hi] {
++					t.Fatalf("%q: capture %d should be %q", tc.expr, j, text[lo:hi])
++				}
++			}
++		}
++	}
++}
++
++// BenchmarkIteratorPadding separates the cost of returning captures from
++// the cost of finding the same matches without requesting captures.
++func BenchmarkIteratorPadding(b *testing.B) {
++	for _, tc := range []struct{ name, expr string }{
++		{"Plain", `ab`},
++		{"Capture", `(a)b`},
++		{"Many", `((((((a))))))b`},
++		{"Removed", `ab(c){0}`},
++		{"Trailing", `(a)b(c){0}`},
++	} {
++		re := MustCompile(tc.expr)
++		text := strings.Repeat("ab ", 256)
++		raw := []byte(text)
++		b.Run(tc.name+"/String", func(b *testing.B) {
++			for b.Loop() {
++				for range re.AllString(text) {
++				}
++			}
++		})
++		b.Run(tc.name+"/Index", func(b *testing.B) {
++			for b.Loop() {
++				for range re.AllIndex(raw) {
++				}
++			}
++		})
++		b.Run(tc.name+"/Submatch", func(b *testing.B) {
++			for b.Loop() {
++				for range re.AllStringSubmatchIndex(text) {
++				}
++			}
++		})
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -65,7 +65,6 @@
+ 	"io"
+ 	"iter"
+ 	"regexp/syntax"
+-	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -789,7 +788,7 @@
+ 			prevMatchEnd = matches[1]
+ 
+ 			if accept {
+-				if !yield(re.pad(matches)) {
++				if !yield(matches) {
+ 					return
+ 				}
+ 				if max > 0 {
+@@ -971,8 +970,8 @@
+ func (re *Regexp) allSubmatch(b []byte, n int) iter.Seq[[][]byte] {
+ 	return func(yield func([][]byte) bool) {
+ 		for m := range re.matches("", b, n, re.prog.NumCap) {
+-			sub := make([][]byte, len(m)/2)
+-			for i := range sub {
++			sub := make([][]byte, max(len(m)/2, re.numSubexp+1))
++			for i := range len(m) / 2 {
+ 				if m[2*i] >= 0 {
+ 					sub[i] = b[m[2*i]:m[2*i+1]:m[2*i+1]]
+ 				}
+@@ -989,8 +988,8 @@
+ func (re *Regexp) allStringSubmatch(s string, n int) iter.Seq[[]string] {
+ 	return func(yield func([]string) bool) {
+ 		for m := range re.matches(s, nil, n, re.prog.NumCap) {
+-			sub := make([]string, len(m)/2)
+-			for i := range sub {
++			sub := make([]string, max(len(m)/2, re.numSubexp+1))
++			for i := range len(m) / 2 {
+ 				if m[2*i] >= 0 {
+ 					sub[i] = s[m[2*i]:m[2*i+1]]
+ 				}
+@@ -1000,6 +999,14 @@
+ 			}
+ 		}
+ 	}
++}
++
++// cloneSubmatch copies the match before the next iteration reuses it.
++// Reserve space for any trailing captures removed by simplification.
++func (re *Regexp) cloneSubmatch(m []int) []int {
++	result := make([]int, len(m), max(len(m), 2*(re.numSubexp+1)))
++	copy(result, m)
++	return re.pad(result)
+ }
+ 
+ // allSubmatchIndex returns the locations of at most n matches for re in b,
+@@ -1007,7 +1014,7 @@
+ func (re *Regexp) allSubmatchIndex(b []byte, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+ 		for m := range re.matches("", b, n, re.prog.NumCap) {
+-			if !yield(slices.Clone(m)) {
++			if !yield(re.cloneSubmatch(m)) {
+ 				break
+ 			}
+ 		}
+@@ -1019,7 +1026,7 @@
+ func (re *Regexp) allStringSubmatchIndex(s string, n int) iter.Seq[[]int] {
+ 	return func(yield func([]int) bool) {
+ 		for m := range re.matches(s, nil, n, re.prog.NumCap) {
+-			if !yield(slices.Clone(m)) {
++			if !yield(re.cloneSubmatch(m)) {
+ 				break
+ 			}
+ 		}
