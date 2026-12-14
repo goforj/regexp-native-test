@@ -1,0 +1,18 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -106,9 +106,11 @@
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// Both letter ranges and the underscore fit in a 64-bit window.
++	// Shifts beyond the window yield zero, including for negative runes.
++	const letters = 1<<26 - 1
++	const words uint64 = letters<<('a'-'A') | 1<<('_'-'A') | letters
++	return '0' <= r && r <= '9' || words>>uint32(r-'A')&1 != 0
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.

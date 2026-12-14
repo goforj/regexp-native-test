@@ -1,0 +1,31 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -102,13 +102,24 @@
+ 	return op
+ }
+ 
++// lowWord holds the ASCII word characters below the lowercase range.
++var lowWord = func() [128]bool {
++	var table [128]bool
++	for _, r := range "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_" {
++		table[r] = true
++	}
++	return table
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// Reject negative and non-ASCII runes without a second lookup.
++	if uint32(r) >= 'a' {
++		return uint32(r-'a') <= 'z'-'a'
++	}
++	return lowWord[r]
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.

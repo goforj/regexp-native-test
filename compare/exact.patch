@@ -1,0 +1,28 @@
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -102,13 +102,21 @@
+ 	return op
+ }
+ 
++// wordRune maps each ASCII word character to itself. Nonword entries
++// have a different value, including the entry for NUL.
++var wordRune = func() [utf8.RuneSelf]rune {
++	table := [utf8.RuneSelf]rune{0: -1}
++	for _, r := range "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz" {
++		table[r] = r
++	}
++	return table
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	return wordRune[r&(utf8.RuneSelf-1)] == r
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
