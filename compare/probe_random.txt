@@ -1,0 +1,75 @@
+package regexp
+
+import (
+	"math/rand/v2"
+	"strings"
+	"testing"
+)
+
+// TestProbeRandom compares the portable, vector and sampled filters on
+// unaligned text with a changing mix of near misses. Include arbitrary
+// byte strings so the oracle does not depend on regexp's UTF-8 decoder.
+func TestProbeRandom(t *testing.T) {
+	rng := rand.New(rand.NewPCG(19841, 713))
+	sizes := []int{0, 1, 2, 8, 31, 32, 33, 62, 63, 64, 65, 126, 127, 128, 129, 191, 255, 256, 257, 511, 512, 513, 1025, 2048, 2049, 4096, 4097, 8193, 16385, 32768, 32769, 65539}
+	var checked, sampled int
+	for i := range 24000 {
+		n := sizes[i%len(sizes)]
+		start := rng.IntN(64)
+		raw := make([]byte, start+n+1)
+		b := raw[start : start+n : start+n]
+		width := 1 + rng.IntN(34)
+		pat := make([]byte, width)
+		for j := range pat {
+			pat[j] = byte(rng.IntN(4))
+		}
+		pat[rng.IntN(width)] ^= byte(rng.IntN(256))
+		lit := string(pat)
+		for k := 0; k < n; {
+			size := min(n-k, 1+rng.IntN(340))
+			block := b[k : k+size]
+			v := rng.IntN(width)
+			switch rng.IntN(4) {
+			case 0:
+				for j := range block {
+					block[j] = pat[v]
+				}
+			case 1:
+				for j := range block {
+					block[j] = pat[(j+v)%width]
+				}
+			default:
+				for j := 0; j < len(block); j += width {
+					m := copy(block[j:], pat)
+					block[j+rng.IntN(m)] ^= 0xff
+				}
+			}
+			k += size
+		}
+		if n >= width && i%3 != 0 {
+			pos := n - width
+			if i%3 == 1 {
+				pos = rng.IntN(n - width + 1)
+			}
+			copy(b[pos:], pat)
+		}
+		s := string(b)
+		want := strings.Index(s, lit)
+		for _, got := range []int{indexLiteral(s, lit), indexLiteral(b, lit), indexComplete(s, lit), indexComplete(b, lit)} {
+			if got != want || string(b) != s {
+				t.Fatalf("case %d n %d lit %x got %d want %d", i, n, lit, got, want)
+			}
+			checked++
+		}
+		if n >= 32768 {
+			if sample := samplePair(s, lit); sample.hi != 0 {
+				got := searchSample(s, lit, sample)
+				if got != want {
+					t.Fatalf("sample %d n %d lit %x got %d want %d", i, n, lit, got, want)
+				}
+				sampled++
+			}
+		}
+	}
+	t.Logf("%d byte and string checks and %d sampled searches", checked, sampled)
+}
