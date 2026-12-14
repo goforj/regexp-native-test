@@ -1,0 +1,496 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -756,7 +756,7 @@
+ 				start, end = searchDelimited(s, pos, p)
+ 			}
+ 		case *infixFilter:
+-			if p.runs == nil && p.minRunes == 0 {
++			if p.runs == nil && p.minRunes == 0 || p.repeat && re.longest {
+ 				goto General
+ 			}
+ 			var done bool
+diff --git a/src/regexp/infix.go b/src/regexp/infix.go
+--- a/src/regexp/infix.go
++++ b/src/regexp/infix.go
+@@ -5,7 +5,9 @@
+ package regexp
+ 
+ import (
++	"bytes"
+ 	"regexp/syntax"
++	"strings"
+ 	"unicode/utf8"
+ )
+ 
+@@ -17,12 +19,27 @@
+ 	before   []backwardClass
+ 	minRunes int
+ 	probe    byte
++	repeat   bool // the last byte of literal can repeat greedily
+ }
+ 
+ // backwardClass records the most runes a class can consume, or -1 for a loop.
+ type backwardClass struct {
+ 	inst syntax.Inst
+ 	max  int
++}
++
++// newInfixFilter stores the common single class alongside its filter.
++func newInfixFilter(before []backwardClass) *infixFilter {
++	if len(before) == 1 {
++		f := new(struct {
++			infixFilter
++			first [1]backwardClass
++		})
++		f.first[0] = before[0]
++		f.before = f.first[:]
++		return &f.infixFilter
++	}
++	return &infixFilter{before: append([]backwardClass(nil), before...)}
+ }
+ 
+ // compileInfix retains class limits before Simplify expands counted repetitions.
+@@ -39,10 +56,11 @@
+ 		case syntax.OpCharClass:
+ 			if j == len(expr.Sub)-1 && n > 0 && before[n-1].max > 1 && smallClass(x.Rune) {
+ 				inst := &syntax.Inst{Op: syntax.InstRune, Rune: x.Rune}
+-				f := &infixFilter{class: newAtom(inst), before: append([]backwardClass(nil), before[:n]...)}
++				f := newInfixFilter(before[:n])
++				f.class = newAtom(inst)
+ 				if len(expr.Sub) == 2 {
+ 					var p literalRuns
+-					if p.addClass(&p.left[0], expr.Sub[0], 1) && p.left[0].min > 0 && p.addClass(&p.right[0], x, 2) {
++					if p.addClass(&p.left[0], expr.Sub[0], 1, 0) && p.left[0].min > 0 && p.addClass(&p.right[0], x, 2, 0) {
+ 						plan := p
+ 						f.runs = &plan
+ 					}
+@@ -59,7 +77,11 @@
+ 					return nil
+ 				}
+ 			}
+-			f := &infixFilter{literal: string(lit), before: append([]backwardClass(nil), before[:n]...)}
++			f := newInfixFilter(before[:n])
++			if j == 1 && len(expr.Sub) == 3 && len(lit) == len(x.Rune) && f.extendRepeat(expr.Sub[0], lit, expr.Sub[2]) {
++				return f
++			}
++			f.literal = string(lit)
+ 			f.runs = compileLiteralRuns(expr, f.literal)
+ 			// A mandatory repetition can continue the literal, as in
+ 			// [A-Z]x(?:a|ab)+. The first iteration always starts with a.
+@@ -97,6 +119,42 @@
+ 		n++
+ 	}
+ 	return nil
++}
++
++// extendRepeat folds the first iteration of a final greedy byte run
++// into the required literal. In (?:a|ab)+, the empty alternative after
++// a always succeeds because nothing follows the repetition. Longest
++// still needs to consider the other branches.
++func (f *infixFilter) extendRepeat(first *syntax.Regexp, lit []rune, tail *syntax.Regexp) bool {
++	if tail.Op != syntax.OpPlus || tail.Flags&syntax.NonGreedy != 0 || first.Flags&syntax.NonGreedy != 0 {
++		return false
++	}
++	x := tail.Sub[0]
++	if x.Op == syntax.OpConcat && len(x.Sub) == 2 {
++		alt := x.Sub[1]
++		if alt.Op != syntax.OpAlternate || alt.Sub[0].Op != syntax.OpEmptyMatch {
++			return false
++		}
++		x = x.Sub[0]
++	}
++	if x.Op != syntax.OpLiteral || x.Flags&syntax.FoldCase != 0 || len(x.Rune) != 1 || x.Rune[0] >= utf8.RuneSelf {
++		return false
++	}
++	n := 1
++	switch first.Op {
++	case syntax.OpCharClass, syntax.OpPlus:
++	case syntax.OpRepeat:
++		n = first.Min
++		if n == 0 {
++			return false
++		}
++	default:
++		return false
++	}
++	f.minRunes = n
++	f.literal = string(lit) + string(x.Rune[0])
++	f.repeat = true
++	return true
+ }
+ 
+ // requiredFirst returns a mandatory initial ASCII byte. Zero disables
+@@ -155,7 +213,18 @@
+ 	work := 0
+ search:
+ 	for next := pos + f.minRunes; next <= len(s)-len(f.literal); {
+-		n := indexLiteral(s[next:], f.literal)
++		n := 0
++		if last := len(f.literal) - 1; f.repeat && len(s)-next >= 64 && s[next+last] != f.literal[last] {
++			// A rare final byte can rule out many starts at once.
++			offset := runByteIndex(s[next+last:], f.literal[last])
++			if offset < 0 {
++				break
++			}
++			next += offset
++		}
++		if string(s[next:next+len(f.literal)]) != f.literal {
++			n = indexLiteral(s[next:], f.literal)
++		}
+ 		if n < 0 {
+ 			break
+ 		}
+@@ -179,7 +248,10 @@
+ 		required := 0
+ 		for j := len(f.before) - 1; j >= 0; j-- {
+ 			c := &f.before[j]
+-			n := min(c.max, f.minRunes)
++			n := f.minRunes
++			if c.max >= 0 {
++				n = min(c.max, n)
++			}
+ 			required += n
+ 			for range n {
+ 				if at == pos {
+@@ -202,8 +274,17 @@
+ 				at -= size
+ 			}
+ 		}
+-		if extra := f.before[0].max - f.minRunes; extra > 0 {
++		extra := f.before[0].max - f.minRunes
++		if f.before[0].max < 0 {
++			extra = len(s) - pos
++		}
++		if extra > 0 {
+ 			at, end = extendClassPrefix(s, pos, at, end, extra, f)
++		}
++		if f.repeat {
++			for end < len(s) && s[end] == f.literal[len(f.literal)-1] {
++				end++
++			}
+ 		}
+ 		return at, end, true
+ 	}
+@@ -215,22 +296,48 @@
+ // match at the same start if the class also matches the intervening runes.
+ func extendClassPrefix[S string | []byte](s S, pos, at, end, extra int, f *infixFilter) (int, int) {
+ 	class := &f.before[0].inst
+-	for extra > 0 && at > pos {
+-		r, n := previousRune(s[pos:at])
+-		if !class.MatchRune(r) {
+-			break
+-		}
+-		at -= n
+-		extra--
+-	}
+-	for j := end - len(f.literal); extra > 0 && j < len(s)-len(f.literal); extra-- {
+-		r, n := classRune(s, j)
+-		if !class.MatchRune(r) {
+-			break
+-		}
+-		j += n
+-		if j <= len(s)-len(f.literal) && string(s[j:j+len(f.literal)]) == f.literal {
+-			end = j + len(f.literal)
++	start := end - len(f.literal)
++	last := start
++	limit := len(s) - len(f.literal)
++	if r := class.Rune; len(r) == 2 && r[1] < utf8.RuneSelf {
++		lo, span := byte(r[0]), byte(r[1]-r[0])
++		for extra > 0 && at > pos && s[at-1]-lo <= span {
++			at--
++			extra--
++		}
++		for extra > 0 && last < limit && s[last]-lo <= span {
++			last++
++			extra--
++		}
++	} else {
++		for extra > 0 && at > pos {
++			r, n := previousRune(s[pos:at])
++			if !class.MatchRune(r) {
++				break
++			}
++			at -= n
++			extra--
++		}
++		for extra > 0 && last < limit {
++			r, n := rune(s[last]), 1
++			if r >= utf8.RuneSelf {
++				r, n = classRune(s, last)
++			}
++			if !class.MatchRune(r) {
++				break
++			}
++			last += n
++			extra--
++		}
++	}
++	// All rune boundaries through last are eligible. The literal begins
++	// with a valid UTF-8 sequence, so it cannot start inside another rune.
++	if last != start {
++		switch v := any(s[start : min(last, limit)+len(f.literal)]).(type) {
++		case string:
++			end += strings.LastIndex(v, f.literal)
++		case []byte:
++			end += bytes.LastIndex(v, []byte(f.literal))
+ 		}
+ 	}
+ 	return at, end
+diff --git a/src/regexp/segments.go b/src/regexp/segments.go
+--- a/src/regexp/segments.go
++++ b/src/regexp/segments.go
+@@ -16,6 +16,7 @@
+ type classSpan struct {
+ 	min, max int16 // Parse limits repeats to 1000, with -1 for unbounded.
+ 	mask     byte
++	shared   byte // earlier classes with at least one byte in common
+ }
+ 
+ // literalRuns checks runs on either side of one required ASCII literal.
+@@ -35,7 +36,7 @@
+ 
+ // addClass rejects expressions whose rune boundaries or priority would
+ // require more information than a byte membership test.
+-func (p *literalRuns) addClass(span *classSpan, x *syntax.Regexp, bit byte) bool {
++func (p *literalRuns) addClass(span *classSpan, x *syntax.Regexp, bit, exclude byte) bool {
+ 	if x.Flags&syntax.NonGreedy != 0 {
+ 		return false
+ 	}
+@@ -52,11 +53,17 @@
+ 	if x.Op != syntax.OpCharClass || len(x.Rune) == 0 || x.Rune[len(x.Rune)-1] >= utf8.RuneSelf {
+ 		return false
+ 	}
++	var shared byte
+ 	for i := 0; i < len(x.Rune); i += 2 {
+ 		for c := x.Rune[i]; c <= x.Rune[i+1]; c++ {
++			if p.flags[c]&exclude != 0 {
++				return false
++			}
++			shared |= p.flags[c]
+ 			p.flags[c] |= bit
+ 		}
+ 	}
++	span.shared = shared
+ 	return true
+ }
+ 
+@@ -88,14 +95,23 @@
+ 		return nil
+ 	}
+ 	for j := 0; j < k; j++ {
+-		if !p.addClass(&p.left[j], sub[k-1-j], 1<<j) {
++		if !p.addClass(&p.left[j], sub[k-1-j], 1<<j, 0) {
+ 			return nil
+ 		}
+ 	}
++	// A literal inside the left run needs a disjoint delimiter on
++	// the right. Adjacent right runs must always be disjoint.
++	first := p.left[0]
++	inside := first.min != first.max && p.flags[literal[0]]&1 != 0
++	var exclude byte
++	if inside {
++		exclude = 1
++	}
+ 	for j, x := range sub[k+1:] {
+-		if !p.addClass(&p.right[j], x, 4<<j) || p.right[j].min == 0 {
++		if !p.addClass(&p.right[j], x, 4<<j, exclude) || p.right[j].min == 0 {
+ 			return nil
+ 		}
++		exclude = 4
+ 	}
+ 	// A single leading byte followed by at most 63 bytes of a
+ 	// second class fits in one word, even if the literal overlaps.
+@@ -109,22 +125,23 @@
+ 	// byte must end the run so the end position is unambiguous.
+ 	overlap := p.left[1].min == 1 && p.left[1].max == 1 &&
+ 		p.left[0].min != p.left[0].max && p.flags[literal[0]]&1 == 0
+-	for c, f := range p.flags {
+-		if f&3 == 3 && !overlap || f&12 == 12 {
+-			return nil
+-		}
+-		if p.word && (f&1 != 0) != syntax.IsWordChar(rune(c)) {
+-			return nil
+-		}
+-	}
+-	first := p.left[0]
++	if p.left[1].shared&1 != 0 && !overlap {
++		return nil
++	}
++	if p.word {
++		for c, f := range p.flags {
++			if (f&1 != 0) != syntax.IsWordChar(rune(c)) {
++				return nil
++			}
++		}
++	}
+ 	if k == 2 && (p.left[1].min == 0 || first.min == 0 && p.left[1].max != p.left[1].min) {
+ 		return nil
+ 	}
+ 	if p.word && (k != 1 || first.min == 0 || first.max != -1 || p.right[0].mask != 0) {
+ 		return nil
+ 	}
+-	if p.word || first.min != first.max && p.flags[literal[0]]&1 != 0 {
++	if p.word || inside {
+ 		// When the literal is part of a run, a following delimiter
+ 		// or word boundary rules out every earlier occurrence in it.
+ 		for j := 0; j < len(literal); j++ {
+@@ -132,19 +149,11 @@
+ 				return nil
+ 			}
+ 		}
+-		if !p.word {
+-			if p.right[0].mask != 0 {
+-				for _, f := range p.flags {
+-					if f&5 == 5 {
+-						return nil
+-					}
+-				}
+-			} else {
+-				if k != 1 || first.max != -1 {
+-					return nil
+-				}
+-				p.last = true
+-			}
++		if !p.word && p.right[0].mask == 0 {
++			if k != 1 || first.max != -1 {
++				return nil
++			}
++			p.last = true
+ 		}
+ 	}
+ 	plan := p
+diff --git a/src/regexp/visits_test.go b/src/regexp/visits_test.go
+--- a/src/regexp/visits_test.go
++++ b/src/regexp/visits_test.go
+@@ -81,15 +81,25 @@
+ // TestSharedInfix checks that a required literal can skip impossible
+ // starts without discarding adjacent matches or earlier captures.
+ func TestSharedInfix(t *testing.T) {
+-	for _, expr := range []string{"[A-Z]x(?:a|ab)+", "[A-Z]x(a|ab)+", "[A-Z]x(a|ab)*"} {
++	for _, tc := range []struct {
++		expr  string
++		reuse bool
++	}{
++		{"[A-Z]x(?:a|ab)+", false},
++		{"[A-Z]x(?:a|ab)+b", true},
++		{"[A-Z]x(a|ab)+", true},
++		{"[A-Z]x(a|ab)*", true},
++	} {
++		expr := tc.expr
+ 		re := MustCompile(expr)
+ 		ordinary := *re
++		ordinary.plan = nil
+ 		ordinary.maxBitStateLen = 0
+ 		for _, longest := range []bool{false, true} {
+ 			re.longest, ordinary.longest = longest, longest
+ 			for _, text := range []string{"XxaXxaXxab", "XxXxXx", "Xxa\xffXxab", "界XxaXxabXxa", "xxxXxaXxa", "XxabXxababXxa"} {
+-				if _, ok := re.plan.(*infixFilter); !ok || !re.reuseVisits(text, -1) {
+-					t.Fatalf("expected shared infix for %q on %q", expr, text)
++				if _, ok := re.plan.(*infixFilter); !ok || re.reuseVisits(text, -1) != tc.reuse {
++					t.Fatalf("unexpected infix path for %q on %q", expr, text)
+ 				}
+ 				for _, limit := range []int{-1, 2, 3} {
+ 					got := re.FindAllStringSubmatchIndex(text, limit)
+@@ -111,7 +121,8 @@
+ 		expr  string
+ 		probe byte
+ 	}{
+-		{"[A-Z]x(?:a|ab)+", 'a'},
++		{"[A-Z]x(?:a|ab)+", 0},
++		{"[A-Z]x(?:a|ab)+b", 'a'},
+ 		{"[A-Z]x(a|ab)+", 'a'},
+ 		{"[A-Z]x(a|ab){2,4}", 'a'},
+ 		{"[A-Z]x(a|ab){0,4}", 0},
+@@ -250,3 +261,91 @@
+ 		}
+ 	}
+ }
++
++// TestInfixRepeat checks that a later alternative can still extend the
++// match in longest mode, and that an earlier match start wins either way.
++func TestInfixRepeat(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		ok   bool
++	}{
++		{`[A-Z]x(?:a|ab)+`, true},
++		{`[a-z]+x(?:a|ab)+`, true},
++		{`[a-c]{1,4}xy(?:a|ab)+`, true},
++		{`[a-z]{2,}xa+`, true},
++		{`[a-c]xx\x00+`, true},
++		{`[a-z界]xa+`, true},
++		{`[a-z界]+界a+`, true},
++		{`[a-z界]+界界界界界界界界a+`, true},
++		{`[a-z]+123456789a+`, false},
++		{`[a-z]x(?:ab|a)+`, false},
++		{`[a-z]x(?:a|ab)+?`, false},
++		{`[a-z]x(?:a|ab)+b`, false},
++		{`[a-z]x(?:ab|abc)+`, false},
++		{`[a-z]x(?:a|ab)*`, false},
++		{`[a-z]+?xa+`, false},
++		{`[a-z]?xa+`, false},
++		{`[a-z]{0,3}xa+`, false},
++		{`[a-z]x(?i:a+)`, false},
++		{`[a-z]x界+`, false},
++		{`[a-z]x(a|ab)+`, false},
++		{`[a-z]x(?:a|ab){2,3}`, false},
++	} {
++		re := MustCompile(tc.expr)
++		f, ok := re.plan.(*infixFilter)
++		if (ok && f.repeat) != tc.ok {
++			t.Errorf("%s repeat=%v want %v", tc.expr, ok && f.repeat, tc.ok)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen, ref.window = nil, 0, byteWindow{}
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, s := range []string{"XxabXxaaaa", "xaxaabxaab", "axyaaaxyab", "界xa\xffxxa", "a界a界a界界", "a界界界界界界界界aa", "axx\x00\x00a", strings.Repeat("xa", 4096) + "b"} {
++				want := ref.FindAllStringIndex(s, -1)
++				for _, got := range [][][]int{re.FindAllStringIndex(s, -1), re.FindAllIndex([]byte(s), -1)} {
++					if !slices.EqualFunc(got, want, slices.Equal[[]int]) {
++						t.Fatalf("%s longest=%v on %.24q got %v want %v", tc.expr, longest, s, got, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// TestInfixDisjoint checks both delimiters and adjacent class runs.
++// A trailing class must end the preceding run if the literal cannot.
++func TestInfixDisjoint(t *testing.T) {
++	for _, tc := range []struct {
++		expr string
++		runs bool
++	}{
++		{`[ab]+a[ab]+`, false},
++		{`[ab]+a[bc]+`, false},
++		{`[ab]+a[cd]+`, true},
++		{`[ab]+x[ab]+`, true},
++		{`[ab]x[cd]+[de]+`, false},
++		{`[ab]x[cd]+[ef]+`, true},
++		{`[ab][bc]x`, false},
++		{`[ab][cd]x`, true},
++		{`[ab][bc]+x`, true},
++	} {
++		x, err := syntax.Parse(tc.expr, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		f := compileInfix(x)
++		if f == nil || (f.runs != nil) != tc.runs {
++			t.Fatalf("%s expected runs=%v", tc.expr, tc.runs)
++		}
++		re := MustCompile(tc.expr)
++		ref := *re
++		ref.plan, ref.maxBitStateLen, ref.window = nil, 0, byteWindow{}
++		re.plan, re.window = f, byteWindow{}
++		for _, s := range []string{"aaabbaa", "bbaaaccc", "axcddeeff", "abbcxbbx", "ab\xffacdxx", "abxabaxbb", "abcxddeeff"} {
++			got, want := re.FindAllStringIndex(s, -1), ref.FindAllStringIndex(s, -1)
++			if !slices.EqualFunc(got, want, slices.Equal[[]int]) {
++				t.Errorf("%s on %q got %v want %v", tc.expr, s, got, want)
++			}
++		}
++	}
++}
