@@ -14,31 +14,15 @@ fetch() {
     test "$(git -C "$1" rev-parse HEAD)" = "$3"
 }
 apply_combined() {
-    git -C "$1" apply --whitespace=error "$in/candidate.patch"
-    git -C "$1" apply --whitespace=error "$in/backtrack.patch"
-    git -C "$1" apply --whitespace=error "$in/increment.patch"
-    git -C "$1" apply --whitespace=error "$in/rune.patch"
-    git -C "$1" apply --whitespace=error "$in/narrow.patch"
-    git -C "$1" apply --whitespace=error "$in/prefix.patch"
-    git -C "$1" apply --whitespace=error "$in/runs.patch"
-    git -C "$1" apply --whitespace=error "$in/follow.patch"
-    git -C "$1" apply --whitespace=error "$in/delay.patch"
-    git -C "$1" apply --whitespace=error "$in/reuse.patch"
-    git -C "$1" apply --whitespace=error "$in/native.patch"
-    git -C "$1" apply --whitespace=error "$in/branch-compact.patch"
-    git -C "$1" apply --whitespace=error "$in/range.patch"
-    git -C "$1" apply --whitespace=error "$in/blocks.patch"
-    git -C "$1" apply --whitespace=error "$in/window.patch"
-    git -C "$1" apply --whitespace=error "$in/priority.patch"
-    git -C "$1" apply --whitespace=error "$in/vex.patch"
-    git -C "$1" apply --whitespace=error "$in/pair-class.patch"
-    git -C "$1" apply --whitespace=error "$in/third.patch"
-    git -C "$1" apply --whitespace=error "$in/queue.patch"
-    git -C "$1" apply --whitespace=error "$in/shared.patch"
-    if test "$2" = probe; then
-        git -C "$1" apply --whitespace=error "$in/changes.patch"
-        git -C "$1" apply --whitespace=error "$in/guard-and-plan.patch"
-    fi
+    case "$2" in
+        trial|trim) git -C "$1" apply --whitespace=error "$in/trim.patch" ;;
+        proposed) git -C "$1" apply --whitespace=error "$in/go-865164.patch" ;;
+        probe|candidate)
+            git -C "$1" apply --whitespace=error "$in/go-865164.patch"
+            git -C "$1" apply --whitespace=error "$in/adapted.patch"
+            ;;
+        *) exit 1 ;;
+    esac
 }
 bootstrap() {
     uname -sm
@@ -60,17 +44,13 @@ bootstrap() {
     export GOROOT_BOOTSTRAP="$(go env GOROOT)"
     fetch "$work/stock" golang/go "$(cat "$repo/inputs/revision.txt")"
     git -C "$work/stock" rev-parse HEAD
-    sha256sum "$in"/{candidate,backtrack,prefix-only,increment,rune,narrow,prefix,runs,follow,delay,reuse,native,branch-compact,range,blocks,window,priority,vex,pair-class}.patch "$in"/{list_fuzz,range_fuzz,block_guard,gap_fuzz,pair_class_fuzz}_test.go
-    sha256sum "$work/stock/src/regexp/backtrack.go"
-    sha256sum "$in/"{third.patch,queue.patch,compact.patch,controls.sh,scan_test.go,outside_test.go}
-    sha256sum "$in/"{shared.patch,capture.patch,timings.sh,gap_test.go,documents.sh}
-    sha256sum "$in/"{changes.patch,counted.patch,parser.patch,pair_guard_linux_test.go,check.sh}
-    sha256sum "$work/stock/src/regexp/syntax/"{parse.go,simplify.go,compile.go}
-    sha256sum "$in/"{guard-and-plan.patch,guarded.patch,repetition.patch,syntax_test.go}
+    sha256sum "$work/stock/src/regexp/syntax/"{parse.go,compile.go,simplify.go,prog_test.go}
+    sha256sum "$in"/{trim.patch,adapted.patch,go-865164.patch}
+    sha256sum "$in"/*.{sh,py,go,rs} "$in/Cargo.lock" "$in"/*.txt
     if test "$SUITE" = distribution; then
         apply_combined "$work/stock" probe
         git -C "$work/stock" diff --check
-        git -C "$work/stock" apply --reverse --check "$in/guard-and-plan.patch"
+        git -C "$work/stock" apply --reverse --check "$in/adapted.patch"
         (cd "$work/stock/src" && bash all.bash)
         exit 0
     fi

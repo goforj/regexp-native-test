@@ -1,7 +1,7 @@
-name: Verify regexp compiler and sparse paths against Go and Rust
+name: Compare integrated regexp changes with stock, Go CL 865164 and Rust
 on:
   push:
-    branches: [validate-counted-compiler]
+    branches: [validate-integrated-1213]
 permissions:
   contents: read
 jobs:

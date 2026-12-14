@@ -1,0 +1,87 @@
+Go CL 865164, patch set 2, by Daniel Martí. Used here as a separate comparison.
+https://go-review.googlesource.com/c/go/+/865164/2
+398b701aa009d5f2adaaa77651366d6f61c4abda
+
+diff --git a/src/regexp/syntax/compile.go b/src/regexp/syntax/compile.go
+index c9f9fa0..1d228e2 100644
+--- a/src/regexp/syntax/compile.go
++++ b/src/regexp/syntax/compile.go
+@@ -70,15 +70,42 @@
+ // The regexp should have been simplified already (returned from re.Simplify).
+ func Compile(re *Regexp) (*Prog, error) {
+ 	var c compiler
+-	c.init()
++	// Allocate the instructions upfront, plus InstFail and InstMatch.
++	c.init(maxInsts(re) + 2)
+ 	f := c.compile(re)
+ 	f.out.patch(c.p, c.inst(InstMatch).i)
+ 	c.p.Start = int(f.i)
+ 	return c.p, nil
+ }
+ 
+-func (c *compiler) init() {
+-	c.p = new(Prog)
++// maxInsts returns an upper bound on the instructions that compiling re adds.
++func maxInsts(re *Regexp) int {
++	n := 1
++	switch re.Op {
++	case OpLiteral:
++		n = max(1, len(re.Rune))
++	case OpCapture:
++		n = 2
++	case OpStar:
++		// A star needs two only if its operand may match empty.
++		if !isCharClass(re.Sub[0]) {
++			n = 2
++		}
++	case OpAlternate:
++		n = max(0, len(re.Sub)-1)
++	case OpConcat:
++		if len(re.Sub) > 0 {
++			n = 0
++		}
++	}
++	for _, sub := range re.Sub {
++		n += maxInsts(sub)
++	}
++	return n
++}
++
++func (c *compiler) init(size int) {
++	c.p = &Prog{Inst: make([]Inst, 0, size)}
+ 	c.p.NumCap = 2 // implicit ( and ) for whole match $0
+ 	c.inst(InstFail)
+ }
+diff --git a/src/regexp/syntax/prog_test.go b/src/regexp/syntax/prog_test.go
+index 54dd1dd..80a0a2d 100644
+--- a/src/regexp/syntax/prog_test.go
++++ b/src/regexp/syntax/prog_test.go
+@@ -117,6 +117,28 @@
+ 	}
+ }
+ 
++func TestMaxInsts(t *testing.T) {
++	// Trees which Parse does not produce.
++	res := []*Regexp{
++		{Op: OpConcat},
++		{Op: OpCapture, Sub: []*Regexp{{Op: OpAlternate}}},
++		{Op: OpStar, Sub: []*Regexp{{Op: OpLiteral}}},
++	}
++	for _, tt := range parseTests {
++		if re, err := Parse(tt.Regexp, Perl); err == nil {
++			res = append(res, re.Simplify())
++		}
++	}
++	for _, re := range res {
++		p, _ := Compile(re)
++		// Compile also adds the initial InstFail and the final InstMatch.
++		got, want := len(p.Inst)-2, maxInsts(re)
++		if got > want {
++			t.Errorf("compiling %#q added %d instructions, but maxInsts is %d", re, got, want)
++		}
++	}
++}
++
+ func BenchmarkEmptyOpContext(b *testing.B) {
+ 	for i := 0; i < b.N; i++ {
+ 		var r1 rune = -1
