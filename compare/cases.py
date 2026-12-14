@@ -655,7 +655,7 @@ go_only=set()
 for name,expr,b in cases:
     try:b.decode('utf8')
     except UnicodeDecodeError:go_only.add(name)
-assert len(go_only)==24
+assert len(go_only)==51
 def run(side,i,mode):
     return sp.check_output([work/(side+'.warm'),work/(str(i)+'.input'),work/(str(i)+('.rust' if side=='rust' else '.pattern')),mode],timeout=60)
 inventory=[]
