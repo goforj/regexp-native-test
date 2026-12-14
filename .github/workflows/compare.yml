@@ -1,7 +1,7 @@
 name: Compare sparse literal searches and capture costs
 on:
   push:
-    branches: [validate-literal-density]
+    branches: [validate-cluster-controls-1213]
 permissions:
   contents: read
 jobs:
