@@ -1,7 +1,7 @@
-name: Check regexp parser, counted classes and sparse searches
+name: Verify regexp compiler and sparse paths against Go and Rust
 on:
   push:
-    branches: [validate-counted-classes]
+    branches: [validate-counted-compiler]
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,14 @@ jobs:
             arch: arm64
             os: linux
             suite: timings
+          - runner: ubuntu-24.04
+            arch: amd64
+            os: linux
+            suite: distribution
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            os: linux
+            suite: distribution
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55

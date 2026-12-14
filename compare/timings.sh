@@ -8,7 +8,8 @@ tail -n +2 "$work/full.txt" > "$COVERED"
 for side in parser counted previous candidate; do
     cp -a "$work/stock" "$work/$side"
     case "$side" in
-        parser|counted) git -C "$work/$side" apply --whitespace=error "$in/$side.patch" ;;
+        parser) git -C "$work/$side" apply --whitespace=error "$in/guarded.patch" ;;
+        counted) git -C "$work/$side" apply --whitespace=error "$in/repetition.patch" ;;
         previous) apply_combined "$work/$side" trial ;;
         candidate) apply_combined "$work/$side" probe ;;
     esac
@@ -20,7 +21,7 @@ for side in stock parser counted previous candidate; do
             go test -count=1 regexp/...
             go vet regexp/...
             go test -count=1 -race -run '^Test(FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue)' -v regexp
-            go test -count=1 -v -run '^Test(DirectRepeat|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead)' regexp/...
+            go test -count=1 -v -run '^Test(DirectRepeat|NestedUnaryCompile|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead)' regexp/...
             for t in direct_test.go batch_test.go; do
                 if test -f "$GOROOT/src/regexp/syntax/$t"; then mv "$GOROOT/src/regexp/syntax/$t" "$work/$side-$t"; fi
             done
@@ -28,6 +29,7 @@ for side in stock parser counted previous candidate; do
                 test -f "$work/stock/src/regexp/${testfile##*/}" || rm "$testfile"
             done
         fi
+        go test -c -o "$work/$side.syntax" syntax_test.go
         go test -c -o "$work/$side.gap" gap_test.go
         go test -c -o "$work/$side.std" regexp
         go test -c -o "$work/$side.scan" scan_test.go
@@ -46,7 +48,7 @@ export GOMAXPROCS=1
 for i in {1..15}; do
     if (( i%2 )); then order="stock candidate"; else order="candidate stock"; fi
     for side in $order; do
-        for suite in std scan outside end gap; do
+        for suite in std scan outside end gap syntax; do
             echo "round $i" >> "$out/$side.$suite"
             "$work/$side.$suite" -test.run='^$' -test.bench=. -test.benchtime=100ms -test.benchmem >> "$out/$side.$suite"
         done
