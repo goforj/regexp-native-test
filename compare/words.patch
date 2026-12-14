@@ -1,0 +1,291 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -182,23 +182,21 @@
+ 		}
+ 		window = window[j+1:]
+ 	}
+-	// A repetitive prefix often hides a sparse tail. Keep using
+-	// the adaptive search when a few bytes dominate the sample.
+-	var seen uint64
++	// A repetitive header can make the rest of the input look dense.
++	// Check the exact set of bytes in a second window before committing
++	// to a substring search for the whole traversal.
++	var present [256]bool
+ 	distinct := 0
+-	for i := 0; i < 64; i++ {
+-		bit := uint64(1) << (s[i] & 63)
+-		if seen&bit == 0 {
++	mid := len(s) / 2
++	for i := mid; i < mid+64; i++ {
++		if !present[s[i]] {
+ 			distinct++
+-			seen |= bit
+-		}
+-	}
+-	// With a tiny alphabet even four matching bytes can be common.
+-	// If every literal byte appears in the sample, use the native
+-	// substring scan for the rest of this traversal.
++			present[s[i]] = true
++		}
++	}
+ 	if distinct >= 2 && distinct <= 4 && len(lit) >= 8 && len(lit) <= bytealg.MaxLen {
+ 		for i := 0; i < len(lit); i++ {
+-			if seen&(1<<(lit[i]&63)) == 0 {
++			if !present[lit[i]] {
+ 				return literalSample{}
+ 			}
+ 		}
+@@ -276,7 +274,7 @@
+ 		if len(s) < len(lit) {
+ 			return -1
+ 		}
+-		return bytealg.IndexString(s, lit)
++		return denseIndex(s, lit)
+ 	}
+ 	end := len(s) - len(lit) + 1
+ 	if len(s) >= len(lit) && s[:len(lit)] == lit {
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -6,7 +6,10 @@
+ 
+ package regexp
+ 
+-import "simd/archsimd"
++import (
++	"internal/bytealg"
++	"simd/archsimd"
++)
+ 
+ // filterLongUTF8 selects the pair scanner for long non-ASCII literals.
+ // On arm64, probing a continuation byte with IndexByte is cheaper.
+@@ -14,3 +17,6 @@
+ 
+ // literalSIMD requires the AVX2 instructions used by the pair scanner.
+ func literalSIMD() bool { return archsimd.X86.AVX2() }
++
++// denseIndex uses the native comparison for common short literals.
++func denseIndex(s, lit string) int { return bytealg.IndexString(s, lit) }
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -6,9 +6,51 @@
+ 
+ package regexp
+ 
++import "internal/bytealg"
++
+ // filterLongUTF8 selects the pair scanner for long non-ASCII literals.
+ // On arm64, probing a continuation byte with IndexByte is cheaper.
+ const filterLongUTF8 = false
+ 
+ // literalSIMD is available on every supported arm64 processor.
+ func literalSIMD() bool { return true }
++
++// wordEnds finds the first position matching the first and last four bytes.
++// The caller provides at least sixteen possible starting positions.
++//
++//go:noescape
++func wordEnds(s, lit string) int
++
++// denseIndex checks both ends before comparing the rest of the literal.
++// Repeated close candidates return to the native substring search.
++func denseIndex(s, lit string) int {
++	end := len(s) - len(lit) + 1
++	i, close := 0, 0
++	for end-i >= 16 {
++		n := wordEnds(s[i:], lit)
++		if n < 0 {
++			return -1
++		}
++		i += n
++		if len(lit) == 8 || s[i:i+len(lit)] == lit {
++			return i
++		}
++		i++
++		if n < 32 {
++			close++
++			if close >= 3 {
++				break
++			}
++		} else {
++			close = 0
++		}
++	}
++	if i >= end {
++		return -1
++	}
++	n := bytealg.IndexString(s[i:], lit)
++	if n < 0 {
++		return -1
++	}
++	return n + i
++}
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -284,3 +284,78 @@
+ 	MOVD $-1, R0
+ 	MOVD R0, ret+32(FP)
+ 	RET
++
++// Test the last four bytes at each possible alignment. Only load the
++// first four bytes for blocks with at least one possible match.
++TEXT ·wordEnds(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD lit_base+16(FP), R2
++	MOVD lit_len+24(FP), R3
++	MOVD R0, R8
++	SUB R3, R1
++	SUB $15, R1
++	ADD R0, R1, R9
++	SUB $4, R3
++	MOVWU (R2)(R3), R4
++	MOVWU (R2), R5
++	VDUP R4, V0.S4
++	VDUP R5, V1.S4
++	MOVD $0xff00, R4
++	MOVD $0xffff0000, R5
++	VDUP R4, V2.H8
++	VDUP R5, V3.S4
++	PCALIGN $16
++words:
++	ADD R3, R0, R6
++	FMOVQ 0(R6), F4
++	FMOVQ 1(R6), F5
++	FMOVQ 2(R6), F6
++	FMOVQ 3(R6), F7
++	VCMEQ V0.S4, V4.S4, V4.S4
++	VCMEQ V0.S4, V5.S4, V5.S4
++	VCMEQ V0.S4, V6.S4, V6.S4
++	VCMEQ V0.S4, V7.S4, V7.S4
++	VORR V4.B16, V5.B16, V8.B16
++	VORR V6.B16, V7.B16, V9.B16
++	VORR V8.B16, V9.B16, V8.B16
++	VSHRN $4, V8.H8, V8.B8
++	VMOV V8.D[0], R5
++	CBNZ R5, refine
++advance:
++	CMP R9, R0
++	BEQ miss
++	ADD $16, R0
++	CMP R9, R0
++	CSEL LS, R0, R9, R0
++	B words
++refine:
++	FMOVQ 0(R0), F8
++	FMOVQ 1(R0), F9
++	FMOVQ 2(R0), F10
++	FMOVQ 3(R0), F11
++	VCMEQ V1.S4, V8.S4, V8.S4
++	VCMEQ V1.S4, V9.S4, V9.S4
++	VCMEQ V1.S4, V10.S4, V10.S4
++	VCMEQ V1.S4, V11.S4, V11.S4
++	VAND V4.B16, V8.B16, V4.B16
++	VAND V5.B16, V9.B16, V5.B16
++	VAND V6.B16, V10.B16, V6.B16
++	VAND V7.B16, V11.B16, V7.B16
++	// Interleave four masks into one byte per starting position.
++	VBIT V2.B16, V5.B16, V4.B16
++	VBIT V2.B16, V7.B16, V6.B16
++	VBIT V3.B16, V6.B16, V4.B16
++	VSHRN $4, V4.H8, V4.B8
++	VMOV V4.D[0], R5
++	CBZ R5, advance
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, ret+32(FP)
++	RET
++miss:
++	MOVD $-1, R0
++	MOVD R0, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_arm64_test.go b/src/regexp/literal_pair_arm64_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/literal_pair_arm64_test.go
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build goexperiment.simdstable && !race && !msan && !asan
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestLiteralWordEnds checks lane order and the overlapping final block.
++// A prefix and suffix can agree even when the complete literal differs.
++func TestLiteralWordEnds(t *testing.T) {
++	for size := 8; size <= 32; size++ {
++		lit := "abcd" + strings.Repeat("z", size-8) + "0123"
++		for starts := 16; starts <= 80; starts++ {
++			b := make([]byte, starts+size-1)
++			for pos := 0; pos < starts; pos++ {
++				clear(b)
++				copy(b[pos:], lit)
++				if i := wordEnds(string(b), lit); i != pos {
++					t.Fatalf("size %d, starts %d, want %d, got %d", size, starts, pos, i)
++				}
++			}
++			for i := 0; i < size; i++ {
++				b[starts-1+i] ^= 1
++				want := starts - 1
++				if i < 4 || i >= size-4 {
++					want = -1
++				}
++				if got := wordEnds(string(b), lit); got != want {
++					t.Fatalf("size %d, byte %d, want %d, got %d", size, i, want, got)
++				}
++				b[starts-1+i] ^= 1
++			}
++		}
++		for _, text := range []string{lit, strings.Repeat(lit, 64), strings.Repeat("abcd0123", 128) + lit, strings.Repeat("abcd"+strings.Repeat("x", size-8)+"0123", 128) + lit, strings.Repeat("x", 50) + lit + lit} {
++			if got, want := denseIndex(text, lit), strings.Index(text, lit); got != want {
++				t.Fatalf("size %d, input %d, got %d, want %d", size, len(text), got, want)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -375,3 +375,30 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralHeader checks that a two-byte header cannot force the native
++// search when the body has different bytes with the same low six bits.
++func TestLiteralHeader(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	const lit = "01101000"
++	header := strings.Repeat("01", 128)
++	re := MustCompile(lit)
++	for _, body := range []string{"x", "pq", "0", "01", "0123456789"} {
++		text := header + strings.Repeat(body, 32768) + lit
++		if got := samplePair(text, lit).native; got != (body == "01") {
++			t.Fatalf("native search on repeated %q = %t", body, got)
++		}
++		at := 0
++		for m := range re.AllStringIndex(text) {
++			if m[0] != at+strings.Index(text[at:], lit) || m[1] != m[0]+len(lit) {
++				t.Fatalf("body %q returned %v", body, m)
++			}
++			at = m[1]
++		}
++		if strings.Contains(text[at:], lit) {
++			t.Fatalf("missed literal on repeated %q", body)
++		}
++	}
++}

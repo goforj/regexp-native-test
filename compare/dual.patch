@@ -1,0 +1,663 @@
+diff --git a/src/regexp/exact_test.go b/src/regexp/exact_test.go
+--- a/src/regexp/exact_test.go
++++ b/src/regexp/exact_test.go
+@@ -196,7 +196,11 @@
+ func TestRequiredByte(t *testing.T) {
+ 	for _, expr := range []string{"[A-Z]a*b?.*q", "[A-Z].*(q)", "[A-Z].*q", "[A-Z](?s:.*)q", "[A-Z].*?q"} {
+ 		re := MustCompile(expr)
+-		if end, ok := re.plan.(requiredEnd); !ok || end != "q" {
++		if expr == "[A-Z].*q" {
++			if _, ok := re.plan.(*lineSearch); !ok {
++				t.Fatalf("missing line search for %q", expr)
++			}
++		} else if end, ok := re.plan.(requiredEnd); !ok || end != "q" {
+ 			t.Fatalf("missing required byte for %q, got %T", expr, re.plan)
+ 		}
+ 		ref := *re
+diff --git a/src/regexp/line.go b/src/regexp/line.go
+--- a/src/regexp/line.go
++++ b/src/regexp/line.go
+@@ -19,6 +19,25 @@
+ 	anchored       bool
+ 	leading        bool
+ 	indent         [utf8.RuneSelf]bool
++	first, tail    lineRange
++}
++
++// lineRange is a nonempty ASCII range confined to one line.
++// A zero high byte marks an unused range.
++type lineRange struct{ lo, hi byte }
++
++// asLineRange excludes classes that could cross a newline or split a rune.
++func asLineRange(x *syntax.Regexp) lineRange {
++	if x.Op != syntax.OpCharClass || len(x.Rune) != 2 || x.Rune[1] >= utf8.RuneSelf ||
++		x.Rune[0] <= '\n' && x.Rune[1] >= '\n' {
++		return lineRange{}
++	}
++	return lineRange{byte(x.Rune[0]), byte(x.Rune[1])}
++}
++
++// contains checks both endpoints of the inclusive ASCII range.
++func (r lineRange) contains(c byte) bool {
++	return c >= r.lo && c <= r.hi
+ }
+ 
+ // lineLiteral limits byte searches to exact literals that cannot span lines.
+@@ -71,15 +90,28 @@
+ 			sub = sub[1:]
+ 		}
+ 	}
++	var p lineSearch
++	if len(sub) == 4 && sub[3].Op == syntax.OpPlus && sub[3].Flags&syntax.NonGreedy == 0 {
++		p.tail = asLineRange(sub[3].Sub[0])
++		if p.tail.hi == 0 {
++			return nil
++		}
++		sub = sub[:3]
++	}
+ 	if len(sub) < 2 || len(sub) > 3 || !lineWildcard(sub[1]) {
+ 		return nil
+ 	}
+-	var p lineSearch
+ 	p.anchored = anchored
+ 	p.leading = leading
+ 	p.prefix = lineLiteral(sub[0])
+ 	if p.prefix == "" {
+-		return nil
++		if anchored || leading {
++			return nil
++		}
++		p.first = asLineRange(sub[0])
++		if p.first.hi == 0 {
++			return nil
++		}
+ 	}
+ 	if len(sub) == 3 {
+ 		p.suffix = lineLiteral(sub[2])
+@@ -118,13 +150,26 @@
+ // line. If no suffix follows this prefix, none can follow a later one on
+ // the same line. A successful search leaves no further complete suffix.
+ func searchLine[S string | []byte](s S, pos int, p *lineSearch) (int, int) {
++	// A missing suffix rules out every line without scanning each prefix.
++	if p.first.hi != 0 && p.suffix != "" && len(s)-pos >= 256 && p.first.contains(s[pos]) && runByteIndex(s[pos+1:], p.suffix[0]) < 0 {
++		return -1, 0
++	}
+ 	for pos < len(s) {
+-		i := indexLiteral(s[pos:], p.prefix)
+-		if i < 0 {
+-			break
+-		}
+-		start := pos + i
+-		body := start + len(p.prefix)
++		var start, body int
++		if p.first.hi != 0 {
++			start = skipOutsideRange(s, pos, []rune{rune(p.first.lo), rune(p.first.hi)})
++			if start == len(s) {
++				break
++			}
++			body = start + 1
++		} else {
++			i := indexLiteral(s[pos:], p.prefix)
++			if i < 0 {
++				break
++			}
++			start = pos + i
++			body = start + len(p.prefix)
++		}
+ 		if p.leading {
+ 			switch v := any(s[pos:start]).(type) {
+ 			case string:
+@@ -157,6 +202,25 @@
+ 		if p.suffix == "" {
+ 			return start, end
+ 		}
++		if p.tail.hi != 0 {
++			// A greedy wildcard selects the last suffix followed by
++			// at least one byte of the final run.
++			n := len(p.suffix)
++			for j := end - n - 1; j >= body; j-- {
++				if s[j] == p.suffix[0] && p.tail.contains(s[j+n]) && string(s[j:j+n]) == p.suffix {
++					k := j + n + 1
++					for k < end && p.tail.contains(s[k]) {
++						k++
++					}
++					return start, k
++				}
++			}
++			if end == len(s) {
++				break
++			}
++			pos = end + 1
++			continue
++		}
+ 		var last int
+ 		switch v := any(s[body:end]).(type) {
+ 		case string:
+diff --git a/src/regexp/line_test.go b/src/regexp/line_test.go
+--- a/src/regexp/line_test.go
++++ b/src/regexp/line_test.go
+@@ -13,7 +13,7 @@
+ // TestLineSearch checks both ends of each match when prefixes overlap,
+ // a previous line fails, or the search resumes inside the indentation.
+ func TestLineSearch(t *testing.T) {
+-	for _, expr := range []string{`(?m)^[ \t]*//[^\n]*`, `(?m)^ *#.*`, `(?m)^abc.*abc`, `(?m)^[ab]*xy.*z`, `ab.*ab`, `aaa.*aa`, `if .* != nil \{`, `a.*`, `x.*x`, `(?m)^\x00.*!`} {
++	for _, expr := range []string{`[ab].*abc`, `[A-Z].*xyz[a-z]+`, `foo.*bar[0-9]+`, `[a-z].*`, `(?m)^[ \t]*//[^\n]*`, `(?m)^ *#.*`, `(?m)^abc.*abc`, `(?m)^[ab]*xy.*z`, `ab.*ab`, `aaa.*aa`, `if .* != nil \{`, `a.*`, `x.*x`, `(?m)^\x00.*!`} {
+ 		re := MustCompile(expr)
+ 		if _, ok := re.plan.(*lineSearch); !ok {
+ 			t.Errorf("no line search for %q", expr)
+@@ -21,7 +21,7 @@
+ 		}
+ 		ref := *re
+ 		ref.plan = nil
+-		for _, s := range []string{"", "a\n#\n #!\r\n\t#\nxyz", "not //x\n\t //\xff🙂\r\n  /// a\n //", "aaaaa\nabcabcabc\nabc\nabcabc", "if a != nil { if b != nil {\nif \n != nil {", "\x00x!y!\nxxy\nab\nababab\nabaaxyxzz", "界a\x80a\xffa\n\n\t// final", strings.Repeat(" ", 129) + "// x\n" + strings.Repeat("if ", 48) + "\n#"} {
++		for _, s := range []string{"AxyzqxyzZ\nZxyzabc\xffXYZxyzabcxyzdef", "aabcabc\nbabc", "foobar1bar2bar\nfoo界bar567", "", "a\n#\n #!\r\n\t#\nxyz", "not //x\n\t //\xff🙂\r\n  /// a\n //", "aaaaa\nabcabcabc\nabc\nabcabc", "if a != nil { if b != nil {\nif \n != nil {", "\x00x!y!\nxxy\nab\nababab\nabaaxyxzz", "界a\x80a\xffa\n\n\t// final", strings.Repeat(" ", 129) + "// x\n" + strings.Repeat("if ", 48) + "\n#"} {
+ 			raw := []byte(s)
+ 			for pos := 0; pos <= len(s); pos++ {
+ 				want := ref.find(nil, nil, s, pos, 2, nil)
+@@ -32,7 +32,7 @@
+ 			checkSearch(t, re, s)
+ 		}
+ 	}
+-	for _, expr := range []string{`ab[^\r\n]*cd`, `ab[^x]*cd`, `ab[^\n]*?cd`, `ab.*?cd`, `(?s)ab.*cd`, `(?i)ab.*cd`, `a.*(?i:b)`, `a.*\nb`, `a\n.*b`, `a.*界`, `(?m)^\s*//.*`, `(?m)^[ab]*abc.*`, `(?m)^[a界]*//.*`, `(?m)^界*//.*`, `(?m)^(?:ab)*//.*`, `(?m)^(x)*//.*`, `(ab).*cd`, `ab.*(cd)`, `ab.*cd.*ef`, `a.*$`, strings.Repeat("a", 33) + ".*b"} {
++	for _, expr := range []string{`[a界].*abc`, `[A-Z].*abc[a-z]+?`, `[A-Z].*abc[\x00-z]+`, `[\x00-z].*abc`, `[A-Z].*abc[0-9界]+`, `[A-Z].*abc(\d+)`, `ab[^\r\n]*cd`, `ab[^x]*cd`, `ab[^\n]*?cd`, `ab.*?cd`, `(?s)ab.*cd`, `(?i)ab.*cd`, `a.*(?i:b)`, `a.*\nb`, `a\n.*b`, `a.*界`, `(?m)^\s*//.*`, `(?m)^[ab]*abc.*`, `(?m)^[a界]*//.*`, `(?m)^界*//.*`, `(?m)^(?:ab)*//.*`, `(?m)^(x)*//.*`, `(ab).*cd`, `ab.*(cd)`, `ab.*cd.*ef`, `a.*$`, strings.Repeat("a", 33) + ".*b"} {
+ 		if _, ok := MustCompile(expr).plan.(*lineSearch); ok {
+ 			t.Errorf("unexpected line search for %q", expr)
+ 		}
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -320,3 +320,43 @@
+ 	}
+ 	return pos + i
+ }
++
++// wordEnds finds the first position matching the first and last four bytes.
++// The caller provides at least wordLanes possible starting positions.
++//
++//go:noescape
++func wordEnds(s, lit string) int
++
++// denseIndex checks both ends before comparing the rest of the literal.
++// Repeated close candidates return to the native substring search.
++func denseIndex(s, lit string) int {
++	end := len(s) - len(lit) + 1
++	i, close := 0, 0
++	for end-i >= wordLanes {
++		n := wordEnds(s[i:], lit)
++		if n < 0 {
++			return -1
++		}
++		i += n
++		if len(lit) == 8 || s[i:i+len(lit)] == lit {
++			return i
++		}
++		i++
++		if n < 32 {
++			close++
++			if close >= 3 {
++				break
++			}
++		} else {
++			close = 0
++		}
++	}
++	if i >= end {
++		return -1
++	}
++	n := bytealg.IndexString(s[i:], lit)
++	if n < 0 {
++		return -1
++	}
++	return n + i
++}
+diff --git a/src/regexp/literal_filter_amd64.go b/src/regexp/literal_filter_amd64.go
+--- a/src/regexp/literal_filter_amd64.go
++++ b/src/regexp/literal_filter_amd64.go
+@@ -6,10 +6,10 @@
+ 
+ package regexp
+ 
+-import (
+-	"internal/bytealg"
+-	"simd/archsimd"
+-)
++import "simd/archsimd"
++
++// wordLanes is the number of possible starts per word comparison block.
++const wordLanes = 32
+ 
+ // filterLongUTF8 selects the pair scanner for long non-ASCII literals.
+ // On arm64, probing a continuation byte with IndexByte is cheaper.
+@@ -17,6 +17,3 @@
+ 
+ // literalSIMD requires the AVX2 instructions used by the pair scanner.
+ func literalSIMD() bool { return archsimd.X86.AVX2() }
+-
+-// denseIndex uses the native comparison for common short literals.
+-func denseIndex(s, lit string) int { return bytealg.IndexString(s, lit) }
+diff --git a/src/regexp/literal_filter_arm64.go b/src/regexp/literal_filter_arm64.go
+--- a/src/regexp/literal_filter_arm64.go
++++ b/src/regexp/literal_filter_arm64.go
+@@ -6,7 +6,8 @@
+ 
+ package regexp
+ 
+-import "internal/bytealg"
++// wordLanes is the number of possible starts per word comparison block.
++const wordLanes = 16
+ 
+ // filterLongUTF8 selects the pair scanner for long non-ASCII literals.
+ // On arm64, probing a continuation byte with IndexByte is cheaper.
+@@ -14,43 +15,3 @@
+ 
+ // literalSIMD is available on every supported arm64 processor.
+ func literalSIMD() bool { return true }
+-
+-// wordEnds finds the first position matching the first and last four bytes.
+-// The caller provides at least sixteen possible starting positions.
+-//
+-//go:noescape
+-func wordEnds(s, lit string) int
+-
+-// denseIndex checks both ends before comparing the rest of the literal.
+-// Repeated close candidates return to the native substring search.
+-func denseIndex(s, lit string) int {
+-	end := len(s) - len(lit) + 1
+-	i, close := 0, 0
+-	for end-i >= 16 {
+-		n := wordEnds(s[i:], lit)
+-		if n < 0 {
+-			return -1
+-		}
+-		i += n
+-		if len(lit) == 8 || s[i:i+len(lit)] == lit {
+-			return i
+-		}
+-		i++
+-		if n < 32 {
+-			close++
+-			if close >= 3 {
+-				break
+-			}
+-		} else {
+-			close = 0
+-		}
+-	}
+-	if i >= end {
+-		return -1
+-	}
+-	n := bytealg.IndexString(s[i:], lit)
+-	if n < 0 {
+-		return -1
+-	}
+-	return n + i
+-}
+diff --git a/src/regexp/literal_pair_amd64.s b/src/regexp/literal_pair_amd64.s
+--- a/src/regexp/literal_pair_amd64.s
++++ b/src/regexp/literal_pair_amd64.s
+@@ -176,3 +176,68 @@
+ 	VZEROUPPER
+ 	MOVQ $-1, ret+32(FP)
+ 	RET
++
++// wordEnds tests the last four bytes at all four alignments before
++// loading the first four bytes of any matching block.
++TEXT ·wordEnds(SB),NOSPLIT,$0-40
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ lit_base+16(FP), SI
++	MOVQ lit_len+24(FP), DX
++	MOVQ DI, R8
++	SUBQ DX, CX
++	LEAQ -31(DI)(CX*1), R9
++	SUBQ $4, DX
++	VPBROADCASTD (SI)(DX*1), Y0
++	VPBROADCASTD (SI), Y1
++	PCALIGN $16
++words:
++	VPCMPEQD (DI)(DX*1), Y0, Y2
++	VPCMPEQD 1(DI)(DX*1), Y0, Y3
++	VPCMPEQD 2(DI)(DX*1), Y0, Y4
++	VPCMPEQD 3(DI)(DX*1), Y0, Y5
++	VPOR Y2, Y3, Y6
++	VPOR Y4, Y5, Y7
++	VPOR Y6, Y7, Y6
++	VPMOVMSKB Y6, AX
++	TESTL AX, AX
++	JNE refine
++advance:
++	CMPQ DI, R9
++	JAE miss
++	ADDQ $32, DI
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	JMP words
++refine:
++	VPCMPEQD (DI), Y1, Y6
++	VPCMPEQD 1(DI), Y1, Y7
++	VPCMPEQD 2(DI), Y1, Y8
++	VPCMPEQD 3(DI), Y1, Y9
++	VPAND Y6, Y2, Y2
++	VPAND Y7, Y3, Y3
++	VPAND Y8, Y4, Y4
++	VPAND Y9, Y5, Y5
++	// Each comparison sets four bits. Keep one for its alignment.
++	VPMOVMSKB Y2, AX
++	VPMOVMSKB Y3, BX
++	VPMOVMSKB Y4, CX
++	VPMOVMSKB Y5, SI
++	ANDL $0x11111111, AX
++	ANDL $0x22222222, BX
++	ANDL $0x44444444, CX
++	ANDL $0x88888888, SI
++	ORL BX, AX
++	ORL SI, CX
++	ORL CX, AX
++	JE advance
++	BSFL AX, AX
++	SUBQ R8, DI
++	ADDQ DI, AX
++	VZEROUPPER
++	MOVQ AX, ret+32(FP)
++	RET
++miss:
++	VZEROUPPER
++	MOVQ $-1, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -402,3 +402,40 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralWordEnds checks lane order and the overlapping final block.
++// A prefix and suffix can agree even when the complete literal differs.
++func TestLiteralWordEnds(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for size := 8; size <= 32; size++ {
++		lit := "abcd" + strings.Repeat("z", size-8) + "0123"
++		for starts := wordLanes; starts <= 80; starts++ {
++			b := make([]byte, starts+size-1)
++			for pos := 0; pos < starts; pos++ {
++				clear(b)
++				copy(b[pos:], lit)
++				if i := wordEnds(string(b), lit); i != pos {
++					t.Fatalf("size %d, starts %d, want %d, got %d", size, starts, pos, i)
++				}
++			}
++			for i := 0; i < size; i++ {
++				b[starts-1+i] ^= 1
++				want := starts - 1
++				if i < 4 || i >= size-4 {
++					want = -1
++				}
++				if got := wordEnds(string(b), lit); got != want {
++					t.Fatalf("size %d, byte %d, want %d, got %d", size, i, want, got)
++				}
++				b[starts-1+i] ^= 1
++			}
++		}
++		for _, text := range []string{lit, strings.Repeat(lit, 64), strings.Repeat("abcd0123", 128) + lit, strings.Repeat("abcd"+strings.Repeat("x", size-8)+"0123", 128) + lit, strings.Repeat("x", 50) + lit + lit} {
++			if got, want := denseIndex(text, lit), strings.Index(text, lit); got != want {
++				t.Fatalf("size %d, input %d, got %d, want %d", size, len(text), got, want)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/segments.go b/src/regexp/segments.go
+--- a/src/regexp/segments.go
++++ b/src/regexp/segments.go
+@@ -6,6 +6,7 @@
+ 
+ import (
+ 	"bytes"
++	"math/bits"
+ 	"regexp/syntax"
+ 	"strings"
+ 	"unicode/utf8"
+@@ -21,9 +22,9 @@
+ // A one-byte leading class can share bytes with the next run. All
+ // other adjacent class pairs must be disjoint.
+ type literalRuns struct {
+-	flags       [utf8.RuneSelf]byte
+-	left, right [2]classSpan
+-	word, last  bool
++	flags               [utf8.RuneSelf]byte
++	left, right         [2]classSpan
++	word, last, bounded bool
+ }
+ 
+ // contains excludes both UTF-8 sequences and malformed bytes. All
+@@ -95,6 +96,14 @@
+ 		if !p.addClass(&p.right[j], x, 4<<j) || p.right[j].min == 0 {
+ 			return nil
+ 		}
++	}
++	// A single leading byte followed by at most 63 bytes of a
++	// second class fits in one word, even if the literal overlaps.
++	if !p.word && len(sub) == 3 && p.left[1].min == 1 && p.left[1].max == 1 &&
++		p.left[0].max > p.left[0].min && p.left[0].max < 64 && p.flags[literal[0]]&1 != 0 {
++		p.bounded = true
++		plan := p
++		return &plan
+ 	}
+ 	// If a mandatory byte starts a variable run, the first literal
+ 	// byte must end the run so the end position is unambiguous.
+@@ -173,6 +182,10 @@
+ 		return start, end, true
+ 	}
+ 	p, lit := f.runs, f.literal
++	if p.bounded {
++		start, end := searchBoundedRun(s, pos, f)
++		return start, end, true
++	}
+ 	work := 0
+ search:
+ 	for next := pos; next <= len(s)-len(lit); {
+@@ -295,3 +308,59 @@
+ 	}
+ 	return -1, 0
+ }
++
++// searchBoundedRun matches a leading class, a bounded repetition and
++// a final literal. Bit j is set if the leading class matched j+1 bytes
++// ago and the next j bytes all matched the repetition.
++func searchBoundedRun[S string | []byte](s S, pos int, f *infixFilter) (int, int) {
++	p, lit := f.runs, f.literal
++	lo, hi := int(p.left[0].min), int(p.left[0].max)
++	last := len(s) - len(lit)
++	if len(s)-pos >= 256 && !p.contains(s[pos], 2) {
++		pos = skipFirstRune(s, pos, f.before[0].inst.Rune)
++	}
++	if last-pos <= lo {
++		return -1, 0
++	}
++	// Only runs of lo through hi bytes can end at the literal.
++	mask := (uint64(2) << hi) - (uint64(1) << lo)
++	// Return to substring search after a block. A single near miss
++	// should not force a byte-by-byte scan of the remaining input.
++	for next := pos + lo + 1; next <= last; {
++		n := indexLiteral(s[next:], lit)
++		if n < 0 {
++			break
++		}
++		next += n
++		// Include any start that reaches the first literal in this block.
++		from := max(pos, next-hi-1)
++		next += min(512, last+1-next)
++		var active uint64
++		for i := from; i < next; i++ {
++			c := s[i]
++			if c >= utf8.RuneSelf {
++				active = 0
++				continue
++			}
++			if c == lit[0] && active&mask != 0 && string(s[i:i+len(lit)]) == lit {
++				// Any earlier start that reaches a later literal would
++				// also reach this one. Find the longest match at this start.
++				used := bits.Len64(active&mask) - 1
++				start := i - used - 1
++				limit := i + min(hi-used, last-i)
++				end := i + len(lit)
++				for j := i; j < limit && p.contains(s[j], 1); j++ {
++					if s[j+1] == lit[0] && string(s[j+1:j+1+len(lit)]) == lit {
++						end = j + 1 + len(lit)
++					}
++				}
++				return start, end
++			}
++			// Bit zero of flags continues every live run. Bit one
++			// starts a new run even when the classes overlap.
++			flags := p.flags[c]
++			active = (active << 1 & -uint64(flags&1)) | uint64(flags>>1)
++		}
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/visits_test.go b/src/regexp/visits_test.go
+--- a/src/regexp/visits_test.go
++++ b/src/regexp/visits_test.go
+@@ -154,15 +154,9 @@
+ // A failed reverse scan must not hide a later match, even if classes
+ // overlap or the earlier candidate came from a nibble collision.
+ func TestRunStart(t *testing.T) {
+-	for _, expr := range []string{"[ab][bc]{2,4}xyz", "[a-z][bc]{2,4}xyz", "[ab][c-w]{2,4}xyz", "[ab][c-z]{2,4}xyz", "[ab][bc]{2,4}xyz[d-f]+"} {
++	for _, expr := range []string{"[ab][bc]{2,4}xyz", "[a-z][bc]{2,4}xyz", "[ab][c-w]{2,4}xyz", "[ab][c-z]{2,4}xyz", "[a-c][b-z]{2,4}xyz", "[ab][bc]{2,4}xyz[d-f]+"} {
+ 		re := MustCompile(expr)
+ 		f, ok := re.plan.(*infixFilter)
+-		if expr == "[ab][c-z]{2,4}xyz" {
+-			if ok && f.runs != nil {
+-				t.Fatal("variable class overlaps the following literal")
+-			}
+-			continue
+-		}
+ 		if !ok || f.runs == nil {
+ 			t.Fatalf("missing literal runs for %s", expr)
+ 		}
+@@ -188,3 +182,71 @@
+ 		}
+ 	}
+ }
++
++// TestBoundedRun checks greedy extensions, overlapping starts and the
++// largest repetition that fits in the set of active starts.
++func TestBoundedRun(t *testing.T) {
++	for _, expr := range []string{"[ab][ab]{0,4}aaa", "[ab][bc]{2,4}bcb", "[ab][bc]{1,3}ba", "[ab][a-z]{2,4}xyz", "[ab][ab]{0,63}aab", "[ab][bc]{1,63}bc"} {
++		re := MustCompile(expr)
++		parsed, err := syntax.Parse(expr, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		f := compileInfix(parsed)
++		if f == nil || f.runs == nil || !f.runs.bounded {
++			t.Fatalf("missing bounded search for %s", expr)
++		}
++		// Force the class plan when a different valid optimization wins.
++		re.plan, re.window = f, byteWindow{}
++		for _, longest := range []bool{false, true} {
++			if longest {
++				re.Longest()
++			}
++			ref := *re
++			ref.plan = nil
++			ref.maxBitStateLen = 0
++			for _, s := range []string{"", "a", "aaaa", "aaaaaaa", "abbcbcbcb", "bbababa", "acbcba\xffabbcbcb", "abxyzxyz", "abccxyzxyz", "界aabaz", "bcbcbba", strings.Repeat("c", 4096) + "abbbcb", strings.Repeat("a", 65) + "b", strings.Repeat("a", 66) + "b", strings.Repeat("b", 130) + "c"} {
++				want := ref.FindAllStringIndex(s, -1)
++				for _, got := range [][][]int{re.FindAllStringIndex(s, -1), re.FindAllIndex([]byte(s), -1)} {
++					if !slices.EqualFunc(got, want, slices.Equal[[]int]) {
++						t.Fatalf("%s on %d bytes got %v want %v", expr, len(s), got, want)
++					}
++				}
++			}
++		}
++	}
++	for _, expr := range []string{"[ab][ab]{0,64}aab", "[ab][bc]{1,3}?bc", "[ab]+[bc]{1,3}bc", "[ab][bc]{1,3}bc[cd]+", "[ab][b界]{1,3}bb", "[ab][bc]{1,3}(bb)"} {
++		parsed, err := syntax.Parse(expr, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if f := compileInfix(parsed); f != nil && f.runs != nil && f.runs.bounded {
++			t.Fatalf("unexpected bounded search for %s", expr)
++		}
++	}
++}
++
++// TestBoundedRunBlocks checks that a run may start before the block
++// containing the first valid suffix after a long stretch of misses.
++func TestBoundedRunBlocks(t *testing.T) {
++	for _, expr := range []string{"[ab][c-z]{2,4}xyz", "[ac][b-z]{2,63}xyz", "[a-c][b-z]{0,7}xyz"} {
++		re := MustCompile(expr)
++		f, ok := re.plan.(*infixFilter)
++		if !ok || f.runs == nil || !f.runs.bounded {
++			t.Fatalf("no bounded run for %s", expr)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, offset := range []int{0, 1, 2, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025} {
++			text := "a!xyzxxxxyz" + strings.Repeat("!", offset) + "accxyzxyzÿabcxyz"
++			for _, pos := range []int{0, 1, 7, len(text) - 10} {
++				want := ref.find(nil, nil, text, pos, 2, nil)
++				for _, got := range [][]int{re.find(nil, nil, text, pos, 2, nil), re.find(nil, []byte(text), "", pos, 2, nil)} {
++					if !slices.Equal(got, want) {
++						t.Fatalf("%q offset %d start %d got %v want %v", expr, offset, pos, got, want)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/literal_pair_arm64_test.go b/src/regexp/literal_pair_arm64_test.go
+deleted file mode 100644
+--- a/src/regexp/literal_pair_arm64_test.go
++++ /dev/null
+@@ -1,46 +0,0 @@
+-// Copyright 2026 The Go Authors. All rights reserved.
+-// Use of this source code is governed by a BSD-style
+-// license that can be found in the LICENSE file.
+-
+-//go:build goexperiment.simdstable && !race && !msan && !asan
+-
+-package regexp
+-
+-import (
+-	"strings"
+-	"testing"
+-)
+-
+-// TestLiteralWordEnds checks lane order and the overlapping final block.
+-// A prefix and suffix can agree even when the complete literal differs.
+-func TestLiteralWordEnds(t *testing.T) {
+-	for size := 8; size <= 32; size++ {
+-		lit := "abcd" + strings.Repeat("z", size-8) + "0123"
+-		for starts := 16; starts <= 80; starts++ {
+-			b := make([]byte, starts+size-1)
+-			for pos := 0; pos < starts; pos++ {
+-				clear(b)
+-				copy(b[pos:], lit)
+-				if i := wordEnds(string(b), lit); i != pos {
+-					t.Fatalf("size %d, starts %d, want %d, got %d", size, starts, pos, i)
+-				}
+-			}
+-			for i := 0; i < size; i++ {
+-				b[starts-1+i] ^= 1
+-				want := starts - 1
+-				if i < 4 || i >= size-4 {
+-					want = -1
+-				}
+-				if got := wordEnds(string(b), lit); got != want {
+-					t.Fatalf("size %d, byte %d, want %d, got %d", size, i, want, got)
+-				}
+-				b[starts-1+i] ^= 1
+-			}
+-		}
+-		for _, text := range []string{lit, strings.Repeat(lit, 64), strings.Repeat("abcd0123", 128) + lit, strings.Repeat("abcd"+strings.Repeat("x", size-8)+"0123", 128) + lit, strings.Repeat("x", 50) + lit + lit} {
+-			if got, want := denseIndex(text, lit), strings.Index(text, lit); got != want {
+-				t.Fatalf("size %d, input %d, got %d, want %d", size, len(text), got, want)
+-			}
+-		}
+-	}
+-}
