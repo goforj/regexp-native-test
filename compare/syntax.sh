@@ -13,7 +13,7 @@ echo "$GITHUB_SHA"
 rev=$(cat inputs/revision.txt)
 git init -q "$work/go"
 git -C "$work/go" fetch -q --depth=1 https://github.com/golang/go.git "$rev"
-git -C "$work/go" checkout -q FETCH_HEAD -- src/regexp
+git -C "$work/go" checkout -q FETCH_HEAD -- src/regexp src/go/build/deps_test.go
 test "$(git -C "$work/go" rev-parse FETCH_HEAD)" = "$rev"
 echo "$rev"
 cd compare
@@ -22,7 +22,8 @@ sha256sum "$work/go/src/regexp/syntax/"{prog.go,regexp.go,parse.go,compile.go,re
 sides=(stock boundary rendering both)
 for side in "${sides[@]}" integrated; do
     dir="$work/$side"
-    mkdir -p "$dir/src"
+    mkdir -p "$dir/src/go/build"
+    cp "$work/go/src/go/build/deps_test.go" "$dir/src/go/build"
     cp -a "$work/go/src/regexp" "$dir/src"
     if test "$side" = integrated; then
         git -C "$dir" apply --whitespace=error "$PWD/go-865164.patch"
