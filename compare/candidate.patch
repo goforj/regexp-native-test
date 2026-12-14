@@ -1,0 +1,311 @@
+diff --git a/src/regexp/dot_probe_test.go b/src/regexp/dot_probe_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/dot_probe_test.go
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestProbeAfterDot checks every start offset, including partial UTF-8,
++// and preserves the position of a failed candidate on interpreter fallback.
++func TestProbeAfterDot(t *testing.T) {
++	for _, expr := range []string{
++		".y", "(?s).y", ".\\n", ".\\x00", ".aa", ".(a)b", ".(a)(b)*", ".x\\b",
++		".bc(d|e)*$", ".bc(?:d|e)*$", ".bc([de])*?z", ".bc([de])*d", ".bc([cd])*d",
++		".ab[0-9]+", ".ab[ab0-9]+X", ".ab[ab]*", ".ab[ab]+b", ".ab[ab]{2,}!", ".ab[ab]*X", ".ab[ab]+$", ".ab[0-9]{2}!", ".ab([0-9])*!", ".a(a|aa)*b", ".ab(?:[0-9]?)*X",
++		".ab((x|y))*$", ".ab(?i:k)*Z", ".ab[αβ]*", ".\\babc", ".(?i:k)", ".ab(?:|x)*y",
++		"ab((x|y))*$", "ab[cd]*!", "ab([ab])*b", "ab[cd]*?", "ab[cd]*", "ab(c?)*d",
++	} {
++		re, err := Compile(expr)
++		if err != nil {
++			t.Fatal(err)
++		}
++		ref := *re
++		ref.plan, ref.maxBitStateLen = nil, 0
++		for _, longest := range []bool{false, true} {
++			re.longest, ref.longest = longest, longest
++			for _, text := range []string{
++				"", "y", "\nyy", "\n\ny", "界y", "\x80y", "\xff\xe7\x95y", "\n\x00a\x00", "xaaaa", "xx ",
++				"\nabcxabcdded", "abc", "xabcde", "xbc", "xbcd", "xbccdd", "xbcddz", "aabxyy", "abxxx",
++				"\nabab123!xab1!", "xababX", "xaba!xababb!", "xabab!xababX", "xabb", "xabKZ", "xabαβ", "abab", "abcc!", "xababa", "aabxy",
++				"xab" + strings.Repeat("1", 75) + "X", strings.Repeat("a", 48) + "b", "aaab\xffaab",
++			} {
++				for at := 0; at <= len(text); at++ {
++					for _, n := range []int{0, 2, re.prog.NumCap} {
++						want := ref.find(nil, nil, text, at, n, nil)
++						str := re.find(nil, nil, text, at, n, nil)
++						raw := re.find(nil, []byte(text), "", at, n, nil)
++						if !reflect.DeepEqual(str, want) || !reflect.DeepEqual(raw, want) {
++							t.Fatalf("%q on %q at %d longest=%t ncap=%d got %v %v, want %v", expr, text, at, longest, n, str, raw, want)
++						}
++					}
++				}
++				if !reflect.DeepEqual(re.FindAllStringIndex(text, -1), ref.FindAllStringIndex(text, -1)) ||
++					re.ReplaceAllString(text, "<$0,$1>") != ref.ReplaceAllString(text, "<$0,$1>") {
++					t.Fatalf("%q on %q longest=%t disagrees on successive matches", expr, text, longest)
++				}
++			}
++		}
++	}
++}
++
++// TestDotProbeBounds forces a restart after consuming a multibyte wildcard.
++func TestDotProbeBounds(t *testing.T) {
++	re, err := Compile(".ab[0-9b]+[XY]")
++	if err != nil {
++		t.Fatal(err)
++	}
++	p, ok := re.plan.(*prefixProbe)
++	if !ok || !p.dot {
++		t.Fatalf("unexpected plan %T", re.plan)
++	}
++	text := "xab!界ab" + strings.Repeat("1", 200) + "X"
++	start, _, done := searchProbe(re, p, text, 0)
++	if done || start != 4 || !reflect.DeepEqual(re.FindStringIndex(text), []int{4, len(text)}) {
++		t.Fatalf("got start %d, done %t, match %v", start, done, re.FindStringIndex(text))
++	}
++}
++
++// TestProbeOverlappingRun covers both the optimized loop and the cases
++// where the suffix can take a byte back from a greedy run.
++func TestProbeOverlappingRun(t *testing.T) {
++	for _, expr := range []string{"ab[ab]+", "ab[0-9b]+X", "ab[ab]*X", ".ab[ab]*X", ".ab[ab]+b", ".ab[ab]*?b", ".ab([ab])*$", ".ab[ab]{2,}!"} {
++		re, err := Compile(expr)
++		if err != nil {
++			t.Fatal(err)
++		}
++		ordinary := *re
++		ordinary.plan, ordinary.maxBitStateLen = nil, 0
++		for _, text := range []string{"ab!ab" + strings.Repeat("1", 200) + "X", "xabababX", "xabab!xababX", "xabab", "yab!zabab!", "xababab\nabX", "xabaXxabbb"} {
++			want := ordinary.FindAllStringIndex(text, -1)
++			if !reflect.DeepEqual(re.FindAllStringIndex(text, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(text), -1), want) {
++				t.Fatalf("%q on %q got %v, want %v", expr, text, re.FindAllStringIndex(text, -1), want)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -22,6 +22,7 @@
+ 	extend  bool
+ 	tail    byte
+ 	hasTail bool
++	dot     bool // one wildcard precedes the literal
+ }
+ 
+ // shortPrefix holds the instruction following a one-byte prefix.
+@@ -35,6 +36,11 @@
+ 		return nil
+ 	}
+ 	pc := uint32(re.prog.Start)
++	first := &re.prog.Inst[pc]
++	dot := first.Op == syntax.InstRuneAny || first.Op == syntax.InstRuneAnyNotNL
++	if dot {
++		pc = first.Out
++	}
+ 	var prefix [16]byte
+ 	n := 0
+ 	for remaining := 64; n < len(prefix); remaining-- {
+@@ -44,7 +50,7 @@
+ 		i := &re.prog.Inst[pc]
+ 		switch {
+ 		case i.Op == syntax.InstCapture || i.Op == syntax.InstNop:
+-		case n == 0 && i.Op == syntax.InstEmptyWidth:
++		case !dot && n == 0 && i.Op == syntax.InstEmptyWidth:
+ 		case i.Op == syntax.InstRune1 && i.Rune[0] < utf8.RuneSelf:
+ 			prefix[n] = byte(i.Rune[0])
+ 			n++
+@@ -54,8 +60,11 @@
+ 		pc = i.Out
+ 	}
+ Done:
+-	if n < 2 {
+-		if n == 0 || len(re.prefix) != 1 {
++	if n == 0 {
++		return nil
++	}
++	if n == 1 && !dot {
++		if len(re.prefix) != 1 {
+ 			return nil
+ 		}
+ 		branch := &re.prog.Inst[pc]
+@@ -75,7 +84,7 @@
+ 		}
+ 		return shortPrefix(pc)
+ 	}
+-	p := &prefixProbe{pc: pc}
++	p := &prefixProbe{pc: pc, dot: dot}
+ 	if len(re.prefix) >= n {
+ 		p.literal = re.prefix[:n]
+ 	} else {
+@@ -101,11 +110,23 @@
+ }
+ 
+ // compileClass groups consecutive instructions for the same ASCII class.
+-// A class that excludes the final prefix byte cannot contain the end of
+-// another prefix. This makes the cost of examining a long run recoverable.
++// A prefix ending inside the class is safe only if a later match in
++// the same run would have to resume at the same suffix.
+ func (p *prefixProbe) compileClass(prog *syntax.Prog) {
+-	i := &prog.Inst[p.pc]
+-	if i.Op != syntax.InstRune || len(i.Rune) < 2 || i.Rune[len(i.Rune)-1] >= utf8.RuneSelf || i.MatchRune(rune(p.literal[len(p.literal)-1])) {
++	initial := p.pc
++	var last uint32
++	entry := &prog.Inst[p.pc]
++	i := entry
++	if entry.Op == syntax.InstAlt {
++		// A star has no required class. Its greedy arm must consume
++		// exactly one rune before returning to the same choice.
++		last = entry.Out
++		i = probeSkipCaptures(prog, last)
++		if i.Op != syntax.InstRune || probeSkipCaptures(prog, i.Out) != entry {
++			return
++		}
++	}
++	if i.Op != syntax.InstRune || len(i.Rune) < 2 || i.Rune[len(i.Rune)-1] >= utf8.RuneSelf {
+ 		return
+ 	}
+ 	for j := 0; j < len(i.Rune); j += 2 {
+@@ -113,7 +134,6 @@
+ 			p.class[r&15] |= 1 << (r >> 4)
+ 		}
+ 	}
+-	var last uint32
+ 	for {
+ 		x := &prog.Inst[p.pc]
+ 		if x.Op != syntax.InstRune || !slices.Equal(x.Rune, i.Rune) {
+@@ -122,15 +142,29 @@
+ 		last, p.pc = p.pc, x.Out
+ 		p.count++
+ 	}
+-	// A greedy loop can only leave at its maximal end if the next
+-	// instruction is a disjoint literal. A terminal loop always prefers it.
++	// A greedy loop prefers the maximal run. Shortening it cannot
++	// satisfy an end assertion or a disjoint literal.
+ 	alt := &prog.Inst[p.pc]
+ 	if alt.Op == syntax.InstAlt && alt.Out == last {
+ 		next := &prog.Inst[alt.Arg]
+-		if next.Op == syntax.InstMatch || next.Op == syntax.InstRune1 && !i.MatchRune(next.Rune[0]) {
++		if next.Op == syntax.InstMatch ||
++			next.Op == syntax.InstEmptyWidth && syntax.EmptyOp(next.Arg) == syntax.EmptyEndText ||
++			next.Op == syntax.InstRune1 && !i.MatchRune(next.Rune[0]) {
+ 			p.pc, p.extend = alt.Arg, true
+-		}
+-	}
++			return
++		}
++	}
++	if i.MatchRune(rune(p.literal[len(p.literal)-1])) {
++		p.pc, p.count = initial, 0
++	}
++}
++
++// probeSkipCaptures follows capture tags that cannot affect the overall span.
++func probeSkipCaptures(prog *syntax.Prog, pc uint32) *syntax.Inst {
++	for prog.Inst[pc].Op == syntax.InstCapture {
++		pc = prog.Inst[pc].Out
++	}
++	return &prog.Inst[pc]
+ }
+ 
+ // probeRun returns the first position after the mandatory class or its
+@@ -211,7 +245,10 @@
+ // consumes credit, replenished only as the search moves forward. On exhaustion
+ // the ordinary matcher can safely restart at the unverified candidate.
+ func searchProbe[S string | []byte](re *Regexp, p *prefixProbe, s S, pos int) (int, int, bool) {
+-	if len(p.literal) == 1 && re.prog.Inst[p.pc].Op == syntax.InstRune {
++	lower := pos
++	if p.dot {
++		pos++
++	} else if len(p.literal) == 1 && re.prog.Inst[p.pc].Op == syntax.InstRune {
+ 		return searchRange(re, p, s, pos)
+ 	}
+ 	credit := 128
+@@ -221,38 +258,47 @@
+ 			break
+ 		}
+ 		pos += delta
+-		if re.cond != 0 && !probeContext(s, pos).match(re.cond) {
++		start := pos
++		if p.dot {
++			// The ASCII literal starts on a rune boundary. The preceding
++			// rune fixes the start even in malformed UTF-8.
++			r, w := previousRune(s[lower:pos])
++			if r == '\n' && re.prog.Inst[re.prog.Start].Op == syntax.InstRuneAnyNotNL {
++				pos++
++				continue
++			}
++			start -= w
++		} else if re.cond != 0 && !probeContext(s, pos).match(re.cond) {
+ 			pos++
+ 			continue
+ 		}
+ 		after := pos + len(p.literal)
+ 		next := pos + 1
+-		if p.count != 0 {
++		if p.count != 0 || p.extend {
+ 			end := probeRun(s, after, p)
+-			// Advancing the start by 1 through end-after would put
+-			// the final prefix byte inside the class we just consumed.
++			// A prefix ending inside the run is either impossible or
++			// reaches the same suffix with fewer class bytes available.
+ 			next += end - after
+ 			if end-after < p.count {
+ 				if end == len(s) {
+ 					break
+ 				}
+-				// The next prefix must end outside this run and be
+-				// followed immediately by a member of the class.
++				// A later match needs a class byte after the run.
+ 				pos = skipPrefixClass(s, end+1, p) - len(p.literal)
+ 				continue
+ 			}
+ 			if re.prog.Inst[p.pc].Op == syntax.InstMatch {
+-				return pos, end, true
++				return start, end, true
+ 			}
+ 			after = end
+ 		}
+ 		credit = min(128, credit+min(delta, 128))
+ 		end := probeEnd(re.prog, s, p.pc, after, &credit)
+ 		if end >= 0 {
+-			return pos, end, true
++			return start, end, true
+ 		}
+ 		if credit == 0 {
+-			return pos, 0, false
++			return start, 0, false
+ 		}
+ 		pos = next
+ 	}
+diff --git a/src/regexp/probe_test.go b/src/regexp/probe_test.go
+--- a/src/regexp/probe_test.go
++++ b/src/regexp/probe_test.go
+@@ -42,7 +42,7 @@
+ // TestPrefixProbeBounds forces both fixed limits and checks that restarting
+ // the search preserves the leftmost candidate after a failed earlier one.
+ func TestPrefixProbeBounds(t *testing.T) {
+-	for _, expr := range []string{`ab[0-9b]+X`, `ab[0-9b]{200}X`, `ab(?:[0-9]?)*X`} {
++	for _, expr := range []string{`ab[0-9b]+[XY]`, `ab[0-9b]{200}X`, `ab(?:[0-9]?)*X`} {
+ 		re := MustCompile(expr)
+ 		p, _ := compileProbe(re).(*prefixProbe)
+ 		if p == nil {
+@@ -119,7 +119,7 @@
+ 			}
+ 		}
+ 	}
+-	for _, expr := range []string{`ab[ab]+`, `ab[^b]+`, `ab[αβ]+`, `ab(?i:k)`, `ab[0-9]?`} {
++	for _, expr := range []string{`ab[ab]+b`, `ab[^b]+`, `ab[αβ]+`, `ab(?i:k)`, `ab[0-9]?`} {
+ 		if p, _ := compileProbe(MustCompile(expr)).(*prefixProbe); p == nil || p.count != 0 {
+ 			t.Fatal(expr)
+ 		}
