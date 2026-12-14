@@ -1,7 +1,7 @@
 name: Isolate literal batching and parser controls
 on:
   push:
-    branches: [validate-parse-controls-1213]
+    branches: [validate-parse-solo-1213]
 permissions:
   contents: read
 jobs:
