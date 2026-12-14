@@ -14,6 +14,17 @@ cases.extend([
     ('adjacent','a+[0-9]+',b'abcd'*60000+b'aaa345'),
     ('unicode-word',r'\bhello\b',('世界hello, hellox 👤 '*5000).encode())
 ])
+cases.extend([
+    ('early-shift','abac',(b'-'*580+b'abax'+b'c'*800)*128+b'abac'),
+    ('common-probe','abXYc',(b'-'*700+b'abXY!'+b'c'*2500)*120),
+    ('late-rare','abcdefg',(b'-'*640+b'abcXefg')*340+b'abcdefg'),
+    ('same-end','abca',(b'-'*1024+b'abc!')*220+b'abca'),
+    ('near-mixed','abcz',(b'-'*760+b'abccabcb'+b'aaaaz')*280+b'abcz'),
+    ('two-byte','ab',b'c'*524287+b'a'),
+    ('lead-late','a+b+',b'c'*524287+b'a'),
+    ('interior','abXYc',(b'-'*640+b'abXzcabXzc')*256+b'abXYc'),
+    ('unicode-tail','ab界',(b'-'*768+b'ab!')*260+'ab界'.encode()),
+])
 sides=['stock','proposed','trim','candidate']
 def run(side,name,mode):
     return sp.check_output([work/(side+'.warm'),work/name,work/(name+'.expr'),mode],timeout=40)

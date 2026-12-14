@@ -35,6 +35,25 @@ cases+=[
  ('large-run','[a-z]+END|[a-z]+STOP','xy'*524288+'END'),
  ('offset-run','[ab]+xyz|[ab]+abc',('!'+'ab'*200+'abc')*512),
 ]
+cases+=[
+ ('reverse','[ab]+aaa|[ab]+abc','a'*50000+'bc'),
+ ('reject-inside','[ab]+abc|[ab]+aaa','b'*50000),
+ ('reject-shared-end','[ab]+baa|[ab]+aac','a'*50000),
+ ('dense-inside','[ab]+aaa|[ab]+abc','aaaa!'*8192),
+ ('priority','[ab]+a|[ab]+b','a'*24000+'b'*20000),
+ ('long-suffix','[ab]+'+'b'+'a'*100+'|[ab]+aaac','a'*24000),
+ ('near-start','[ab]+aaa|[ab]+abc','aaaa'+'b'*90000),
+ ('lazy','[ab]+?aaa|[ab]+abc','a'*4096),
+ ('rare-run','[ab]+aaa|[ab]+abc','!'*260000+'aaaa'),
+ ('wide-class','[a-z]+abc|[a-z]+xyz','ijk'*52000+'abc'),
+ ('alphabet-only','[ab]+abc|[ab]+aaa','c'*260000),
+ ('duration','[0-9]+ms|[0-9]+s|[0-9]+us','elapsed 249ms idle 2s delay 100us port 8080. '*16000),
+ ('domain',r'[a-z]+\.com|[a-z]+\.org|[a-z]+\.net','A user@example.com from example.org visited www.example.net and foo.io. '*12000),
+ ('word-end','[a-z]+ing|[a-z]+ed','matching completed with no pending requests and no reported failures. '*12000),
+ ('log-values','[A-Z]+_ID|[A-Z]+_NAME|[A-Z]+_TIME','USER_ID=5 SERVICE_NAME=abc START_TIME=12:02:46 EVENT=init '*18000),
+ ('units','[0-9]+KB|[0-9]+MB|[0-9]+GB','download 200MB, wrote 121KB, disk usage 34GB, read 0 bytes. '*18000),
+ ('boundary','[a-z]+end|[a-z]+ending', 'end sending backend ended ending frontend '*12000),
+]
 names=['stock','trial','probe','rust']
 os.environ['GOMAXPROCS']='1'
 with tempfile.TemporaryDirectory(dir=b) as tmp:

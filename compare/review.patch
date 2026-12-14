@@ -1,0 +1,352 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -524,8 +524,25 @@
+ 		dstCap = arrayNoInts[:0:0]
+ 	}
+ 
+-	if r == nil && len(b)+len(s) < re.minInputLen {
+-		return nil
++	if r == nil {
++		if len(b)+len(s) < re.minInputLen {
++			return nil
++		}
++		if re.tails.span != 0 {
++			var start, end int
++			if b != nil {
++				start, end = searchTails(b, pos, re)
++			} else {
++				start, end = searchTails(s, pos, re)
++			}
++			if start < 0 {
++				return nil
++			}
++			if ncap == 0 {
++				return dstCap
++			}
++			return append(dstCap, start, end)
++		}
+ 	}
+ 
+ 	if re.onepass != nil {
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -91,11 +91,9 @@
+ 	matchcap       int            // size of recorded match lengths
+ 	prefixComplete bool           // prefix is the entire regexp
+ 	cond           syntax.EmptyOp // empty-width conditions required at start of match
++	longest        bool           // modified by Longest, otherwise read-only
++	tails          classTails     // literal alternatives following one repeated range
+ 	minInputLen    int            // minimum length of the input in bytes
+-
+-	// This field can be modified by the Longest method,
+-	// but it is otherwise read-only.
+-	longest bool // whether regexp prefers leftmost-longest match
+ }
+ 
+ // String returns the source text used to compile the regular expression.
+@@ -194,6 +192,9 @@
+ 	if regexp.onepass == nil {
+ 		regexp.prefix, regexp.prefixComplete = prog.Prefix()
+ 		regexp.maxBitStateLen = maxBitStateLen(prog)
++		if re.Op == syntax.OpAlternate {
++			regexp.tails = compileTails(prog)
++		}
+ 	} else {
+ 		regexp.prefix, regexp.prefixComplete, regexp.prefixEnd = onePassPrefix(prog)
+ 	}
+diff --git a/src/regexp/tails.go b/src/regexp/tails.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/tails.go
+@@ -0,0 +1,151 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"regexp/syntax"
++	"unicode/utf8"
++)
++
++// classTails records offsets in the compiled program for literal alternatives
++// following one repeated ASCII range. A zero span disables the shortcut.
++type classTails struct {
++	lo, hi, span byte
++	// Three alternatives fit in the existing padding of Regexp on 64-bit
++	// platforms. Each records a literal and its overlap with the class.
++	words [3]struct{ pc, length, overlap byte }
++}
++
++// compileTails checks the program, including instruction order, before
++// borrowing the literal runs. The ordinary engines handle larger programs.
++func compileTails(p *syntax.Prog) classTails {
++	in := p.Inst
++	root := uint32(p.Start)
++	if len(in) > 256 || in[root].Op != syntax.InstAlt {
++		return classTails{}
++	}
++	var t classTails
++	// Alternation is left associative. Collect the last choice first.
++	for i := len(t.words) - 1; i >= 0; i-- {
++		pc := root
++		if a := in[root]; a.Op == syntax.InstAlt {
++			root, pc = a.Out, a.Arg
++		} else {
++			root = 0
++		}
++		r := in[pc]
++		if r.Op != syntax.InstRune || len(r.Rune) != 2 || r.Rune[1] >= utf8.RuneSelf {
++			return classTails{}
++		}
++		lo, hi := byte(r.Rune[0]), byte(r.Rune[1])
++		if t.span == 0 {
++			t.lo, t.hi, t.span = lo, hi, 255
++		} else if t.lo != lo || t.hi != hi {
++			return classTails{}
++		}
++		loop := in[r.Out]
++		if loop.Op != syntax.InstAlt || loop.Out != pc && loop.Arg != pc {
++			return classTails{}
++		}
++		greedy := loop.Out == pc
++		pc = loop.Arg
++		if !greedy {
++			pc = loop.Out
++		}
++		w := &t.words[i]
++		w.pc = byte(pc)
++		for in[pc].Op == syntax.InstRune1 {
++			b := in[pc].Rune[0]
++			if b >= utf8.RuneSelf || pc != uint32(w.pc)+uint32(w.length) {
++				return classTails{}
++			}
++			if w.overlap == w.length && byte(b)-lo <= hi-lo {
++				w.overlap++
++			}
++			w.length++
++			pc = in[pc].Out
++		}
++		// A lazy match within the class might consume only two bytes
++		// after scanning an entire run, leading to quadratic iteration.
++		if w.length == 0 || in[pc].Op != syntax.InstMatch || !greedy && w.overlap == w.length {
++			return classTails{}
++		}
++		t.span = min(t.span, w.overlap+1)
++		if root == 0 {
++			return t
++		}
++	}
++	return classTails{}
++}
++
++// tailEqual checks the consecutive literal instructions validated by compileTails.
++func tailEqual[S string | []byte](s S, word []syntax.Inst) bool {
++	for i := range word {
++		if s[i] != byte(word[i].Rune[0]) {
++			return false
++		}
++	}
++	return true
++}
++
++// searchTails tests the alternatives once per nonempty run. A later
++// start in the same run can only reduce the available leading bytes.
++func searchTails[S string | []byte](s S, pos int, re *Regexp) (int, int) {
++	t := &re.tails
++	lo, width := t.lo, t.hi-t.lo
++	for pos < len(s) {
++		if s[pos]-lo > width {
++			pos++
++			// Every match begins with at least span bytes in the class.
++			// An excluded byte rules out all starts through that byte.
++			for pos <= len(s)-int(t.span) && s[pos+int(t.span)-1]-lo > width {
++				pos += int(t.span)
++			}
++			continue
++		}
++		start := pos
++		for pos < len(s) && s[pos]-lo <= width {
++			pos++
++		}
++		end := -1
++		for _, w := range t.words {
++			if w.length == 0 {
++				continue
++			}
++			// The first byte outside the class fixes the only possible
++			// position of a literal that crosses the end of this run.
++			n, k := int(w.length), int(w.overlap)
++			at := pos - k
++			word := re.prog.Inst[int(w.pc) : int(w.pc)+n]
++			if k == n {
++				// Greediness selects the rightmost occurrence. Once it
++				// matches, this branch cannot match again in the same run.
++				for at > start {
++					if tailEqual(s[at:at+n], word) {
++						break
++					}
++					at--
++				}
++				if at <= start {
++					continue
++				}
++			} else if at <= start || n > len(s)-at || !tailEqual(s[at:at+n], word) {
++				continue
++			}
++			if !re.longest {
++				return start, at + n
++			}
++			end = max(end, at+n)
++		}
++		if end >= 0 {
++			return start, end
++		}
++		if pos == len(s) {
++			break
++		}
++		pos++
++	}
++	return -1, 0
++}
+diff --git a/src/regexp/tails_test.go b/src/regexp/tails_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/tails_test.go
+@@ -0,0 +1,133 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// TestClassTails checks alternatives that share an end marker, including
++// different overlap lengths, equal prefixes and competing match lengths.
++func TestClassTails(t *testing.T) {
++	for _, expr := range []string{
++		"[ab]+aaa|[ab]+xyz", "[ab]+abc|[ab]+aaa", "[ab]+aaa|[ab]+abc",
++		"[ab]+a|[ab]+b", "[ab]+aba|[ab]+bab|[ab]+abc", "[ab]+a|[ab]+aabc",
++		"[ab]+xyz|[ab]+abc", "[ab]+xyz|[ab]+abxyz1",
++		"[ab]+abxyz1|[ab]+xyz", "[ab]+?x|[ab]+bxzz",
++		"[ab]+bx|[ab]+aax|[ab]+x", "[0-9]+0x|[0-9]+xyz",
++		"[ab]+\\x00|[ab]+xyz", "[ab]+xyz|[ab]+" + strings.Repeat("z", 121),
++	} {
++		re := MustCompile(expr)
++		if re.tails.span == 0 {
++			t.Errorf("missing run tails for %q", expr)
++			continue
++		}
++		ref := *re
++		ref.tails, ref.maxBitStateLen = classTails{}, 0
++		for _, text := range []string{"", "a", "ab", "xyz", "ax", "aaax", "aabxyz1", "abxyz1", "baabxyz1!aaaaabc", "abxzz", "aaa\x00", "a\xffaaabc", "00100x!11xyz", "b" + strings.Repeat("z", 121), "aaaabc!baabxyz1!aaaax", "aaaaabc", "!aaabc", "ababc", "abaabab", "aaabaaa", "aaaa", "aaaabbbbbbb", "aaabbbabc"} {
++			for _, longest := range []bool{true, false} {
++				re.longest, ref.longest = longest, longest
++				for pos := 0; pos <= len(text); pos++ {
++					want := ref.find(nil, nil, text, pos, 2, nil)
++					got := re.find(nil, []byte(text), "", pos, 2, nil)
++					if !reflect.DeepEqual(got, want) {
++						t.Fatalf("%q at %d in %q longest %t got %v want %v", expr, pos, text, longest, got, want)
++					}
++				}
++				if !reflect.DeepEqual(re.FindAllStringIndex(text, -1), ref.FindAllStringIndex(text, -1)) {
++					t.Fatalf("iteration mismatch for %q on %q", expr, text)
++				}
++			}
++		}
++	}
++}
++
++// TestClassTailsFallback keeps unsupported branches on a general path.
++func TestClassTailsFallback(t *testing.T) {
++	for _, expr := range []string{
++		"[ab]+xyz", "[ab]+xyz|xxx", "[ab]*xyz|[ab]+abc", "[ab]+?aaa|[ab]+xyz",
++		"[ab]+xyz|[ab]+abc$", "[ab]+xyz|[ab]+(abc)", "[ab]+xyz|[ab]+(?i:abc)",
++		"[ab]+xyz|[ac]+abc", "[abcx]+xyz|[abcx]+abz", "[ab]+xyz|[ab]+界",
++		"[a-界]+xyz|[a-界]+abc", "[ab]+xyz|[ab]+" + strings.Repeat("z", 256), "[ab]+xyz|[ab]+abc|[ab]+ddd|[ab]+aaa",
++	} {
++		if MustCompile(expr).tails.span != 0 {
++			t.Errorf("unexpected run tails for %q", expr)
++		}
++	}
++}
++
++// TestInteriorTails compares branch priority, overlapping matches and
++// successive scans of one long run with the general matcher.
++func TestInteriorTails(t *testing.T) {
++	for _, expr := range []string{"[ab]+abc|[ab]+aaa", "[ab]+aaa|[ab]+abc", "[ab]+a|[ab]+b", "[ab]+aa|[ab]+ba|[ab]+bbb", "[ab]+aaa|[ab]+?abc"} {
++		re := MustCompile(expr)
++		if re.tails.span == 0 {
++			t.Fatalf("missing run tails for %q", expr)
++		}
++		inputs := []string{
++			strings.Repeat("!", 260000) + "aaaa", strings.Repeat("caac", 64) + "aaabc",
++			strings.Repeat("a", 16000) + "bc", strings.Repeat("a", 1500) + strings.Repeat("b", 1400),
++			strings.Repeat("aaa!", 513),
++		}
++		for i := 1; i < 512; i++ {
++			var b strings.Builder
++			for j := i; j > 1; j >>= 1 {
++				b.WriteByte("ab"[j&1])
++			}
++			inputs = append(inputs, b.String(), b.String()+"c")
++		}
++		for _, longest := range []bool{false, true} {
++			re.longest = longest
++			ref := *re
++			ref.tails, ref.maxBitStateLen = classTails{}, 0
++			for _, s := range inputs {
++				want := ref.FindAllStringIndex(s, -1)
++				if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
++					t.Fatalf("%q longest %t input length %d got %v want %v", expr, longest, len(s), re.FindAllStringIndex(s, -1), want)
++				}
++			}
++		}
++	}
++}
++
++// TestTailBounds covers the last instruction index that fits in a byte
++// and the first larger program that must use the ordinary matcher.
++func TestTailBounds(t *testing.T) {
++	for _, size := range []int{255, 256, 257} {
++		prefix := "[ab]+xyz|[ab]+"
++		n := size - len(MustCompile(prefix+"z").prog.Inst) + 1
++		word := strings.Repeat("z", n)
++		re := MustCompile(prefix + word)
++		if len(re.prog.Inst) != size || (re.tails.span != 0) != (size <= 256) {
++			t.Fatalf("program size %d got %d instructions, span %d", size, len(re.prog.Inst), re.tails.span)
++		}
++		if !re.MatchString("a"+word) || re.MatchString("a"+word[1:]) {
++			t.Fatalf("incorrect match for program size %d", size)
++		}
++	}
++}
++
++// BenchmarkClassTails includes dense matches, a long miss and competing
++// endings inside a class. All scans consume their entire input.
++func BenchmarkClassTails(b *testing.B) {
++	for _, tc := range []struct{ name, expr, text string }{
++		{"Duration", "[0-9]+ms|[0-9]+s|[0-9]+us", strings.Repeat("elapsed 249ms wait 2s 100us ", 1024)},
++		{"Miss", "[a-z]+END|[a-z]+STOP", strings.Repeat("a", 1<<16)},
++		{"Overlap", "[ab]+abc|[ab]+aaa", strings.Repeat("a", 1<<16) + "bc"},
++		{"Dense", "[ab]+xyz|[ab]+abc", strings.Repeat("aabc", 8192)},
++	} {
++		b.Run(tc.name, func(b *testing.B) {
++			re := MustCompile(tc.expr)
++			b.SetBytes(int64(len(tc.text)))
++			b.ReportAllocs()
++			for b.Loop() {
++				for range re.AllStringIndex(tc.text) {
++				}
++			}
++		})
++	}
++}
