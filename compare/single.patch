@@ -1,0 +1,45 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -876,27 +876,25 @@
+ 			return nil
+ 		}
+ 	}
+-	// An initial ASCII range rules out starting anywhere in a string
+-	// of unrelated bytes. Keep the original input for later assertions.
+-	if r == nil && len(b)+len(s)-pos >= 64 {
++	// A bounded search with an infix filter already rules out
++	// impossible starts. Avoid a second scan for the initial rune.
++	short := r == nil && len(b)+len(s) < re.maxBitStateLen
++	if f, ok := re.plan.(*infixFilter); short && ok {
++		if b != nil {
++			pos, _ = infixStart(b, pos, f, true)
++		} else {
++			pos, _ = infixStart(s, pos, f, true)
++		}
++		if pos < 0 {
++			return nil
++		}
++	} else if r == nil && len(b)+len(s)-pos >= 64 {
+ 		pos = re.skipStart(b, s, pos)
+ 		if pos == len(b)+len(s) {
+ 			return nil
+ 		}
+ 	}
+-	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+-		// Backtracking starts at the same lower bound as the NFA. Keep the
+-		// entire input so that assertions still see the preceding rune.
+-		if f, ok := re.plan.(*infixFilter); ok {
+-			if b != nil {
+-				pos, _ = infixStart(b, pos, f, true)
+-			} else {
+-				pos, _ = infixStart(s, pos, f, true)
+-			}
+-			if pos < 0 {
+-				return nil
+-			}
+-		}
++	if short {
+ 		return re.backtrack(b, s, pos, ncap, dstCap)
+ 	}
+ 
