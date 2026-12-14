@@ -1,0 +1,299 @@
+diff --git a/src/regexp/backtrack.go b/src/regexp/backtrack.go
+--- a/src/regexp/backtrack.go
++++ b/src/regexp/backtrack.go
+@@ -423,6 +423,12 @@
+ 		}
+ 	}
+ 
++	if len(s)-pos >= 64 {
++		pos = re.skipStart(nil, s, pos)
++		if pos == len(s) {
++			return nil
++		}
++	}
+ 	in := &backtrackInput{text: inputString{str: s}}
+ 	for pos <= b.end {
+ 		b.cap[0] = pos
+diff --git a/src/regexp/dot_probe_test.go b/src/regexp/dot_probe_test.go
+--- a/src/regexp/dot_probe_test.go
++++ b/src/regexp/dot_probe_test.go
+@@ -115,3 +115,36 @@
+ 		}
+ 	}
+ }
++
++// TestDisjointRun checks the decision to retry at shorter run lengths.
++// Touching endpoints and case-folded suffixes can still match inside a run.
++func TestDisjointRun(t *testing.T) {
++	for _, tc := range []struct {
++		expr  string
++		retry bool
++	}{
++		{".ab[a-z]+[A-Z]", false},
++		{".ab[A-Z]+[a-z]", false},
++		{".ab[a-ei-k]+[f-hm-p]", false},
++		{".ab[a-ei-k]+[f-hi-p]", true},
++		{".ab[a-z]+[0-9a]", true},
++		{".ab[a-z]+[z~]", true},
++		{".ab[a-z]+(?i:k)", true},
++		{".ab[a-z]+[αβ]", false},
++	} {
++		re := MustCompile(tc.expr)
++		p, ok := re.plan.(*prefixProbe)
++		if !ok || !p.extend || p.retry != tc.retry {
++			t.Fatalf("unexpected probe for %q, want retry %v", tc.expr, tc.retry)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, tail := range []string{"", "a", "k", "z", "A", "9", "α", "K", "\xff", "!yabaK"} {
++			s := "xab" + strings.Repeat("a", 300) + tail
++			want := ref.FindAllStringIndex(s, -1)
++			if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
++				t.Fatalf("%q on %q, want %v", tc.expr, s, want)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -876,6 +876,14 @@
+ 			return nil
+ 		}
+ 	}
++	// An initial ASCII range rules out starting anywhere in a string
++	// of unrelated bytes. Keep the original input for later assertions.
++	if r == nil && len(b)+len(s)-pos >= 64 {
++		pos = re.skipStart(b, s, pos)
++		if pos == len(b)+len(s) {
++			return nil
++		}
++	}
+ 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
+ 		// Backtracking starts at the same lower bound as the NFA. Keep the
+ 		// entire input so that assertions still see the preceding rune.
+diff --git a/src/regexp/infix.go b/src/regexp/infix.go
+--- a/src/regexp/infix.go
++++ b/src/regexp/infix.go
+@@ -208,6 +208,46 @@
+ 	return total > 0
+ }
+ 
++// skipStart avoids entering the interpreter at bytes that cannot
++// satisfy the first consuming instruction.
++func (re *Regexp) skipStart(b []byte, s string, pos int) int {
++	first := &re.prog.Inst[re.prog.Start]
++	if first.Op != syntax.InstRune {
++		return pos
++	}
++	if b != nil {
++		return skipFirstRune(b, pos, first.Rune)
++	}
++	return skipFirstRune(s, pos, first.Rune)
++}
++
++// skipFirstRune stops at non-ASCII input for a folded letter. For
++// example, the Kelvin sign also matches a case-insensitive K.
++func skipFirstRune[S string | []byte](s S, pos int, r []rune) int {
++	if len(r) == 2 && r[1] < utf8.RuneSelf {
++		return skipOutsideRange(s, pos, r)
++	}
++	if len(r) == 1 && r[0] < utf8.RuneSelf {
++		c := byte(r[0]) | 0x20
++		if 'a' <= c && c <= 'z' {
++			for pos < len(s) && s[pos] < utf8.RuneSelf && s[pos]|0x20 != c {
++				pos++
++			}
++		}
++	}
++	return pos
++}
++
++// skipOutsideRange finds the first byte in a mandatory ASCII range.
++// No continuation byte can match, even in a malformed encoding.
++func skipOutsideRange[S string | []byte](s S, pos int, r []rune) int {
++	lo, span := byte(r[0]), byte(r[1]-r[0])
++	for pos < len(s) && s[pos]-lo > span {
++		pos++
++	}
++	return pos
++}
++
+ // infixStart finds a lower bound on every remaining match start. Walking
+ // back over at most k members of a class is monotone in the ending position.
+ // Composing these bounds, even for overlapping classes, preserves that order.
+@@ -232,10 +272,7 @@
+ 	if f.minRunes > 0 && at == pos {
+ 		r := f.before[0].inst.Rune
+ 		if len(r) == 2 && r[1] < utf8.RuneSelf {
+-			lo, span := byte(r[0]), byte(r[1]-r[0])
+-			for pos < len(s) && s[pos]-lo > span {
+-				pos++
+-			}
++			pos = skipOutsideRange(s, pos, r)
+ 			if pos == len(s) {
+ 				return -1, 0
+ 			}
+diff --git a/src/regexp/iterator_state_test.go b/src/regexp/iterator_state_test.go
+--- a/src/regexp/iterator_state_test.go
++++ b/src/regexp/iterator_state_test.go
+@@ -154,3 +154,34 @@
+ 		t.Fatalf("got %v, want %v", got, want)
+ 	}
+ }
++
++// TestSkipStart compares both iterator paths with explicit match offsets.
++// A folded leading letter must still accept non-ASCII members of its orbit.
++func TestSkipStart(t *testing.T) {
++	for _, tc := range []struct {
++		expr, prefix, match string
++	}{
++		{"[A-Z].*key[a-z]+", "abc", "Zkeyx"},
++		{"[A-Z].*key", "界", "Zkey"},
++		{"(?i:s)1[0-9]+[A-Z]{2}", "foo", "ſ123AA"},
++		{"(?i:k)1[0-9]+[A-Z]{2}", "foo", "K123AA"},
++		{"(?i:k)1[0-9]+[A-Z]{2}", "foo", "k123AA"},
++		{"[a-z]x(?:a|ab)+", "\xff", "bxa"},
++		{"[A-Z]x(?:a|ab)+", "å", "Bxa"},
++		{"[A-Z]x(?:a|ab)+", "b", "Zxa"},
++	} {
++		re := MustCompile(tc.expr)
++		for _, n := range []int{0, 63, 64, 65, 128, 4096} {
++			prefix := strings.Repeat(tc.prefix, n)
++			end := len(prefix) + len(tc.match)
++			s := prefix + tc.match + "\n" + prefix + tc.match
++			want := [][]int{{len(prefix), end}, {end + 1 + len(prefix), len(s)}}
++			if !reflect.DeepEqual(re.FindAllStringIndex(s, -1), want) || !reflect.DeepEqual(re.FindAllIndex([]byte(s), -1), want) {
++				t.Fatalf("%q at %d, want %v", tc.expr, n, want)
++			}
++			if re.MatchString(prefix) || re.Match([]byte(prefix)) {
++				t.Fatalf("%q false positive at %d", tc.expr, n)
++			}
++		}
++	}
++}
+diff --git a/src/regexp/line.go b/src/regexp/line.go
+--- a/src/regexp/line.go
++++ b/src/regexp/line.go
+@@ -17,6 +17,7 @@
+ type lineSearch struct {
+ 	prefix, suffix string
+ 	anchored       bool
++	leading        bool
+ 	indent         [utf8.RuneSelf]bool
+ }
+ 
+@@ -61,11 +62,21 @@
+ 			sub = sub[1:]
+ 		}
+ 	}
++	// Leading wildcards can absorb everything before the first
++	// eligible literal on the line. The greedy wildcard after it
++	// still selects the last possible end on that same line.
++	leading := !anchored && lineWildcard(sub[0])
++	if leading {
++		for len(sub) > 0 && lineWildcard(sub[0]) {
++			sub = sub[1:]
++		}
++	}
+ 	if len(sub) < 2 || len(sub) > 3 || !lineWildcard(sub[1]) {
+ 		return nil
+ 	}
+ 	var p lineSearch
+ 	p.anchored = anchored
++	p.leading = leading
+ 	p.prefix = lineLiteral(sub[0])
+ 	if p.prefix == "" {
+ 		return nil
+@@ -114,7 +125,14 @@
+ 		}
+ 		start := pos + i
+ 		body := start + len(p.prefix)
+-		if p.anchored {
++		if p.leading {
++			switch v := any(s[pos:start]).(type) {
++			case string:
++				start = pos + strings.LastIndexByte(v, '\n') + 1
++			case []byte:
++				start = pos + bytes.LastIndexByte(v, '\n') + 1
++			}
++		} else if p.anchored {
+ 			for start > pos && s[start-1] < utf8.RuneSelf && p.indent[s[start-1]] {
+ 				start--
+ 			}
+diff --git a/src/regexp/line_test.go b/src/regexp/line_test.go
+--- a/src/regexp/line_test.go
++++ b/src/regexp/line_test.go
+@@ -38,3 +38,29 @@
+ 		}
+ 	}
+ }
++
++// TestLeadingLine checks that a greedy prefix may start at the search
++// offset, but never crosses a newline to reach a later occurrence.
++func TestLeadingLine(t *testing.T) {
++	for _, expr := range []string{`.*x.*`, `.*.*=.*`, `.*aa.*aa`, `[^\n]*key.*end`, `.*\x00.*`} {
++		re := MustCompile(expr)
++		if p, ok := re.plan.(*lineSearch); !ok || !p.leading {
++			t.Fatalf("%q did not select a leading wildcard", expr)
++		}
++		ref := *re
++		ref.plan = nil
++		for _, s := range []string{"", "aaxxx\n", "\naaaaa\naaxaa", "abc=def=\n=\n", "no key\nkey xxend xend!", "\x00xf\xff\n\x00", "界x\n\xff語x\r\n\n", "x\nx\n\nx"} {
++			for pos := 0; pos <= len(s); pos++ {
++				want := ref.find(nil, nil, s, pos, 2, nil)
++				if !reflect.DeepEqual(re.find(nil, nil, s, pos, 2, nil), want) || !reflect.DeepEqual(re.find(nil, []byte(s), "", pos, 2, nil), want) {
++					t.Fatalf("%q at %d on %q, want %v", expr, pos, s, want)
++				}
++			}
++		}
++	}
++	for _, expr := range []string{`.*?x.*`, `.*x.*?`, `(?s).*x.*`, `.*(x).*`, `.*(.*)x.*`, `.*x\ny.*`, `.*.*`, `.*x`, `.*(?i:x).*`, `.*x.*y.*`} {
++		if p, ok := MustCompile(expr).plan.(*lineSearch); ok && p.leading {
++			t.Errorf("unexpected leading wildcard for %q", expr)
++		}
++	}
++}
+diff --git a/src/regexp/probe.go b/src/regexp/probe.go
+--- a/src/regexp/probe.go
++++ b/src/regexp/probe.go
+@@ -144,19 +144,37 @@
+ 		p.count++
+ 	}
+ 	// A greedy loop prefers the maximal run. Shortening it cannot
+-	// satisfy an end assertion or a disjoint literal.
++	// satisfy an end assertion or a disjoint following rune.
+ 	alt := &prog.Inst[p.pc]
+ 	if alt.Op == syntax.InstAlt && alt.Out == last {
+ 		next := &prog.Inst[alt.Arg]
+ 		p.pc, p.extend = alt.Arg, true
+ 		p.retry = !(next.Op == syntax.InstMatch ||
+ 			next.Op == syntax.InstEmptyWidth && syntax.EmptyOp(next.Arg) == syntax.EmptyEndText ||
+-			next.Op == syntax.InstRune1 && !i.MatchRune(next.Rune[0]))
++			next.Op == syntax.InstRune1 && !i.MatchRune(next.Rune[0]) ||
++			next.Op == syntax.InstRune && len(next.Rune) > 1 && disjointClasses(i.Rune, next.Rune))
+ 		return
+ 	}
+ 	if i.MatchRune(rune(p.literal[len(p.literal)-1])) {
+ 		p.pc, p.count = initial, 0
+ 	}
++}
++
++// disjointClasses compares the sorted, inclusive ranges of two classes.
++// A case-folded literal uses a single rune, not a range, and is excluded
++// by the caller.
++func disjointClasses(a, b []rune) bool {
++	for len(a) > 0 && len(b) > 0 {
++		switch {
++		case a[1] < b[0]:
++			a = a[2:]
++		case b[1] < a[0]:
++			b = b[2:]
++		default:
++			return false
++		}
++	}
++	return true
+ }
+ 
+ // probeSkipCaptures follows capture tags that cannot affect the overall span.
