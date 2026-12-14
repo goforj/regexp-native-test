@@ -1,0 +1,422 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -158,3 +158,113 @@
+ 	}
+ 	return pos, false
+ }
++
++// tripleString returns the first of at least 64 starts matching bytes
++// a, b and c at offsets 0, 1 and off, or -1 if there is none.
++//
++//go:noescape
++func tripleString(s string, off int, a, b, c byte) int
++
++// samplePair checks the density of the first byte before spending
++// time estimating which pair can reject the most candidate positions.
++func samplePair(s, lit string) (int, int) {
++	window := s[:256]
++	for i := 0; i < 3; i++ {
++		j := strings.IndexByte(window, lit[0])
++		if j < 0 {
++			return 0, 0
++		}
++		window = window[j+1:]
++	}
++	// A repetitive prefix often hides a sparse tail. Keep using
++	// the adaptive search when a few bytes dominate the sample.
++	var seen uint64
++	distinct := 0
++	for i := 0; i < 64; i++ {
++		bit := uint64(1) << (s[i] & 63)
++		if seen&bit == 0 {
++			distinct++
++			seen |= bit
++		}
++	}
++	if distinct < 8 {
++		return 0, 0
++	}
++	// Spread the sample over several windows to reduce the influence
++	// of headers on the two selected offsets.
++	var freq [256]uint16
++	for j := 0; j < 2048; j += 256 {
++		for i := 0; i < 64; i++ {
++			freq[s[j+i]]++
++		}
++	}
++	if freq[lit[0]] >= 128 {
++		return 0, 0
++	}
++	lo, hi := 0, -1
++	for i := 1; i < len(lit); i++ {
++		if lit[i] == lit[lo] {
++			continue
++		}
++		if freq[lit[i]] < freq[lit[lo]] {
++			lo, hi = i, lo
++		} else if hi < 0 || freq[lit[i]] < freq[lit[hi]] {
++			hi = i
++		}
++	}
++	if len(lit) >= 3 && freq[lit[lo]] >= 32 {
++		return 0, len(lit) - 1
++	}
++	if hi < 0 {
++		return 0, 0
++	}
++	return min(lo, hi), max(lo, hi)
++}
++
++// searchSample checks the full literal at every possible match. A run
++// of false positives switches back to the ordinary adaptive filter.
++func searchSample(s, lit string, lo, hi int) int {
++	end := len(s) - len(lit) + 1
++	if len(s) >= len(lit) && s[:len(lit)] == lit {
++		return 0
++	}
++	pos, close := 0, 0
++	for end-pos >= 64 {
++		stop := pos + min(8192, end-pos)
++		var delta int
++		if lo == 0 && hi == len(lit)-1 && hi > 1 {
++			delta = tripleString(s[pos:stop+hi], hi, lit[0], lit[1], lit[hi])
++		} else {
++			delta = pairString(s[pos+lo:stop+hi], hi-lo, lit[lo], lit[hi])
++		}
++		if delta < 0 {
++			if stop == end {
++				return -1
++			}
++			n := literalLead(s[stop:end], lit[0])
++			if n < 0 {
++				return -1
++			}
++			pos = stop + n
++			continue
++		}
++		pos += delta
++		if s[pos:pos+len(lit)] == lit {
++			return pos
++		}
++		pos++
++		if delta < 8 {
++			close++
++			if close == 4 {
++				break
++			}
++		} else {
++			close = 0
++		}
++	}
++	i := indexComplete(s[pos:], lit)
++	if i < 0 {
++		return -1
++	}
++	return pos + i
++}
+diff --git a/src/regexp/literal_filter_stub.go b/src/regexp/literal_filter_stub.go
+--- a/src/regexp/literal_filter_stub.go
++++ b/src/regexp/literal_filter_stub.go
+@@ -18,3 +18,9 @@
+ 
+ // literalLead uses the ordinary byte search when pair scanning is unavailable.
+ func literalLead[S string | []byte](s S, c byte) int { return runByteIndex(s, c) }
++
++// samplePair leaves portable targets on the ordinary search path.
++func samplePair(s, lit string) (int, int) { return 0, 0 }
++
++// searchSample is unreachable without native pair scans.
++func searchSample(s, lit string, lo, hi int) int { return indexComplete(s, lit) }
+diff --git a/src/regexp/literal_pair_amd64.s b/src/regexp/literal_pair_amd64.s
+--- a/src/regexp/literal_pair_amd64.s
++++ b/src/regexp/literal_pair_amd64.s
+@@ -111,3 +111,59 @@
+ 	VZEROUPPER
+ 	MOVQ AX, (R11)
+ 	RET
++
++// tripleString checks 64 starts per iteration. Overlap the last block
++// so all three loads stay within the input.
++TEXT ·tripleString(SB),NOSPLIT,$0-40
++	MOVQ s_base+0(FP), DI
++	MOVQ s_len+8(FP), CX
++	MOVQ off+16(FP), DX
++	MOVBLZX a+24(FP), AX
++	MOVBLZX b+25(FP), BX
++	MOVBLZX c+26(FP), SI
++	MOVQ DI, R8
++	SUBQ DX, CX
++	LEAQ -64(DI)(CX*1), R9
++	MOVD AX, X0
++	MOVD BX, X1
++	MOVD SI, X2
++	VPBROADCASTB X0, Y0
++	VPBROADCASTB X1, Y1
++	VPBROADCASTB X2, Y2
++	PCALIGN $16
++triple:
++	VPCMPEQB (DI), Y0, Y3
++	VPCMPEQB 32(DI), Y0, Y4
++	VPCMPEQB 1(DI), Y1, Y5
++	VPCMPEQB 33(DI), Y1, Y6
++	VPCMPEQB (DI)(DX*1), Y2, Y7
++	VPCMPEQB 32(DI)(DX*1), Y2, Y8
++	VPAND Y5, Y3, Y3
++	VPAND Y6, Y4, Y4
++	VPAND Y7, Y3, Y3
++	VPAND Y8, Y4, Y4
++	VPOR Y3, Y4, Y9
++	VPMOVMSKB Y9, AX
++	TESTL AX, AX
++	JNE hit
++	CMPQ DI, R9
++	JAE absent
++	ADDQ $64, DI
++	CMPQ DI, R9
++	CMOVQHI R9, DI
++	JMP triple
++hit:
++	VPMOVMSKB Y3, AX
++	VPMOVMSKB Y4, BX
++	SHLQ $32, BX
++	ORQ BX, AX
++	BSFQ AX, AX
++	SUBQ R8, DI
++	ADDQ DI, AX
++	VZEROUPPER
++	MOVQ AX, ret+32(FP)
++	RET
++absent:
++	VZEROUPPER
++	MOVQ $-1, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_arm64.s b/src/regexp/literal_pair_arm64.s
+--- a/src/regexp/literal_pair_arm64.s
++++ b/src/regexp/literal_pair_arm64.s
+@@ -178,3 +178,87 @@
+ 	MOVD $-1, R0
+ 	MOVD R0, (R11)
+ 	RET
++
++// tripleString checks 64 starts per iteration. The first, second and
++// last byte of the literal must all match before a full comparison.
++TEXT ·tripleString(SB),NOSPLIT,$0-40
++	MOVD s_base+0(FP), R0
++	MOVD s_len+8(FP), R1
++	MOVD off+16(FP), R2
++	MOVBU a+24(FP), R3
++	MOVBU b+25(FP), R4
++	MOVBU c+26(FP), R5
++	MOVD R0, R8
++	SUB R2, R1
++	SUB $64, R1
++	ADD R0, R1, R9
++	VDUP R3, V0.B16
++	VDUP R4, V1.B16
++	VDUP R5, V2.B16
++	PCALIGN $16
++triple:
++	ADD $1, R0, R3
++	ADD R2, R0, R4
++	FLDPQ (R0), (F4, F5)
++	FLDPQ 32(R0), (F6, F7)
++	FLDPQ (R3), (F8, F9)
++	FLDPQ 32(R3), (F10, F11)
++	FLDPQ (R4), (F12, F13)
++	FLDPQ 32(R4), (F14, F15)
++	VCMEQ V0.B16, V4.B16, V4.B16
++	VCMEQ V0.B16, V5.B16, V5.B16
++	VCMEQ V0.B16, V6.B16, V6.B16
++	VCMEQ V0.B16, V7.B16, V7.B16
++	VCMEQ V1.B16, V8.B16, V8.B16
++	VCMEQ V1.B16, V9.B16, V9.B16
++	VCMEQ V1.B16, V10.B16, V10.B16
++	VCMEQ V1.B16, V11.B16, V11.B16
++	VCMEQ V2.B16, V12.B16, V12.B16
++	VCMEQ V2.B16, V13.B16, V13.B16
++	VCMEQ V2.B16, V14.B16, V14.B16
++	VCMEQ V2.B16, V15.B16, V15.B16
++	VAND V4.B16, V8.B16, V4.B16
++	VAND V5.B16, V9.B16, V5.B16
++	VAND V6.B16, V10.B16, V6.B16
++	VAND V7.B16, V11.B16, V7.B16
++	VAND V4.B16, V12.B16, V4.B16
++	VAND V5.B16, V13.B16, V5.B16
++	VAND V6.B16, V14.B16, V6.B16
++	VAND V7.B16, V15.B16, V7.B16
++	VORR V4.B16, V5.B16, V16.B16
++	VORR V6.B16, V7.B16, V17.B16
++	VORR V16.B16, V17.B16, V18.B16
++	VSHRN $4, V18.H8, V18.B8
++	VMOV V18.D[0], R6
++	CBNZ R6, hit
++	CMP R9, R0
++	BHS absent
++	ADD $64, R0
++	CMP R9, R0
++	CSEL HI, R9, R0, R0
++	B triple
++hit:
++	VSHRN $4, V16.H8, V16.B8
++	VMOV V16.D[0], R6
++	CBNZ R6, half
++	ADD $32, R0
++	VMOV V6.B16, V4.B16
++	VSHRN $4, V17.H8, V17.B8
++	VMOV V17.D[0], R6
++half:
++	VSHRN $4, V4.H8, V4.B8
++	VMOV V4.D[0], R5
++	CBNZ R5, lane
++	ADD $16, R0
++	MOVD R6, R5
++lane:
++	RBIT R5, R5
++	CLZ R5, R5
++	SUB R8, R0
++	ADD R5>>2, R0
++	MOVD R0, ret+32(FP)
++	RET
++absent:
++	MOVD $-1, R0
++	MOVD R0, ret+32(FP)
++	RET
+diff --git a/src/regexp/literal_pair_test.go b/src/regexp/literal_pair_test.go
+--- a/src/regexp/literal_pair_test.go
++++ b/src/regexp/literal_pair_test.go
+@@ -172,3 +172,105 @@
+ 		}
+ 	}
+ }
++
++// TestLiteralSample checks partial vector tails, unrelated padding and a
++// replacement expression installed between successive iterator results.
++func TestLiteralSample(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	prefix := strings.Repeat("abcdefghijklmno/", 2048)
++	lit := "aFoo"
++	lo, hi := samplePair(prefix, lit)
++	if hi == 0 {
++		t.Fatal("missing filter for varied input")
++	}
++	for _, input := range []string{strings.Repeat("x", 32768), prefix} {
++		for _, pattern := range []string{"zzzz", "xy"} {
++			if _, ok := samplePair(input, pattern); ok != 0 {
++				t.Fatal(pattern)
++			}
++		}
++	}
++	for n := 0; n < 192; n++ {
++		for _, body := range []string{"", "xFoo", strings.Repeat("xFoo", 32)} {
++			for _, suffix := range []string{"", lit} {
++				s := body + strings.Repeat("_", n) + suffix
++				if got, want := searchSample(s, lit, lo, hi), strings.Index(s, lit); got != want {
++					t.Fatalf("len %d, got %d, want %d", len(s), got, want)
++				}
++			}
++		}
++	}
++	re := MustCompile(lit)
++	count := 0
++	for m := range re.AllStringIndex(prefix + lit + "x" + prefix + lit) {
++		count++
++		switch count {
++		case 1:
++			if m[0] != len(prefix) {
++				t.Fatal(m)
++			}
++			*re = *MustCompile("x")
++		case 2:
++			if m[0] != len(prefix)+len(lit) || m[1] != m[0]+1 {
++				t.Fatal(m)
++			}
++		default:
++			t.Fatal(m)
++		}
++	}
++	if count != 2 {
++		t.Fatal(count)
++	}
++}
++
++// TestLiteralSampleOffsets compares offset selection against a full search
++// even when a later block has an entirely different distribution.
++func TestLiteralSampleOffsets(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("pair instructions unavailable")
++	}
++	for _, s := range []string{strings.Repeat("ab", 1024), strings.Repeat("aaaaaaaa0123456789", 128), strings.Repeat("----------", 256)} {
++		if _, hi := samplePair(s, "abc"); hi != 0 {
++			t.Fatal("unexpected filter for skewed or sparse input")
++		}
++	}
++	prefix := strings.Repeat("0123456789abcdef", 128)
++	for _, lit := range []string{"ab", "aZf", "fghijklm", "a12界", "abcdef0123456789abcdef0123456789"} {
++		lo, hi := samplePair(prefix, lit)
++		if lo < 0 || lo >= hi || hi >= len(lit) {
++			t.Fatalf("invalid offsets for %q (%d, %d)", lit, lo, hi)
++		}
++		for pad := 0; pad <= 128; pad++ {
++			for _, tail := range []string{"", lit} {
++				s := prefix + strings.Repeat("a", pad) + tail
++				if got, want := searchSample(s, lit, lo, hi), strings.Index(s, lit); got != want {
++					t.Fatalf("pattern %q padding %d got %d, want %d", lit, pad, got, want)
++				}
++			}
++		}
++	}
++}
++
++// TestLiteralTriple checks each possible first match in the overlapping
++// tail. A later candidate in the same vector cannot win.
++func TestLiteralTriple(t *testing.T) {
++	if !literalSIMD() {
++		t.Skip("vector instructions unavailable")
++	}
++	for off := 2; off <= 31; off++ {
++		for n := 64; n <= 195; n++ {
++			s := bytes.Repeat([]byte{'a'}, n+off)
++			if tripleString(string(s), off, 'a', 'a', 'b') != -1 {
++				t.Fatal("unexpected match")
++			}
++			for pos := n - 1; pos >= 0; pos-- {
++				s[pos+off] = 'b'
++				if got := tripleString(string(s), off, 'a', 'a', 'b'); got != pos {
++					t.Fatalf("off %d n %d got %d want %d", off, n, got, pos)
++				}
++			}
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -796,6 +796,10 @@
+ 			m.inputs.newString(s)
+ 		}
+ 		var matches []int
++		lo, hi := 0, 0
++		if len(s) >= 32768 && max != 1 && ncap <= 2 && re.prefixComplete && re.plan == nil && re.onepass == nil && useLiteralFilter(len(s), re.prefix) {
++			lo, hi = samplePair(s, re.prefix)
++		}
+ 		for pos, prevMatchEnd := 0, -1; pos <= end; {
+ 			if back != nil && re.prog != prog {
+ 				// A callback can replace the program. The visit marks
+@@ -807,7 +811,13 @@
+ 				// A replacement program can use a different pool.
+ 				m, matches = nil, nil
+ 			}
+-			if m != nil {
++			if hi != 0 && re.prog == prog && len(s)-pos >= 128 {
++				at := searchSample(s[pos:], re.prefix, lo, hi)
++				if at < 0 {
++					break
++				}
++				matches = append(matches[:0], pos+at, pos+at+len(re.prefix))
++			} else if m != nil {
+ 				start := pos
+ 				if len(s)-pos >= 64 {
+ 					start = re.skipStart(nil, s, pos)
