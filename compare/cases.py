@@ -1,0 +1,407 @@
+from pathlib import Path
+from hashlib import sha256
+import sys,subprocess as sp,json
+work,out=map(Path,sys.argv[1:3])
+book=(work/'rebar/benchmarks/haystacks/sherlock.txt').read_bytes()
+assert sha256(book).hexdigest()=='242ec73a70f0a03dcbe007e32038e7deeaee004aaec9a09a07fa322743440fa8'
+cases=[
+('negated','[a-q][^u-z]{13}x',book),
+('english','[^a-z]{3}the',book),
+('identifier','[a-z][a-z]{3}ing',book),
+('missing','[^x]{8}XYZZY',book),
+('rare','[^ ]{4}Holmes',book),
+('dense','[^z]{3}x',b'abax'*4096),
+('overlap','[a-q][^!]{80}x',b'x'*4096),
+('overlap-late','[a-q][^!]{80}x',b'x'*4096+b'a'+b'x'*81),
+('unicode','[界語]{2}ab',('界語abZ語界xy'*1024).encode()),
+('malformed','[^0-9]{2}abc',b'\xff\x80abc\x00'*2048),
+('tiny','[^0-9]{2}abc',b'**abc'),
+('variable-control','[^x]{1,4}abc',b'x!xyababc'*800),
+('future-control','[ab][bc]{2,4}xyz',b'abcxyz'*800),
+('ascii-control','[a-z]shing',book),
+]
+cases.extend([
+('middle','[b-s][^!]{8}x',b'x'*4096+b'c'+b'x'*9+b'x'*4096),
+('shared','[a-q][^!]{6}a',b'a'*4096),
+('near','[ab][^0-9]{15}x',b'axx0xxxxxxxxxax'*256),
+('greedy','[ab]+xyz',b'xyz'*1024+b'aaxyz'),
+('negated-ascii','[^!][^!]{15}xx',b'xxxxx!'*1024),
+])
+assert len(cases)==19
+cases.extend([
+    ('short-absent','[^z]{3}x',b'doge'),
+    ('short-present','[a-q][^u-z]{13}x',b'axxxxxxxxxxxxxx'),
+    ('shared-failure','[a-q][^!]{5}x',b'xxx!xxx'*2048),
+    ('late-negated','[^1]{3,32}xy',b'1xy'*4096+b'aaaaxy'),
+    ('range-word','[^a-z]{1,4}the',book),
+    ('overlapping-run','[ab][bc]+xyz',b'b'*256+b'xyz'+b'cbxyz'*256),
+    ('greedy-overlap','[^z]{1,10}xx',b'x'*16384),
+    ('non-ascii','[^語]{2,4}界','日世界語界界界'.encode()*2048),
+    ('too-few','[ab][bc]{2,4}xyz',b'bbxyz'*1024),
+    ('many-candidates','[ab][^y]{42}x',b'cxxx'*10240+b'ax'+b'x'*42),
+    ('literal','Holmes',book),
+    ('unrelated','[a-z]+ing',book),
+])
+base=b'bcdefghijklmnopq'*500
+cases.extend([
+('reverse-forward','.efghijklmnopq[a-z]+[A-Z]',base),
+('reverse-backward','[A-Z].*bcdefghijklmnopq[a-z]+',base),
+('reverse-suffix','[A-Z].*bcdefghijklmnopq',base),
+('line-short','.*.*=.*',b'x='+b'x'*100),
+('line-long','.*.*=.*',b'x='+b'x'*9998+b'\n'),
+('disjoint-tail','.efghijklmnopq[a-z]+[A-Z]',base+b'Z'),
+('disjoint-restart','.efghijklmnopq[a-z]+[A-Z]',base+b'!'+base+b'Z'),
+('range-pairs','ab[0-9k-m]+[a-jz]',b'ab00km951!'*512),
+('run-overlap','.ab[0-9b]+[0X]',b'xab01012!'*512),
+('folded','.ab[0-9k]+(?i:K)',b'xab1k234k!'*512),
+('unicode-tail','.ab[0-9b]+[αβ]',('xab1203α'*512).encode()),
+('sparse-line','.*key.*',(b'x'*250+b'\n')*512+b'some key here'),
+('dense-line','.*key.*',b'a key1 key2 key3\n'*512),
+('line-absent','.*key.*',b'other entries\n'*1024),
+('line-last','.*key.*end',b'keykey\nxxxkeyyyendyyenddd\n'*256),
+('line-lazy','.*?key.*',b'key u v\n'*512),
+('anchored',r'(?m)^ *#.*',b'  # abc  \nzz\n'*256),
+('prefix','key.*end',b'key1end key2end\n'*256),
+('failed-suffix','.*key.*end',(b'zzkey\n'*512)+b'xkeyxxend'),
+('invalid',r'.*\x00.*',b'\xff\x00\x80\n'*512),
+('simple','abc',b'abcdef'*256),
+('dot','.[A-Z]',b'abcdefY!'*512),
+])
+cases.extend([
+('class-early','[A-Z].*abc',b'X'+b'abc'*1024),
+('class-unicode','[A-Z].*abc',('語ΠK'*1024+'Xabc').encode()),
+('class-late','[A-Z].*abc[a-z]+',base+b'Xabcz'),
+('class-absent','[A-Z].*abc[a-z]+',b'aaabbc'*4096),
+('class-many','[A-Z].*abc[a-z]+',b'XabcYabcZabc!'*512),
+('case-fold','(?i:k).*ab',('Kab'*1024).encode()),
+('busy-first','[A-Z]a*b?.*q',b'Aaz'*4096),
+('busy-unrelated','(?i:s)1[0-9]+[A-Z]{2}',b'hello12345'*1024),
+('ordered','[A-Z]x(?:a|ab)+',b'Xxab'*512),
+])
+cases.extend([
+('kelvin','(?i:k)yz',b'word '*512+'Kyz'.encode()),
+('long-s','(?i:s)yz',b'word '*512+'ſyz'.encode()),
+('invalid-first','(?i:k)yz',b'\xff'*2048+b'kyz'),
+('fold-late','(?i:s)1[0-9]+[A-Z]{2}',b'hello12345'*1024+b's123zz'),
+('fold-hit','(?i:s)1[0-9]+[A-Z]{2}',b's123AA'*1024),
+('class-pair','[A-Z]x(?:a|ab)+',b'a'*256+b'Xxa'*512),
+])
+cases.extend([
+('short-hit','[a-q][^u-z]{13}x',b'a'+b'b'*13+b'x'),
+('literal-prefix','abcd',b'abcabcabcd'*200),
+('newlines','.x',b'\n\nx'*1024),
+('folded-k',r'(?i:k)x',('KxKxkx'*512).encode()),
+('zero',r'[ab]\x00',b'b\x00'*4096),
+('all','(?s:.)x',b'xx'*4096),
+('case-one','[0-9]x',b'ax'*2048),
+('overlap-match','[a-z]{2}x',b'x'*12288),
+])
+assert len(cases)==len(set(name for name,_,_ in cases))==76
+for key,data in [
+    ('adjacent',b'Xxa'*1024),
+    ('widely-spaced',(b'_'*2048+b'Xxa')*8),
+    ('separated',(b'_'*17+b'Xxab')*512),
+    ('rare-start',b'x'*16384+b'Xxa'),
+    ('missing-start',b'x'*16384),
+    ('rare-literal',b'A'*16384+b'Xxa'),
+    ('missing-literal',b'A'*16384),
+    ('failed-tail',b'Xxb'*4096),
+    ('after-dense',b'Xxa'*64+b'x'*16384),
+    ('staggered',b'XxaXxaxxxXxbXxab'*512),
+    ('short',b'XxaXxa'),
+    ('large',b'Xxa'*32768),
+]:
+    cases.append(('infix-'+key,'[A-Z]x(?:a|ab)+',data))
+cases.extend([
+    ('nonletter','[A-Z]x(a|ab)+',b'XxaXxab'*1024),
+    ('capture-pair','[A-Z]x(a|ab)*',b'XxXxaXxab'*1024),
+    ('nullable-run','[ab]*xy(a|ab)+',b'xyaxaaxyaxyab'*512),
+    ('word-assert',r'\b[A-Z]x(?:a|ab)+',b' Xxa Xxab'*1024),
+    ('infix-non-ascii','[A-Z界]x(?:a|ab)+',('Xxa界xab'*512).encode()),
+    ('dense-class','[a-z]+x(?:a|ab)+',b'xa'*4096),
+    ('adjoining','[a-c]{1,4}xy(?:a|ab)+',b'axyaaaxyab'*512),
+    ('newline-class','[A-Z]x.*q',b'Xxaq\nXxzq\n'*1024),
+])
+assert len(cases)==len(set(t[0] for t in cases))==96
+cases += [
+    ('join-many','[A-Z]x(?:a|ab)+',b'Xxa'*12288),
+    ('near-bound','[A-Z]x(?:a|ab)+',b'Xxa'*9708),
+    ('above-bound','[A-Z]x(?:a|ab)+',b'Xxa'*9710),
+    ('rare-letter','[A-Z]x(?:a|ab)+',b'x'*100000+b'Xxa'),
+    ('rare-tail','[A-Z]x(?:a|ab)+',b'Xxa'+b'x'*100000),
+    ('frequent','[A-Z]x(?:a|ab)+',b'XxaxxxXxa'*10000),
+    ('large-unicode','[A-Z界]x(?:a|ab)+',('界xa'*7000).encode()),
+    ('gaps','[A-Z]x(?:a|ab)+',(b'_'*128+b'Xxa')*512),
+    ('captured','[A-Z]x(a|ab)+',b'XxaXxab'*5000),
+    ('lines','[A-Z]x.*q',b'Xxaq\nXxzq\n'*8192),
+    ('word-boundary',r'\b[A-Z]x(?:a|ab)+',b' Xxa Xxab'*7680),
+    ('long-run','[a-z]+x(?:a|ab)+',b'xa'*22000),
+    ('repeated','[ab]*xy(a|ab)+',b'xyaxaaxyaxyab'*4096),
+    ('suffix','[a-c]{1,4}xy(?:a|ab)+',b'axyaaaxyab'*4096),
+]
+assert len(cases)==len(set(t[0] for t in cases))==110
+searches=cases
+cases=[]
+cases.extend([
+    ('common-tail','abcdefgh',(b'-'*1000+b'abcdefgX'+b'h'*900)*70+b'abcdefgh'),
+    ('same-edge','aaaaaa',(b'_'*1000+b'aaaaaX')*100+b'aaaaaa'),
+    ('late-pair','a+b+',b'x'*524288+b'aaaabbbb'),
+    ('missing-byte','a+[0-9]+',b'x'*524288),
+    ('adjacent','a+[0-9]+',b'abcd'*60000+b'aaa345'),
+    ('unicode-word',r'\bhello\b',('世界hello, hellox 👤 '*5000).encode())
+])
+cases.extend([
+    ('early-shift','abac',(b'-'*580+b'abax'+b'c'*800)*128+b'abac'),
+    ('common-probe','abXYc',(b'-'*700+b'abXY!'+b'c'*2500)*120),
+    ('late-rare','abcdefg',(b'-'*640+b'abcXefg')*340+b'abcdefg'),
+    ('same-end','abca',(b'-'*1024+b'abc!')*220+b'abca'),
+    ('near-mixed','abcz',(b'-'*760+b'abccabcb'+b'aaaaz')*280+b'abcz'),
+    ('two-byte','ab',b'c'*524287+b'a'),
+    ('lead-late','a+b+',b'c'*524287+b'a'),
+    ('interior','abXYc',(b'-'*640+b'abXzcabXzc')*256+b'abXYc'),
+    ('unicode-tail','ab界',(b'-'*768+b'ab!')*260+'ab界'.encode()),
+    ('second-common','abac',(b'-'*850+b'abaxc'+b'b'*2500)*100),
+    ('both-common','abac',(b'-'*650+b'abaxc'+b'ab'*900)*100),
+    ('final-overlap','abac',(b'-'*512+b'ababac')*250),
+    ('triple','aba',(b'-'*850+b'abxc'+b'b'*1000)*128+b'aba'),
+    ('first-miss','xyz',b'abc'*120000),
+    ('shared-prefix','ababx',b'_'*990+b'ababzx'+b'b'*100000+b'ababx'),
+    ('single-pair','xyz',b'-'*520+b'xy!'+b'x'*20480+b'xyz'),
+    ('random-lines','afab',(b'generated notes from '+b'1'*760+b'afax'+b'b'*2700)*62),
+    ('dense','abac',b'aba!'*55000+b'abac'),
+    ('short','abac',b'aba!'*8+b'abac'),
+])
+
+cases.extend([
+('frequent-probe','abXYc',(b'_'*701+b'abXY!'+b'c'*2048)*85+b'abXYc'),
+('early-false','aaaz',b'aaay'+b'y'*262144+b'aaaz'),
+('early-two','abXYc',b'a___a___'+b'q'*200000+b'abXYc'),
+('spread','abac',(b'a'+b'!'*72)*2048+b'abac'),
+('regular','abac',(b'a'+b'!'*132)*1600+b'abac'),
+('rare-overlap','abracadabra',b'x'*720+b'abracadabrZ'+b'0'*180000+b'abracadabra'),
+('cluster','abac',b'aaa'*2048+b'-'*151000+b'abac'),
+('stripes','abac',b'a'*920+b'b'*4096+b'c'*4000+b'abac'),
+('dense-tail','abXYZ',b'.'*640+b'abXY!xyz'+b'Z'*30000+b'abXYZ'),
+('identical','aaaaaab',b'a'*25000+b'b'),
+])
+
+for gap in [15,47,63,64,65,95,127,128,129,191,224,255,256,257,320,383,447,510,511,512,513,600,704,768,896,1024,1280,2048,4096]:
+    data=(b'a'+b'_'*gap)*max(8,131072//(gap+1))
+    cases.append(('spacing-'+str(gap),'abac',data))
+for size in [256,320,512,1024,2048,4095,4096,4097,8192]:
+    cases.append(('small-'+str(size),'abac',b'!'*3+(b'aba!'*size)[:size-3]))
+
+for gap in [127,320,510,512,600,768,1280,2048]:
+    for name,pat,data in [
+        ('common-second','abac',b'a_'+b'b'*(gap-2)),
+        ('common-last','abac',b'a_'+b'c'*(gap-2)),
+        ('common-ends','abac',b'a_'+b'bc'*(gap//2-1)),
+        ('two-stable','abac',b'ab'+b'_'*(gap-2)),
+        ('triple-lead','aaac',b'aa'+b'_'*(gap-2)),
+        ('same','aaaa',b'a'+b'_'*(gap-1)),
+        ('all-bytes','abac',b'abxc'+b'_'*(gap-4)),
+    ]:
+        cases.append((name+'-'+str(gap),pat,data*(131072//gap)))
+
+cases=[c for c in cases if c[0] not in ['late-pair','missing-byte','adjacent','unicode-word','lead-late']]
+assert len(cases)==124
+go=work/'go'
+files=sorted(p for p in (go/'src/go').rglob('*.go') if not p.name.endswith('_test.go') and 'testdata' not in p.parts)
+source=b'\n'.join(p.read_bytes() for p in files)
+assert len(files)==158 and sha256(source).hexdigest()=='feefb0529608ebd93570ec5929e1d9530f8640b8d75939cfb6c2ba1dd93dc6d1'
+for expr in ['func', 'func New', 'return nil', 'append', 'type Node', 'case nil', 'Token', 'invalid', 'ParseFile', 'NoSuchMethod', 'GoString', 'go/types', 'nonempty', 'package ast', 'Receiver', 'enumerate']:
+    cases.append(('source-'+expr.strip().replace('/','-'),expr,source))
+assert len(cases)==len({x[0] for x in cases})==140
+files=sorted(p for p in (go/'src/runtime').glob('*.go') if not p.name.endswith('_test.go'))
+runtime=b'\n'.join(p.read_bytes() for p in files)
+assert len(runtime)>1048576
+for expr in ['func', 'gopark', 'newobject', 'GOMAXPROCS', 'mallocgc', 'return', 'writeBarrier', 'stackguard', 'atomic', 'runtime', 'type', 'defer', 'panic', 'unexpected', 'scheduling', 'doesNotExist']:
+    cases.append(('runtime-'+expr.strip(),expr,runtime))
+assert len(cases)==len(set(row[0] for row in cases))==156
+searches.extend(('literal-'+k,e,t) for k,e,t in cases)
+cases=[]
+for key,expr,text in [
+('two','[ab][^y]{42}x',b'cxxx'*10240+b'ax'+b'x'*42),
+('nil','[ab][^y]{42}x',b'xxxx'*10240),
+('rare-first','[ab][^y]{42}x',b'bxxx'*10240+b'ax'+b'x'*42),
+('miss-first','[a-q][^!]{5}x',b'xxx!xxx'*2048),
+('busy','[A-Z]a*b?.*q',b'Aaz'*4096),
+('tail-true','[A-Z]a*b?.*q',b'Aaz'*4096+b'q'),
+('sparse','[A-Z]a*b?.*q',b'Bq\n'*2048),
+('short','[A-Z]a*b?.*q',b'Baq'),
+('busy-newline','[A-Z].*q',b'Aaz\n'*4096),
+('dense-newline','[A-Z].*q',b'Aazq\n'*1024),
+('many','[A-Z].*abc[a-z]+',b'XabcYabcZabc!'*512),
+('few','[ab][bc]{2,4}xyz',b'bbxyz'*1024),
+('greedy','[ab]+xyz',b'xyz'*1024+b'aaxyz'),
+('greedy-b','[ab]+xyz',b'xyz'*1024+b'bbxyz'),
+('rare-greedy','[ab]+xyz',b'xyz'*10240+b'aaxyz'),
+('no-greedy','[ab]+xyz',b'xyz'*10240),
+('repeat-b','[ab]+xyz',b'bxyz'*1024),
+('begin-b','[ab]x(?:a|ab)+',b'bxa'*1024),
+('infix','[ab].*abc[a-z]+',b'e'*60000+b'babczz'),
+('prefix','[ab].*abc',b'e'*8000+b'babc'),
+('end','[ab].*abc',b'b'*8000),
+('mixed','[ab].*q',b'bqp\n'*2048),
+('unicode','[ab][^y]{42}x',('c界K'*5000+'b'+'界'*42+'x').encode()),
+('malformed','[ab][^y]{42}x',b'c\xff\x80'*5000+b'b'+b'\xff'*42+b'x'),
+('delimited','[a-z]x(?:a|ab)+',b'axa'*4096),
+('negative','[a-z][^x]{2}z',b'Z'*8192+b'azz'),
+('false-start','[a-z][^x]{2}z',b'zx'*4096),
+('literals','[ab]+xyz',b'xy'*2048+b'az'),
+('sparse-b','[ab]x(?:a|ab)+',(b'_'*50+b'bxa')*180),
+('short-2','[ab][^y]{42}x',b'b'+b'x'*43),
+]:
+    cases.append((key,expr,text))
+seen={(e,sha256(t).digest()) for _,e,t in searches}
+searches.extend(('bound-'+k,e,t) for k,e,t in cases if (e,sha256(t).digest()) not in seen)
+cases=searches
+assert len(cases)==len(set(k for k,_,_ in cases))==290
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==290
+# Additional documents and inputs that change character after the sample.
+http=b'\n'.join(p.read_bytes() for p in sorted((go/'src/net/http').glob('*.go')) if not p.name.endswith('_test.go'))
+inst=(go/'src/cmd/vendor/golang.org/x/arch/arm64/arm64asm/inst.json').read_bytes()
+compress=go/'src/compress/testdata'
+digits=(compress/'pi.txt').read_bytes()+(compress/'e.txt').read_bytes()
+prose=(compress/'gettysburg.txt').read_bytes()*96
+for group,document,patterns in [
+ ('http',http,['func','Request','Transport','Content-Type','nil','header','return err','ServerError']),
+ ('json',inst,['Name','Alias','Syntax','variant','32-bit','Arch','Bits','Invalid']),
+ ('digits',digits,['123','45678','1111','123456789']),
+ ('prose',prose,['the','nation','freedom','dedicated','together','liberty','should','whatever']),
+]:
+    assert len(document)>32768
+    for expr in patterns:cases.append((group+'-'+expr,expr,document))
+for group,expr,data in [
+    ('rare-to-dense','func',b'-'*512+http),
+    ('dense-to-rare','return',source[:4096]+b'-'*524288),
+    ('frequent-first','func',source[:4096]+b'f'*524288),
+    ('near-match','func',source[:4096]+b'funX'*131072+b'func'),
+    ('changed-pair','abcde',b'abcdefghijklmnopqrstuvwxyz'*16+b'Xbcde'*65536+b'abcde'),
+    ('changed-end','abcde',b'abcdefghijklmnopqrstuvwxyz'*16+b'abcdX'*65536+b'abcde'),
+    ('periodic','return',source[:4096]+(b'rXtXrn'+b'.'*250)*1024+b'return'),
+    ('tight','abcc',b'abcdefghijklmnopqrstuvwxyz'*16+b'abcc'*32768),
+]:cases.append(('mix-'+group,expr,data))
+assert len(cases)==len(set(row[0] for row in cases))==326
+for seq in ["0123","0000","98765","43210","121","1234567890","314159","1234","999","12345678","14159265358979","111111111111"]:
+    cases.append(("pi-"+seq,seq,digits))
+for expr in ['[ab][bc]{2,4}xyz','[a-z][bc]{2,4}xyz','[a-c][b-z]{2,4}xyz','[ab][c-z]{2,4}xyz']:
+    for unit in [b'bbxyz',b'bcxyz',b'abxyz',b'bbxyzxyz',b'abcxyz',b'bcxyzc',b'bxyz',b'bbxyza',b'ccxyz',b'bbxyzbbxyzxyz']:
+        cases.append(('class-'+str(len(cases)-338),expr,unit*1024+b'abccxyz'))
+assert len(cases)==len(set(k for k,_,_ in cases))==378
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==378
+for name,exprs in [
+    ('ru-huge',['Шерлок Холмс','Бейкер-стрит','пожалуйста','совершенно','все','Почему','профессор','доктор','мистер','Уотсон']),
+    ('ru-sampled',['Шерлок Холмс','Бейкер-стрит','Холмс','пожалуйста','совершенно','все','Почему','профессор','доктор','мистер','Уотсон']),
+    ('zh-huge',['福尔摩斯','歇洛克·福尔摩斯','我们','你们','这是','不知道','为什么','没有','你好','的']),
+]:
+    b=(work/'rebar/benchmarks/haystacks/opensubtitles'/(name+'.txt')).read_bytes()
+    for i,expr in enumerate(exprs):
+        cases.append((name+'-'+str(i),expr,b))
+for i,data in enumerate(['Ш'*90000,'è'*90000,'в'*90000,'Холмс '*20000,'все'*30000,'Шерлок Холмс'*4096,'Шерлок ХолмX'*4096,'Шерлок'*12000,'ШX'*32768]):
+    cases.append(('repeat-'+str(i),'Шерлок Холмс',(data+'Шерлок Холмс').encode()))
+import random
+g=random.Random(82031823)
+for name,alphabet in [('decimal',b'0123456789'),('binary',b'01'),('hex',b'0123456789abcdef'),('skewed',b'00000000112233445566778899')]:
+    corpus=bytes(g.choices(alphabet,k=180001))
+    for size in [3,4,5,7,11,16]:
+        expr=corpus[130000:130000+size].decode()
+        cases.append((name+'-'+str(size),expr,corpus))
+for n,word in enumerate(['the','Watson','Sherlock','London','elementary','and','deduction','Baker Street']):
+    cases.append(('english-literal-'+str(n),word,book))
+assert len(cases)==len(set(k for k,_,_ in cases))==450
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==450
+for n,alpha in enumerate([b'10',b'012',b'ACGT']):
+    doc=bytes(g.choices(alpha,k=196609))
+    for length in [8,12,16,24,32]:
+        expr=doc[135000:135000+length].decode()
+        cases.append((f'letters-{n}-{length}',expr,doc))
+assert len(cases)==len(set(k for k,_,_ in cases))==465
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==465
+g=random.Random(71001)
+
+for width in [8,16,24,32]:
+    expr=('01101000'*4)[:width]
+    header=('01'*128).encode()
+    for name,tail in [('sparse',b'x'*524288),('collision',b'pq'*262144),('zeros',b'0'*524288),('periodic',b'01101001'*65536),('binary',bytes(g.choices(b'01',k=524288))),('digits',bytes(g.choices(b'0123456789',k=524288)))]:
+        cases.append(('header-'+name+'-'+str(width),expr,header+tail+expr.encode()))
+assert len(cases)==len(set(k for k,_,_ in cases))==489
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==489
+for exprname,expr in [('bound','[a-c][b-z]{2,4}xyz'),('separate','[ab][bc]{2,4}xyz'),('pair','[ab][c-z]{2,4}xyz'),('wide','[a-c][b-z]{2,63}xyz')]:
+    for name,data in [
+        ('absent',b'abcde'*24576),
+        ('rare',b'qxyz'+b'!'*131072+b'abccxyz'),
+        ('false',b'ccxyz'+b'c'*131072+b'abccxyz'),
+        ('restarts',(b'bbxyz'+b'c'*16384)*8+b'abccxyz'),
+        ('noclass',(b'dxyz')*32768+b'abccxyz'),
+        ('common',b'bbbbyyxy'*16384+b'abccxyz'),
+        ('dense',b'abccxyz'*4096),
+        ('repeated',b'abccxyzxyz'*4096),
+        ('high',b'\xffxyz'*32768+b'abccxyz')]:
+            cases.append(("extra-"+exprname+'-'+name,expr,data))
+for expr,name in [('foo.*bar','literal'),('[A-Z].*bar[a-z]+','class'),('[ab].*bar[0-9]+','pair'),('foo.*bar[a-z]+','tail')]:
+    for tag,data in [('sparse',b't'*65536+b'XfooYbar17foobarz'),('near',b'Xfoo' + b'bar_'*4096+b'Q'),('many',b'booXfoobarbbXbar7<barz\n'*2048),('unicode',('界Σ♟'*4096+'Xabarrfoo5bar678').encode())]:
+        cases.append(('lines-'+name+'-'+tag,expr,data))
+assert len(cases)==len(set(k for k,e,b in cases))
+assert len(cases)==len(set(k for k,_,_ in cases))==541
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==541
+for tag,expr in [('plus','[a-z]+x(?:a|ab)+'),('short','[a-z]{1,4}x(?:a|ab)+'),('fixed','[a-z]x(?:a|ab)+'),('utf8','[a-z界]+x(?:a|ab)+'),('simple','[a-z]+xa+')]:
+    for name,b in [('sparse',b'x'*65536+b'xa'),('many',b'axab!'*4096),('missing',b'x'*65536),('misses',b'!xa'*8192),('late',b'aa'*16384+b'xa'),('end',b'axa'+b'a'*65536),('overlap',b'xa'*16384+b'b'),('wechsel',('界xaz'*4096).encode())]:
+        cases.append((tag+'-'+name,expr,b))
+assert len(cases)==len(set(k for k,_,_ in cases))==581
+assert len(set((e,sha256(t).digest()) for _,e,t in cases))==581
+rest='|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd'
+fold='(?i:break|case|const|continue|default|else|func|for|goto|import|map|package|range|return|select|struct|type|var)'
+special='(?i:key|keys|ask|ark|sky|skid|mask|aks|kss|sss|kks|!k!|stu|value|end)'
+for name,expr,text in [
+    ('shared-bit-miss','abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA','azc'*4096),
+    ('shared-bit-hit','abc|def|ghi|jkl|mno|pqr|stu|vwx|yzA','azc'*4096+'yzA'),
+    ('multiple-widths','KſK|界文字|ghi|jkl|mno|pqr|stu|vwx|yzA','世界文書'*4096+'界文字'),
+    ('over-capacity','abc(?:de|fg){6}'+rest,'abcde'*2048),
+    ('fold-1MiB',fold,'the quick brown fox '*52429+'ReTURN'),
+    ('fold-miss',fold,'the quick brown fox '*2048),
+    ('fold-dense',fold,'CONST Continue ReTURN func caſe ſtruct '*512),
+    ('fold-width',special,'ſKy maſK ſſſ KKſ Keyſ aſK '*512),
+    ('fold-prefix',special,'KEYSkeys sKID skY! '*1024),
+    ('fold-partial',special,'Kez ſKx ſſX KŦſ ẞ Σ '*1024),
+]:
+    cases.append((name,expr,text.encode()))
+src=(work/'rebar/benchmarks/haystacks/imported/leipzig-3200.txt').read_bytes()
+assert sha256(src).hexdigest()=='f2aa28234e7a8212c9e009fa9c67d1960d2d063d076765de46b0faed5fe44ad8'
+books=[('twain', 'Twain', 'Twain', 811), ('shing', '[a-z]shing', '[a-z]shing', 1540), ('word-ending-nn', '\\b\\w+nn\\b', '(?-u:\\b)(?-u:\\w)+nn(?-u:\\b)', 262), ('ing', '[a-zA-Z]+ing', '[a-zA-Z]+ing', 78424), ('ing-whitespace', '\\s[a-zA-Z]{0,12}ing\\s', '(?-u:\\s)[a-zA-Z]{0,12}ing(?-u:\\s)', 55248), ('quotes-bounded', '["\'][^"\']{0,30}[?!\\.]["\']', '["\'][^"\']{0,30}[?!\\.]["\']', 8886)]
+rust_expr={}
+for name,expr,rust,n in books:
+    rust_expr[name]=rust
+    cases.append((name,expr,src))
+for k,e in [('fixed','[a-z]shing'),('wide','[a-z]+shing'),('bounded','[a-z]{1,8}shing'),('two','[a-z]xy'),('one','[a-z]x'),('same','[a-z]sss')]:
+    for name,t in [('dense',b'ashingaxyaxasss'*1024),('near',b'ashung'*4096),('miss',b'.'*262144),('busy',b's'*32768),('last',b'sx'*65536+b'ashingaxyaxasss')]:
+        cases.append((k+'-'+name,e,t))
+
+assert len(cases)==len({k for k,_,_ in cases})==627
+assert len({(e,sha256(t).digest()) for _,e,t in cases})==627
+def run(side,i,mode):
+    return sp.check_output([work/(side+'.warm'),work/(str(i)+'.input'),work/(str(i)+('.rust' if side=='rust' else '.pattern')),mode],timeout=60)
+inventory=[]
+variants=['stock','review','terminal','buffer','rust']
+for i,(name,expr,data) in enumerate(cases):
+    (work/(str(i)+'.input')).write_bytes(data)
+    (work/(str(i)+'.pattern')).write_text(expr+'\n')
+    (work/(str(i)+'.rust')).write_text(rust_expr.get(name,expr)+'\n')
+    sides=variants[:4] if name in ('malformed','invalid','invalid-first','bound-malformed') else variants
+    spans=[run(s,i,'verify') for s in sides]
+    assert len(set(spans))==1,name
+    total=len(spans[0].splitlines())
+    inventory.append([name,expr,len(data),sha256(data).hexdigest(),total,sha256(spans[0]).hexdigest()])
+(out/'inventory.json').write_text(json.dumps(inventory,indent=1)+'\n')
+with (out/'times.jsonl').open('w') as f:
+    for j in range(10):
+        for i,(name,*_) in enumerate(cases):
+            sides=variants[:4] if name in ('malformed','invalid','invalid-first','bound-malformed') else variants
+            order=sides[::-1] if (j//len(sides))%2 else sides
+            k=(i+j)%len(order)
+            for side in order[k:]+order[:k]:
+                idx,n,size,ns,num=map(int,run(side,i,'time').split())
+                assert idx==0 and n==inventory[i][4] and ns>=25000000 and num>0
+                f.write(json.dumps([j,name,side,n,size,ns,num])+'\n')
+        print('complete',j,flush=True)
+        f.flush()
