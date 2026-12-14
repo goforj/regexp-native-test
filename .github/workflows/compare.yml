@@ -1,7 +1,7 @@
-name: Test capture storage and quoting against stock Go and Rust
+name: Test combined regexp searches against stock Go and Rust
 on:
   push:
-    branches: [validate-regexp-winner-1214]
+    branches: [validate-regexp-convergence-1214]
 permissions:
   contents: read
 jobs:
@@ -37,11 +37,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             os: linux
-            suite: isolated
+            suite: focus
           - runner: ubuntu-24.04-arm
             arch: arm64
             os: linux
-            suite: isolated
+            suite: focus
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
@@ -63,7 +63,12 @@ jobs:
           go-version: '1.27.0'
           cache: false
       - name: Test and compare on pinned Go sources
-        run: bash compare/check.sh
+        run: |
+          if test "$SUITE" = focus; then
+              bash focus/check.sh
+          else
+              bash compare/check.sh
+          fi
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
