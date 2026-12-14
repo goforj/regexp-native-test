@@ -1,0 +1,128 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -46,7 +46,16 @@
+ // to the ordinary algorithm, including any incomplete final window.
+ func filterLiteral[S string | []byte](s S, lit string) (int, bool) {
+ 	end := len(s) - len(lit) + 1
+-	i := literalLead(s[:end], lit[0])
++	var i int
++	if sparseIndex && len(lit) == 2 {
++		// Keep both endpoints intact for the native byte scan on arm64.
++		i = runByteIndex(s, lit[0])
++		if i == end {
++			return -1, true
++		}
++	} else {
++		i = literalLead(s[:end], lit[0])
++	}
+ 	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
+ 	}
+diff --git a/src/regexp/run.go b/src/regexp/run.go
+--- a/src/regexp/run.go
++++ b/src/regexp/run.go
+@@ -328,6 +328,7 @@
+ // range can occur anywhere after the first byte of the run.
+ type classTails struct {
+ 	lo, hi byte
++	first  byte // shared initial literal byte, or utf8.RuneSelf
+ 	window byteWindow
+ 	words  [128]byte // length, bytes inside the range, literal
+ }
+@@ -371,6 +372,11 @@
+ 		if k == len(tail.Rune) && head.Flags&syntax.NonGreedy != 0 {
+ 			return nil
+ 		}
++		if n == 0 {
++			t.first = t.words[n+2]
++		} else if t.first != t.words[n+2] {
++			t.first = utf8.RuneSelf
++		}
+ 		t.words[n], t.words[n+1] = byte(len(tail.Rune)), byte(k)
+ 		n += len(tail.Rune) + 2
+ 	}
+@@ -382,6 +388,12 @@
+ // start in the same run can only reduce the available leading bytes.
+ func searchTails[S string | []byte](s S, pos int, t *classTails, longest bool) (int, int) {
+ 	lo, width := t.lo, t.hi-t.lo
++	// Only probe on the initial search. The required byte can occur
++	// inside a run, so its absence can rule out a match, but its
++	// position cannot tell us where the run starts.
++	if pos == 0 && t.first < utf8.RuneSelf && len(s) >= 64 && s[0]-lo > width && runByteIndex(s, t.first) < 0 {
++		return -1, 0
++	}
+ 	for pos < len(s) {
+ 		if s[pos]-lo > width {
+ 			pos++
+diff --git a/src/regexp/syntax/assertions_test.go b/src/regexp/syntax/assertions_test.go
+--- a/src/regexp/syntax/assertions_test.go
++++ b/src/regexp/syntax/assertions_test.go
+@@ -82,6 +82,14 @@
+ // TestWordMembership keeps the expected ASCII set independent of the
+ // lookup used for both context and the public predicate.
+ func TestWordMembership(t *testing.T) {
++	// Include invalid runes that alias all ASCII word entries.
++	for _, base := range []rune{-1 << 31, -256, unicode.MaxRune + 1, 1<<31 - 256} {
++		for i := range rune(256) {
++			if IsWordChar(base + i) {
++				t.Fatalf("word character outside ASCII: %d", base+i)
++			}
++		}
++	}
+ 	for r := rune(-1); r <= unicode.MaxRune; r++ {
+ 		want := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
+ 		if IsWordChar(r) != want {
+diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
+--- a/src/regexp/syntax/prog.go
++++ b/src/regexp/syntax/prog.go
+@@ -107,13 +107,25 @@
+ 	return bits
+ }()
+ 
++// wordLimit holds the exclusive upper bound for each candidate.
++// Non-word entries have a zero bound, which no unsigned rune can pass.
++var wordLimit = func() [utf8.RuneSelf]byte {
++	var limit [utf8.RuneSelf]byte
++	for r := range limit {
++		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' {
++			limit[r] = utf8.RuneSelf
++		}
++	}
++	return limit
++}()
++
+ // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	// Only the low bits select the limit. Compare the entire rune
++	// so negative and non-ASCII values always fail.
++	return uint32(r) < uint32(wordLimit[r&(utf8.RuneSelf-1)])
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.
+diff --git a/src/regexp/tails_test.go b/src/regexp/tails_test.go
+--- a/src/regexp/tails_test.go
++++ b/src/regexp/tails_test.go
+@@ -89,3 +89,17 @@
+ 		}
+ 	}
+ }
++
++// TestTailStart checks that skipping to a common literal byte keeps
++// the earliest class byte even across a long preceding run.
++func TestTailStart(t *testing.T) {
++	for _, expr := range []string{"[ab]+x|[ab]+xy", "[ab]+abc|[ab]+aaa", "[ab]+aa|[ab]+abc", "[ab]+xyz|[ab]+abc", "[ab]+abc|[ab]+bbb", "[ab]+abc|[ab]+aaa|[ab]+baa"} {
++		re := MustCompile(expr)
++		for _, gap := range []int{0, 1, 2, 63, 64, 65, 512, 4096} {
++			for _, tail := range []string{"", "a", "abc", "aaa", "abc!baaa", "bbb", "baa", "xyz"} {
++				text := strings.Repeat("c", gap) + strings.Repeat("b", 512) + tail
++				checkSearch(t, re, text)
++			}
++		}
++	}
++}
