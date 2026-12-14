@@ -1,0 +1,104 @@
+diff --git a/src/regexp/quote_test.go b/src/regexp/quote_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/quote_test.go
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestQuoteMetaBytes covers the entire lookup table, including malformed UTF-8.
++func TestQuoteMetaBytes(t *testing.T) {
++	for n := 0; n <= 255; n++ {
++		s := string([]byte{byte(n)})
++		want := s
++		if strings.IndexByte(`\.+*?()|[]{}^$`, byte(n)) >= 0 {
++			want = "\\" + s
++		}
++		if got := QuoteMeta(s); got != want {
++			t.Fatalf("byte %02x yielded %q, want %q", n, got, want)
++		}
++	}
++}
++
++// TestQuoteMetaFirstEscape checks both ends of the output buffer,
++// including a metacharacter preceded by invalid UTF-8.
++func TestQuoteMetaFirstEscape(t *testing.T) {
++	for _, tc := range []struct{ text, want string }{
++		{"", ""},
++		{"abc.", "abc\\."},
++		{"\xff?\x80", "\xff\\?\x80"},
++		{"a*b+c", "a\\*b\\+c"},
++		{".[]", "\\.\\[\\]"},
++		{"界|.", "界\\|\\."},
++	} {
++		if got := QuoteMeta(tc.text); got != tc.want {
++			t.Fatalf("QuoteMeta(%q) = %q, want %q", tc.text, got, tc.want)
++		}
++	}
++}
+diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
+--- a/src/regexp/regexp.go
++++ b/src/regexp/regexp.go
+@@ -682,16 +682,16 @@
+ }
+ 
+ // Bitmap used by func special to check whether a character needs to be escaped.
+-var specialBytes [16]byte
++var specialBytes [256 / strconv.IntSize]uint
+ 
+ // special reports whether byte b needs to be escaped by QuoteMeta.
+ func special(b byte) bool {
+-	return b < utf8.RuneSelf && specialBytes[b%16]&(1<<(b/16)) != 0
++	return specialBytes[b/strconv.IntSize]&(1<<(b%strconv.IntSize)) != 0
+ }
+ 
+ func init() {
+ 	for _, b := range []byte(`\.+*?()|[]{}^$`) {
+-		specialBytes[b%16] |= 1 << (b / 16)
++		specialBytes[b/strconv.IntSize] |= 1 << (b % strconv.IntSize)
+ 	}
+ }
+ 
+@@ -700,21 +700,22 @@
+ // the literal text.
+ func QuoteMeta(s string) string {
+ 	// A byte loop is correct because all metacharacters are ASCII.
+-	var i int
+-	for i = 0; i < len(s); i++ {
++	for i := 0; i < len(s); i++ {
+ 		if special(s[i]) {
+-			break
+-		}
+-	}
+-	// No meta characters found, so return original string.
+-	if i >= len(s) {
+-		return s
+-	}
+-
++			return quoteMeta(s, i)
++		}
++	}
++	return s
++}
++
++// quoteMeta escapes s starting at its first metacharacter, s[i].
++func quoteMeta(s string, i int) string {
+ 	b := make([]byte, 2*len(s)-i)
+ 	copy(b, s[:i])
+-	j := i
+-	for ; i < len(s); i++ {
++	// The first scan already established that s[i] needs escaping.
++	b[i], b[i+1] = '\\', s[i]
++	j := i + 2
++	for i++; i < len(s); i++ {
+ 		if special(s[i]) {
+ 			b[j] = '\\'
+ 			j++
