@@ -1,0 +1,67 @@
+diff --git a/src/regexp/literal_filter.go b/src/regexp/literal_filter.go
+--- a/src/regexp/literal_filter.go
++++ b/src/regexp/literal_filter.go
+@@ -49,6 +49,25 @@
+ 	i := literalLead(s[:end], lit[0])
+ 	if i < 0 || string(s[i:i+len(lit)]) == lit {
+ 		return i, true
++	}
++	// A long gap followed by a near miss can be the first of many
++	// identical prefixes. Try the mismatching byte once. If it occurs
++	// frequently, resume at the next untested start with the known rare lead.
++	if i >= 512 && s[i+1] == lit[1] {
++		off := len(lit) - 1
++		for off > 2 && s[i+off] == lit[off] {
++			off--
++		}
++		if lit[off] != lit[0] {
++			n := literalLead(s[i+1+off:end+off], lit[off])
++			if n < 0 {
++				return -1, true
++			}
++			i += 1 + n
++			if string(s[i:i+len(lit)]) == lit {
++				return i, true
++			}
++		}
+ 	}
+ 	if i >= 512 && sparseIndex {
+ 		// On sparse input, the standard search can skip most starts.
+diff --git a/src/regexp/sparse_test.go b/src/regexp/sparse_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/sparse_test.go
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestSparsePivot checks matches overlapping a rejected start, the
++// last available start and changes in the frequency of the sampled byte.
++func TestSparsePivot(t *testing.T) {
++	for _, lit := range []string{"ab", "abc", "abab", "abacba", "aaaaaa", "abcd.", "ab\x00c", "a\xffa", "ab界", strings.Repeat("xy", 16)} {
++		for j := 1; j < len(lit); j++ {
++			miss := []byte(lit)
++			miss[j] ^= 1
++			for _, lead := range []int{511, 512, 513, 1024} {
++				start := strings.Repeat("-", lead) + string(miss)
++				for _, block := range []string{"", string(miss), strings.Repeat(lit[j:j+1], 1024), strings.Repeat("!", 513), strings.Repeat(lit[:2]+"!", 256)} {
++					for _, tail := range []string{"", lit, lit[1:], lit[:len(lit)-1], lit + lit} {
++						s := start + block + tail
++						want := strings.Index(s, lit)
++						if a, b := indexComplete(s, lit), indexComplete([]byte(s), lit); a != want || b != want {
++							t.Fatalf("literal %q offset %d lead %d block length %d tail %q got %d and %d want %d", lit, j, lead, len(block), tail, a, b, want)
++						}
++					}
++				}
++			}
++		}
++	}
++}
