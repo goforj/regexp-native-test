@@ -1,0 +1,11 @@
+[package]
+name = "benchmark"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+regex = "1"
+
+[[bin]]
+name = "scan"
+path = "scan.rs"

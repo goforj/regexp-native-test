@@ -1,0 +1,450 @@
+diff --git a/src/regexp/exec.go b/src/regexp/exec.go
+--- a/src/regexp/exec.go
++++ b/src/regexp/exec.go
+@@ -711,6 +711,12 @@
+ 				pos = start
+ 				goto General
+ 			}
++		case *choiceList:
++			if b != nil {
++				start, end = searchChoices(b, pos, re.prog, p)
++			} else {
++				start, end = searchChoices(s, pos, re.prog, p)
++			}
+ 		case *directList:
+ 			if b != nil {
+ 				start, end = searchDirectList(b, pos, re.prog, p)
+diff --git a/src/regexp/list.go b/src/regexp/list.go
+--- a/src/regexp/list.go
++++ b/src/regexp/list.go
+@@ -38,11 +38,15 @@
+ 	}
+ 	var list literalList
+ 	list.starts.stride = 1
++	shortest := len(list.words)
+ 	var last [256]byte
+ 	var next [utf8.RuneSelf]byte
+ 	direct, folded, exact := true, false, false
+ 	var word [254]byte
+-	type pending struct{ pc, width byte }
++	type pending struct {
++		pc, width byte
++		extra     rune // class member plus one, or zero for an ordinary branch
++	}
+ 	var stack [64]pending
+ 	depth, width, used := 0, 0, 1
+ 	mask := byte(1)
+@@ -60,11 +64,30 @@
+ 			if depth == len(stack) {
+ 				return nil
+ 			}
+-			stack[depth] = pending{byte(i.Arg), byte(width)}
++			stack[depth] = pending{pc: byte(i.Arg), width: byte(width)}
+ 			depth++
+ 		case syntax.InstRune1, syntax.InstRune:
+-			if len(i.Rune) != 1 || width == len(word) {
++			if width == len(word) || len(i.Rune) == 0 {
+ 				return nil
++			}
++			if len(i.Rune) > 1 {
++				// A factored alternative such as 選択|選ぶ ends in a class.
++				// Class members are disjoint, so their order is immaterial.
++				if folded {
++					return nil
++				}
++				direct, exact = false, true
++				for k := 0; k < len(i.Rune); k += 2 {
++					for r := i.Rune[k]; r <= i.Rune[k+1]; r++ {
++						n := utf8.RuneLen(r)
++						if depth == len(stack) || r == utf8.RuneError || n < 0 || n > len(word)-width {
++							return nil
++						}
++						stack[depth] = pending{byte(pc), byte(width), r + 1}
++						depth++
++					}
++				}
++				break
+ 			}
+ 			r := i.Rune[0]
+ 			if r >= utf8.RuneSelf {
+@@ -99,10 +122,18 @@
+ 			word[width] = c
+ 			width++
+ 		case syntax.InstMatch:
+-			if width < 3 || used+width+1 > len(list.words) {
++			if width < 3 {
+ 				return nil
+ 			}
++			if used+width+1 > len(list.words) {
++				return compileChoices(p)
++			}
+ 			c := word[0]
++			if c < utf8.RuneSelf {
++				shortest = 0
++			} else {
++				shortest = min(shortest, width)
++			}
+ 			if last[c] == 0 {
+ 				list.first[c] = byte(used)
+ 			} else {
+@@ -131,16 +162,41 @@
+ 				if direct {
+ 					return &directList{starts: list.starts, next: next}
+ 				}
++				if shortest >= 4 {
++					list.sampleTails(used, shortest)
++				}
+ 				result := list
+ 				return &result
+ 			}
+-			depth--
+-			pc, width = uint32(stack[depth].pc), int(stack[depth].width)
+ 		default:
+ 			return nil
+ 		}
++		if i.Op == syntax.InstMatch || i.Op == syntax.InstRune && len(i.Rune) > 1 {
++			depth--
++			item := stack[depth]
++			pc, width = uint32(item.pc), int(item.width)
++			if item.extra != 0 {
++				width += utf8.EncodeRune(word[width:], item.extra-1)
++			}
++		}
+ 	}
+ 	return nil
++}
++
++// sampleTails skips the first UTF-8 byte shared by many words.
++// Packed entries omit that byte. Their remaining bytes are consecutive.
++func (list *literalList) sampleTails(used, shortest int) {
++	list.starts = startTable{stride: 1, offset: 1}
++	if shortest >= 6 {
++		list.starts.stride = 2
++	}
++	mask := byte(1)
++	for j := 1; j < used; j += 2 + int(list.words[j+1]) {
++		for k := range 3 {
++			list.starts.sample(k, list.words[j+2+k*int(list.starts.stride)], mask)
++		}
++		mask = mask<<1 | mask>>7
++	}
+ }
+ 
+ // searchList verifies only words with the candidate's initial byte.
+@@ -268,3 +324,109 @@
+ 		pos += width
+ 	}
+ }
++
++// choiceList keeps alternatives in their original program when expanding
++// all combinations would overflow the packed word table.
++type choiceList directList
++
++// compileChoices requires distinct initial bytes and a fixed three-byte
++// prefix on each path. After that, a single byte must resolve every choice.
++// Reject cycles so verifying any candidate takes at most len(p.Inst) steps.
++func compileChoices(p *syntax.Prog) any {
++	if len(p.Inst) > 256 {
++		return nil
++	}
++	var list choiceList
++	list.starts.stride = 1
++	var state [256]byte
++	bit := byte(1)
++	var walk func(uint32, int) bool
++	walk = func(pc uint32, n int) bool {
++		if state[pc] != 0 {
++			return n >= 3 && state[pc] == 2
++		}
++		state[pc] = 1
++		i := &p.Inst[pc]
++		switch i.Op {
++		case syntax.InstMatch:
++			if n < 3 {
++				return false
++			}
++		case syntax.InstAlt:
++			if n != 0 {
++				a, b := &p.Inst[i.Out], &p.Inst[i.Arg]
++				if n < 3 || a.Op != syntax.InstRune1 || b.Op != syntax.InstRune1 || a.Rune[0] == b.Rune[0] {
++					return false
++				}
++			}
++			if !walk(i.Out, n) || !walk(i.Arg, n) {
++				return false
++			}
++		case syntax.InstRune1:
++			if i.Rune[0] >= utf8.RuneSelf {
++				return false
++			}
++			c := byte(i.Rune[0])
++			if n == 0 {
++				if list.next[c] != 0 {
++					return false
++				}
++				list.next[c] = byte(i.Out)
++			}
++			if n < 3 {
++				list.starts.sample(n, c, bit)
++				if n == 2 {
++					bit = bit<<1 | bit>>7
++				}
++			}
++			if !walk(i.Out, n+1) {
++				return false
++			}
++		default:
++			return false
++		}
++		if n >= 3 {
++			state[pc] = 2
++		}
++		return true
++	}
++	if !walk(uint32(p.Start), 0) {
++		return nil
++	}
++	return &list
++}
++
++// searchChoices uses the first input byte to select the only possible
++// alternative. A false positive from a shared mask maps to instruction zero.
++func searchChoices[S string | []byte](s S, pos int, prog *syntax.Prog, list *choiceList) (int, int) {
++	for {
++		pos, _ = nextStart(s, pos, &list.starts)
++		if pos < 0 {
++			return -1, 0
++		}
++		pc := uint32(list.next[s[pos]])
++		at := pos + 1
++		for pc != 0 {
++			i := &prog.Inst[pc]
++			if i.Op == syntax.InstMatch {
++				return pos, at
++			}
++			if at == len(s) {
++				break
++			}
++			if i.Op == syntax.InstAlt {
++				a := &prog.Inst[i.Out]
++				if s[at] == byte(a.Rune[0]) {
++					i = a
++				} else {
++					i = &prog.Inst[i.Arg]
++				}
++			}
++			if s[at] != byte(i.Rune[0]) {
++				break
++			}
++			pc, at = i.Out, at+1
++		}
++		pos++
++	}
++}
+diff --git a/src/regexp/list_class_test.go b/src/regexp/list_class_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/regexp/list_class_test.go
+@@ -0,0 +1,81 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package regexp
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestListClassSamples checks the last legal sample at scalar, vector
++// and chunk boundaries, including malformed input before a valid word.
++func TestListClassSamples(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	for _, tc := range []struct {
++		expr           string
++		offset, stride byte
++		body           string
++	}{
++		{"保存|開く|戻る|閉じる|取消|挿入|移動|削除|選択|選ぶ", 1, 2, "選択選ぶ保存閉じる"},
++		{"рынок|кошка|фото|школа|история|проект|мир|дом|рассказ", 1, 2, "рынокмирдомшкола"},
++		{"🙃x|🙂y|🌎🌎|😀😁|🥳🚲|😇🎂|❄️|⚙️|🍃💚", 1, 1, "🙃x🙂y⚙️🍃💚"},
++		{"選択|選ぶ" + rest, 0, 1, "選択選ぶBcd"},
++		{"a([01])[XY]x" + rest, 0, 1, "a1Xxa0Yxdef"},
++		{"[\x00-\x02]ab" + rest, 0, 1, "\x00ab\x01ab\x02ab"},
++		{"ab[xy]|abxyz" + rest, 0, 1, "abxyzaby"},
++	} {
++		re := MustCompile(tc.expr)
++		l, ok := re.plan.(*literalList)
++		if !ok || l.starts.offset != tc.offset || l.starts.stride != tc.stride {
++			t.Fatalf("%q: unexpected plan %T", tc.expr, re.plan)
++		}
++		for _, n := range []int{0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097} {
++			prefix := strings.Repeat("!", n)
++			for _, body := range []string{tc.body, tc.body[:len(tc.body)-1], "\xff\x80\xe7" + tc.body, tc.body[1:]} {
++				checkSearch(t, re, prefix+body)
++			}
++		}
++	}
++}
++
++// TestListClassBounds checks that nonliteral classes and unbounded
++// expansions keep the normal rune decoder and matcher.
++func TestListClassBounds(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	for _, prefix := range []string{"ab[�x]", "ab[\\x{d800}x]", "ab[\\x00-\\x7f]", "ab[ab]{12}", "(?i:a)b[xy]", "[xy]a(?i:d)", "ab[xy]*", strings.Repeat("a", 254) + "[xy]"} {
++		re := MustCompile(prefix + rest)
++		if got := compileList(re.prog); got != nil {
++			t.Fatalf("%q: unexpected plan %T", prefix, got)
++		}
++		checkSearch(t, re, "ab\xffab�abxabydef")
++	}
++}
++
++// TestListClassChoices exercises every path in a compact program with
++// too many combinations to enumerate in a literal list.
++func TestListClassChoices(t *testing.T) {
++	const rest = "|def|ghi|jkl|mno|pqr|stu|vwx|yzA|Bcd"
++	re := MustCompile("abc(?:de|fg){6}" + rest)
++	if _, ok := re.plan.(*choiceList); !ok {
++		t.Fatalf("missing choice list: %T", re.plan)
++	}
++	for i := 0; i < 64; i++ {
++		word := "abc"
++		for j := 0; j < 6; j++ {
++			word += []string{"de", "fg"}[(i>>j)&1]
++		}
++		checkSearch(t, re, strings.Repeat("!", i)+word)
++		checkSearch(t, re, "abc"+word[:len(word)-1]+"\xff"+word+"Bcd")
++		for j := 3; j < len(word); j++ {
++			checkSearch(t, re, word[:j])
++		}
++	}
++	for _, prefix := range []string{"ab", "(abc)", "abc(?:xy)*", "abc(?:de|fg)?", "abc(?:xy|z界)", "abc[ab]", "ab(?:xy|zz)", "abc|axz", "abc.+", "abc(?:de|fg){70}"} {
++		re := MustCompile(prefix + rest)
++		if got := compileChoices(re.prog); got != nil {
++			t.Fatalf("%q: unexpected plan %T", prefix, got)
++		}
++	}
++}
+diff --git a/src/regexp/starts.go b/src/regexp/starts.go
+--- a/src/regexp/starts.go
++++ b/src/regexp/starts.go
+@@ -25,9 +25,9 @@
+ // startTable holds only the byte checks shared by path and literal searches.
+ // Lists can use the space saved by omitting instruction offsets for UTF-8 leads.
+ type startTable struct {
+-	stride int
+-	upper  [2][16]byte // high nibbles of the last two samples
+-	tables [4][16]byte // three low nibbles and the first high nibble
++	stride, offset byte
++	upper          [2][16]byte // high nibbles of the last two samples
++	tables         [4][16]byte // three low nibbles and the first high nibble
+ }
+ 
+ // foldedStarts handles a single literal without walking alternatives
+@@ -168,7 +168,7 @@
+ 	}
+ 	// When every path occupies at least six bytes, sample every
+ 	// second byte to avoid common UTF-8 leading bytes.
+-	result := startFilter{startTable: startTable{stride: stride}, skip: skip, run: run}
++	result := startFilter{startTable: startTable{stride: byte(stride), offset: byte(stride - 1)}, skip: skip, run: run}
+ 	for j := range 3 {
+ 		i := (j+1)*stride - 1
+ 		result.tables[j] = low[i]
+@@ -213,9 +213,10 @@
+ 			return pos, mask
+ 		}
+ 	}
+-	for ; pos <= len(s)-3*f.stride; pos++ {
+-		i := pos + f.stride - 1
+-		mask := f.candidates(s[i], s[i+f.stride], s[i+2*f.stride])
++	step, off := int(f.stride), int(f.offset)
++	for ; pos < len(s)-2*step-off; pos++ {
++		i := pos + off
++		mask := f.candidates(s[i], s[i+step], s[i+2*step])
+ 		if mask != 0 && utf8.RuneStart(s[pos]) {
+ 			return pos, mask
+ 		}
+diff --git a/src/regexp/starts_block.go b/src/regexp/starts_block.go
+--- a/src/regexp/starts_block.go
++++ b/src/regexp/starts_block.go
+@@ -28,11 +28,11 @@
+ 	if !literalSIMD() {
+ 		return portableStart(s, pos, f)
+ 	}
+-	step := f.stride
+-	limit := len(s) - (3*step - 1)
++	step, off := int(f.stride), int(f.offset)
++	limit := len(s) - (2*step + off)
+ 	for limit-pos >= startWidth {
+ 		n := min(limit-pos, 4096) &^ (startWidth - 1)
+-		i := pos + step - 1
++		i := pos + off
+ 		var skip int
+ 		var lanes uint64
+ 		switch v := any(s[i : i+n+2*step]).(type) {
+@@ -49,7 +49,7 @@
+ 		}
+ 		for ; lanes != 0; lanes &= lanes - 1 {
+ 			k := pos + (bits.TrailingZeros64(lanes) >> startShift)
+-			j := k + step - 1
++			j := k + off
+ 			mask := f.candidates(s[j], s[j+step], s[j+2*step])
+ 			if mask != 0 && utf8.RuneStart(s[k]) {
+ 				return k, mask
+diff --git a/src/regexp/starts_simd.go b/src/regexp/starts_simd.go
+--- a/src/regexp/starts_simd.go
++++ b/src/regexp/starts_simd.go
+@@ -23,10 +23,10 @@
+ 	b, _ := simd.LoadUint8sPart(f.tables[1][:])
+ 	c, _ := simd.LoadUint8sPart(f.tables[2][:])
+ 	low := simd.BroadcastUint8s(15)
+-	step := f.stride
++	step, off := int(f.stride), int(f.offset)
+ 	var buf [68]byte
+ 	for pos <= len(s)-w-5 {
+-		start := pos + step - 1
++		start := pos + off
+ 		copy(buf[:w+4], s[start:start+w+4])
+ 		x := simd.LoadUint8s(buf[:])
+ 		y := simd.LoadUint8s(buf[step:])
+@@ -38,7 +38,7 @@
+ 			continue
+ 		}
+ 		pos += hits.TrailingZeros()
+-		i := pos + step - 1
++		i := pos + off
+ 		mask := f.candidates(s[i], s[i+step], s[i+2*step])
+ 		if mask != 0 && utf8.RuneStart(s[pos]) {
+ 			return pos, mask
+diff --git a/src/regexp/vector_test.go b/src/regexp/vector_test.go
+--- a/src/regexp/vector_test.go
++++ b/src/regexp/vector_test.go
+@@ -32,7 +32,7 @@
+ 		}
+ 		check := func(s string, pos int) {
+ 			want, mask := -1, byte(0)
+-			d := filter.stride
++			d := int(filter.stride)
+ 			for k := pos; k <= len(s)-3*d; k++ {
+ 				a, b, c := s[k+d-1], s[k+2*d-1], s[k+3*d-1]
+ 				m := filter.tables[0][a%16] & filter.tables[3][a/16]
+@@ -78,7 +78,7 @@
+ func TestVectorLaneOrder(t *testing.T) {
+ 	for _, stride := range []int{1, 2} {
+ 		for bit := range 8 {
+-			f := startTable{stride: stride}
++			f := startTable{stride: byte(stride), offset: byte(stride - 1)}
+ 			want := byte(1 << bit)
+ 			for j, c := range []byte("Abc") {
+ 				f.sample(j, c, want)
+@@ -111,7 +111,7 @@
+ // first possible match in the tail after a complete window.
+ func TestEmptyBlocks(t *testing.T) {
+ 	for _, stride := range []int{1, 2} {
+-		f := startTable{stride: stride}
++		f := startTable{stride: byte(stride), offset: byte(stride - 1)}
+ 		for i, c := range []byte("Abc") {
+ 			f.sample(i, c, 1)
+ 		}
