@@ -78,3 +78,27 @@ func TestRenderedRunes(t *testing.T) {
 		}
 	}
 }
+
+// TestWordMembership keeps the expected ASCII set independent of the
+// lookup used for both context and the public predicate.
+func TestWordMembership(t *testing.T) {
+	for r := rune(-1); r <= unicode.MaxRune; r++ {
+		want := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
+		if IsWordChar(r) != want {
+			t.Fatalf("word character %U, want %v", r, want)
+		}
+	}
+}
+
+// TestFoldBudget checks long runs of uncased characters on both sides
+// of the limit, including classes whose complement is cheaper to scan.
+func TestFoldBudget(t *testing.T) {
+	for _, n := range []rune{99, 100, 101, 1024} {
+		for _, ranges := range [][]rune{{0x4e00, 0x4e00 + n - 1}, {0, 0x4dff, 0x4e00 + n, unicode.MaxRune}} {
+			re := &Regexp{Op: OpCharClass, Rune: ranges}
+			if charClassIsFoldSensitive(re) != (n > 100) {
+				t.Fatalf("%v, size %d", ranges, n)
+			}
+		}
+	}
+}

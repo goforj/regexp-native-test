@@ -1,7 +1,7 @@
 diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
 --- a/src/regexp/syntax/prog.go
 +++ b/src/regexp/syntax/prog.go
-@@ -79,27 +79,34 @@
+@@ -79,36 +79,39 @@
  // at the end of the text.
  func EmptyOpContext(r1, r2 rune) EmptyOp {
  	var op EmptyOp = EmptyNoWordBoundary
@@ -35,23 +35,31 @@ diff --git a/src/regexp/syntax/prog.go b/src/regexp/syntax/prog.go
 +		op |= EmptyEndLine | EmptyEndText
  	}
  	return op
-+}
+ }
 +
 +// contextBits holds the zero-width assertions contributed by each
 +// adjacent ASCII rune. A word character on both sides cancels out.
-+var contextBits [utf8.RuneSelf]struct{ left, right EmptyOp }
-+
-+// init builds both contributions once so the matcher only looks up
-+// the adjacent runes when testing the position between them.
-+func init() {
-+	contextBits['\n'].left = EmptyBeginLine
-+	contextBits['\n'].right = EmptyEndLine
-+	for i := range contextBits {
-+		if IsWordChar(rune(i)) {
-+			contextBits[i].left = EmptyWordBoundary | EmptyNoWordBoundary
-+			contextBits[i].right = EmptyWordBoundary | EmptyNoWordBoundary
++var contextBits = func() [utf8.RuneSelf]struct{ left, right EmptyOp } {
++	var bits [utf8.RuneSelf]struct{ left, right EmptyOp }
++	bits['\n'].left = EmptyBeginLine
++	bits['\n'].right = EmptyEndLine
++	for r := range bits {
++		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' {
++			bits[r].left = EmptyWordBoundary | EmptyNoWordBoundary
++			bits[r].right = EmptyWordBoundary | EmptyNoWordBoundary
 +		}
 +	}
- }
++	return bits
++}()
  
  // IsWordChar reports whether r is considered a “word character”
+ // during the evaluation of the \b and \B zero-width assertions.
+ // These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+ func IsWordChar(r rune) bool {
+-	// Test for lowercase letters first, as these occur more
+-	// frequently than uppercase letters in common cases.
+-	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
++	return uint32(r) < utf8.RuneSelf && contextBits[r].left&EmptyWordBoundary != 0
+ }
+ 
+ // An Inst is a single instruction in a regular expression program.

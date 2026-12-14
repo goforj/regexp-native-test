@@ -1,7 +1,55 @@
 diff --git a/src/regexp/syntax/regexp.go b/src/regexp/syntax/regexp.go
 --- a/src/regexp/syntax/regexp.go
 +++ b/src/regexp/syntax/regexp.go
-@@ -476,8 +476,15 @@
+@@ -218,7 +218,8 @@
+ // ranges. For performance reasons, it may return true even for
+ // non-fold-sensitive OpCharClass nodes.
+ func charClassIsFoldSensitive(re *Regexp) bool {
+-	// Avoid degenerate cases by capping total iterations.
++	// Charge each range before checking its runes. If it exceeds the
++	// limit, either a fold or the limit itself would return true.
+ 	const maxIter = 100
+ 	var iter int
+ 	if includesMostFoldableRunes(re) {
+@@ -237,11 +238,14 @@
+ 			if i < len(re.Rune) {
+ 				hi = min(hi, re.Rune[i]-1)
+ 			}
++			if lo > hi {
++				continue
++			}
++			iter += int(hi-lo) + 1
++			if iter > maxIter {
++				return true
++			}
+ 			for r := lo; r <= hi; r++ {
+-				iter++
+-				if iter > maxIter {
+-					return true
+-				}
+ 				// For each rune, we only need to check one rune that it folds
+ 				// to, not everything *those* runes fold to. If the class is
+ 				// fold-sensitive, then iteration will eventually find a rune
+@@ -258,11 +262,14 @@
+ 	for i := 0; i < len(re.Rune); i += 2 {
+ 		lo := max(minFold, re.Rune[i])
+ 		hi := min(maxFold, re.Rune[i+1])
++		if lo > hi {
++			continue
++		}
++		iter += int(hi-lo) + 1
++		if iter > maxIter {
++			return true
++		}
+ 		for r := lo; r <= hi; r++ {
+-			iter++
+-			if iter > maxIter {
+-				return true
+-			}
+ 			// As above, we only need to check one rune here.
+ 			if f := unicode.SimpleFold(r); f != r && !(lo <= f && f <= hi) && !inCharClass(f, re.Rune) {
+ 				return true
+@@ -476,8 +483,15 @@
  const meta = `\.+*?()|[]{}^$`
  
  func escape(b *strings.Builder, r rune, force bool) {
@@ -18,13 +66,32 @@ diff --git a/src/regexp/syntax/regexp.go b/src/regexp/syntax/regexp.go
  			b.WriteRune('\\')
  		}
  		b.WriteRune(r)
-@@ -508,7 +515,8 @@
+@@ -498,17 +512,21 @@
+ 	case '\v':
+ 		b.WriteString(`\v`)
+ 	default:
+-		if r < 0x100 {
++		if 0 <= r && r < 0x100 {
++			const hex = "0123456789abcdef"
+ 			b.WriteString(`\x`)
+-			s := strconv.FormatInt(int64(r), 16)
+-			if len(s) == 1 {
+-				b.WriteRune('0')
+-			}
+-			b.WriteString(s)
++			b.WriteByte(hex[r>>4])
++			b.WriteByte(hex[r&15])
  			break
  		}
++		if r < 0 {
++			b.WriteString(`\x`)
++			b.WriteString(strconv.FormatInt(int64(r), 16))
++			break
++		}
  		b.WriteString(`\x{`)
 -		b.WriteString(strconv.FormatInt(int64(r), 16))
 +		var buf [8]byte
-+		b.Write(strconv.AppendInt(buf[:0], int64(r), 16))
++		b.Write(strconv.AppendUint(buf[:0], uint64(r), 16))
  		b.WriteString(`}`)
  	}
  }
