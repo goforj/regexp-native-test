@@ -1,7 +1,7 @@
-name: Isolate literal batching and parser controls
+name: Compare parser bounds and child slice allocation
 on:
   push:
-    branches: [validate-parse-solo-1213]
+    branches: [validate-parse-bounds-1213]
 permissions:
   contents: read
 jobs:

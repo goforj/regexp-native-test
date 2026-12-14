@@ -1,0 +1,12 @@
+diff --git a/src/regexp/syntax/parse.go b/src/regexp/syntax/parse.go
+--- a/src/regexp/syntax/parse.go
++++ b/src/regexp/syntax/parse.go
+@@ -551,7 +551,7 @@
+ 		return subs[0]
+ 	}
+ 	re := p.newRegexp(op)
+-	re.Sub = re.Sub0[:0]
++	re.Sub = make([]*Regexp, 0, len(subs))
+ 	for _, sub := range subs {
+ 		if sub.Op == op {
+ 			re.Sub = append(re.Sub, sub.Sub...)

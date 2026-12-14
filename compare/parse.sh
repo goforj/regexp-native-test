@@ -12,8 +12,8 @@ go version
 test "$(go env GOHOSTARCH)" = "$TARGET"
 lscpu | grep -E 'Architecture:|^CPU\(s\):|Model name:|Vendor ID:'
 echo "f93b85f4b63a6f6ecb5c1452a6c0ded1fef5953f9c73e5d814dfc08207e7d1b6  $sourceRoot/src/regexp/syntax/parse.go" | sha256sum --check
-sha256sum parse.sh syntax_test.go gap_test.go compile_test.go parse_test.go batching.patch plain.patch deferred.patch
-for variant in stock batching plain deferred; do
+sha256sum parse.sh syntax_test.go gap_test.go compile_test.go parse_test.go once.patch tidy.patch reserve.patch
+for variant in stock once tidy reserve; do
     folder="$work/$variant"
     mkdir -p "$folder/src/regexp/syntax"
     cp "$sourceRoot/src/regexp/syntax/parse.go" "$folder/src/regexp/syntax"
@@ -30,7 +30,7 @@ PY
     export GOFLAGS="-overlay=$folder/overlay.json"
     go test -count=1 regexp/...
     if test "$variant" != stock; then
-        go test -count=1 -v -run '^TestLiteral(Byte|Run)' regexp/syntax
+        go test -count=1 -v -run '^TestLiteral(Byte|Run|SizeGuard)' regexp/syntax
         go vet regexp/...
     fi
     go test -c -o "$folder/control" syntax_test.go parse_test.go
@@ -39,7 +39,7 @@ PY
     go test -c -o "$folder/build" compile_test.go
 done
 export GOMAXPROCS=1
-sides=(stock batching plain deferred)
+sides=(stock once tidy reserve)
 for i in {0..11}; do
     for j in {0..3}; do
         k=$(((i+j)%4))
