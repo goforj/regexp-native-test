@@ -1,14 +1,15 @@
 (
     export GOROOT="$work/probe"
+    cp membership_test.go "$GOROOT/src/regexp/syntax/"
     cp pair_guard_linux_test.go block_guard_test.go oracle_test.go exhaustive_test.go "$GOROOT/src/regexp/"
     "$GOROOT/bin/go" test -count=1 regexp/... go/build
     "$GOROOT/bin/go" vet regexp/...
-    "$GOROOT/bin/go" test -count=1 -v -run '^Test(InitialRunByte|GapOpposite|SuffixPrefix|SingleByteParse|BacktrackPrefix|ExactEnd|ListClassSamples|ListClassBounds|ListClassChoices|UTF8List|TailStart|OptionalChain|LiteralLeadOrder|InteriorTails|ProgramEstimate|SparsePivot|ClassTails|CommonRun|UnsharedRun|RunTransitions|SparseSamples|RunOffsets|DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership)' regexp/...
+    "$GOROOT/bin/go" test -count=1 -v -run '^Test(IteratorLongest|BacktrackCaptureReuse|BacktrackWinner|WordDomain|WholeWordBytes|WordMinimum|LiteralSparseProbe|InitialRunByte|GapOpposite|SuffixPrefix|SingleByteParse|BacktrackPrefix|ExactEnd|ListClassSamples|ListClassBounds|ListClassChoices|UTF8List|TailStart|OptionalChain|LiteralLeadOrder|InteriorTails|ProgramEstimate|SparsePivot|ClassTails|CommonRun|UnsharedRun|RunTransitions|SparseSamples|RunOffsets|DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership)' regexp/...
     "$GOROOT/bin/go" test -race -count=1 regexp/...
     GOEXPERIMENT=nosimdstable "$GOROOT/bin/go" test -count=1 regexp/...
     "$GOROOT/bin/go" test -count=1 -gcflags=all=-d=checkptr=2 -run '^Test(Iterator|Class|Literal|FactoredPrefix|StartBlocks|StartGuard|VectorLaneOrder|EmptyBlocks|PrefixRange|PrefixClassFilter|PrefixClassPairs|GapWindow|GapRetry)' regexp
-    cp lead_fuzz_test.go iterator_fuzz_test.go native_fuzz_test.go branch_fuzz_test.go range_fuzz_test.go list_fuzz_test.go pair_class_fuzz_test.go gap_fuzz_test.go "$GOROOT/src/regexp/"
-    for name in FuzzClassLeads FuzzIteratorState FuzzLiteralDensity FuzzLiteralClusters FuzzFactoredPrefix FuzzPrefixRange FuzzOrderedList FuzzFoldedList FuzzLiteralList FuzzPrefixPairs FuzzGapWindow; do
+    cp winner_fuzz_test.go lead_fuzz_test.go iterator_fuzz_test.go native_fuzz_test.go branch_fuzz_test.go range_fuzz_test.go list_fuzz_test.go pair_class_fuzz_test.go gap_fuzz_test.go "$GOROOT/src/regexp/"
+    for name in FuzzIteratorLongest FuzzClassLeads FuzzIteratorState FuzzLiteralDensity FuzzLiteralClusters FuzzFactoredPrefix FuzzPrefixRange FuzzOrderedList FuzzFoldedList FuzzLiteralList FuzzPrefixPairs FuzzGapWindow; do
         echo "Testing $name"
         (cd "$GOROOT/src/regexp" && "$GOROOT/bin/go" test -parallel=2 -count=1 -run '^$' -fuzz "^$name$" -fuzztime=8s .)
     done

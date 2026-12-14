@@ -23,3 +23,25 @@ func TestQuoteMetaPairs(t *testing.T) {
 		}
 	}
 }
+
+// TestQuoteMetaOffsets exercises the first escape at both positions in a
+// pair, the final unpaired byte, and unescaped suffixes of different lengths.
+func TestQuoteMetaOffsets(t *testing.T) {
+	for n := 0; n < 19; n++ {
+		for _, tail := range []string{"", "end", ".*", "\xff\\\x00+"} {
+			for c := 0; c < 256; c++ {
+				s := strings.Repeat("a", n) + string([]byte{byte(c)}) + tail
+				var want strings.Builder
+				for i := 0; i < len(s); i++ {
+					if strings.IndexByte(`\.+*?()|[]{}^$`, s[i]) >= 0 {
+						want.WriteByte('\\')
+					}
+					want.WriteByte(s[i])
+				}
+				if got := QuoteMeta(s); got != want.String() {
+					t.Fatalf("QuoteMeta(%q) = %q, want %q", s, got, want.String())
+				}
+			}
+		}
+	}
+}

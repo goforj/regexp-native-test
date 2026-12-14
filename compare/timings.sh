@@ -13,12 +13,12 @@ for side in stock proposed trim candidate; do
     (
         export GOROOT="$work/$side" PATH="$work/$side/bin:$PATH"
         cp pairs_test.go "$GOROOT/src/regexp/supplemental_pairs_test.go"
-        go test -v -count=1 -run '^TestQuoteMetaPairs$' regexp
+        go test -v -count=1 -run '^TestQuoteMeta(Pairs|Offsets)$' regexp
         mv "$GOROOT/src/regexp/supplemental_pairs_test.go" "$work/$side-pairs.go"
         if test "$side" != stock; then
             go test -count=1 regexp/...
             go vet regexp/...
-            go test -count=1 -race -run '^Test(ProbeAfterDot|DotProbeBounds|ProbeOverlappingRun|GreedyClassRetry|QuoteMetaFirstEscape|BacktrackPrefix|AssertionMasks|AssertionPairs|CommonRun|UnsharedRun|UTF8List|TailStart|OptionalChain|LiteralLeadOrder|InteriorTails|ProgramEstimate|SparsePivot|ClassTails|RunOffsets|RunTransitions|SparseSamples|FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue|WordMembership)' -v regexp/...
+            go test -count=1 -race -run '^Test(IteratorLongest|BacktrackWinner|BacktrackCaptureReuse|ProbeAfterDot|DotProbeBounds|ProbeOverlappingRun|GreedyClassRetry|QuoteMetaFirstEscape|BacktrackPrefix|AssertionMasks|AssertionPairs|CommonRun|UnsharedRun|UTF8List|TailStart|OptionalChain|LiteralLeadOrder|InteriorTails|ProgramEstimate|SparsePivot|ClassTails|RunOffsets|RunTransitions|SparseSamples|FoldedStarts|BacktrackRange|QuoteMetaBytes|CompileCaptures|BacktrackGreedyDot|ClassOverlap|Queue|WordMembership)' -v regexp/...
             go test -count=1 -v -run '^Test(InitialRunByte|GapOpposite|SuffixPrefix|SingleByteParse|BacktrackPrefix|ExactEnd|ListClassSamples|ListClassBounds|ListClassChoices|UTF8List|TailStart|OptionalChain|LiteralLeadOrder|InteriorTails|ProgramEstimate|SparsePivot|ClassTails|CommonRun|UnsharedRun|RunTransitions|SparseSamples|RunOffsets|DirectRepeat|NestedUnaryCompile|AssertionPairs|RenderedRunes|FoldBudget|WordMembership|LiteralSizeGuard|LiteralRun|IgnoredCaptureRune|RepeatInputBound|LiteralLead|LiteralByte|LiteralClusters|ByteRun|RunMembership)' regexp/...
             for pkg in regexp regexp/syntax; do
                 mkdir -p "$work/tests/$side/$pkg"
@@ -26,6 +26,9 @@ for side in stock proposed trim candidate; do
                 cp "$work/stock/src/$pkg/"*_test.go "$GOROOT/src/$pkg/"
             done
         fi
+        go run transition.go > "$out/$side.transition"
+        cmp "$out/stock.transition" "$out/$side.transition"
+        go test -c -o "$work/$side.target" capture_test.go compile_test.go
         go run captures.go > "$out/$side.captures"
         cmp "$out/stock.captures" "$out/$side.captures"
         go run suffix_cross.go > "$work/$side.suffix"
@@ -111,6 +114,7 @@ for i in {0..11}; do
                 "$work/$side.direct" -test.run='^$' -test.bench=. -test.benchmem -test.benchtime=50ms
                 "$work/$side.anchored" -test.run='^$' -test.bench=. -test.benchmem -test.benchtime=50ms
             } >> "$out/$side.extended"
+            { echo "round $i"; "$work/$side.target" -test.run='^$' -test.bench=. -test.benchmem -test.benchtime=50ms; } >> "$out/$side.target"
             echo "round $i"
             { echo "round $i"; "$work/$side.more" -test.run='^$' -test.bench=. -test.benchmem -test.benchtime=50ms; } >> "$out/$side.more"
             "$work/$side.words" -test.run='^$' -test.bench='^BenchmarkCountWords$' -test.benchmem -test.benchtime=60ms

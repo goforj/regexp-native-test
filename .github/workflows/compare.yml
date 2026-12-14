@@ -1,7 +1,7 @@
-name: Compare regexp prefix and suffix searches on pinned Go and Rust
+name: Test capture storage and quoting against stock Go and Rust
 on:
   push:
-    branches: [validate-prefix-suffix-1214]
+    branches: [validate-regexp-winner-1214]
 permissions:
   contents: read
 jobs:

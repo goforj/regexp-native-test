@@ -47,27 +47,32 @@ new file mode 100644
 diff --git a/src/regexp/regexp.go b/src/regexp/regexp.go
 --- a/src/regexp/regexp.go
 +++ b/src/regexp/regexp.go
-@@ -682,16 +682,16 @@
+@@ -681,18 +681,15 @@
+ 	})
  }
  
- // Bitmap used by func special to check whether a character needs to be escaped.
+-// Bitmap used by func special to check whether a character needs to be escaped.
 -var specialBytes [16]byte
-+var specialBytes [4]uint64
++// specialBytes covers every input byte, including invalid UTF-8.
++var specialBytes = [256]bool{
++	'\\': true, '.': true, '+': true, '*': true, '?': true, '(': true, ')': true,
++	'|': true, '[': true, ']': true, '{': true, '}': true, '^': true, '$': true,
++}
  
  // special reports whether byte b needs to be escaped by QuoteMeta.
  func special(b byte) bool {
 -	return b < utf8.RuneSelf && specialBytes[b%16]&(1<<(b/16)) != 0
-+	return specialBytes[b/64]&(1<<(b%64)) != 0
- }
- 
- func init() {
- 	for _, b := range []byte(`\.+*?()|[]{}^$`) {
+-}
+-
+-func init() {
+-	for _, b := range []byte(`\.+*?()|[]{}^$`) {
 -		specialBytes[b%16] |= 1 << (b / 16)
-+		specialBytes[b/64] |= 1 << (b % 64)
- 	}
+-	}
++	return specialBytes[b]
  }
  
-@@ -713,8 +713,10 @@
+ // QuoteMeta returns a string that escapes all regular expression metacharacters
+@@ -713,8 +710,10 @@
  
  	b := make([]byte, 2*len(s)-i)
  	copy(b, s[:i])
